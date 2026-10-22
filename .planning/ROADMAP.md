@@ -105,11 +105,11 @@ Plans:
   4. Each top-level folder occupies its own world region derived from a stable hash of its vault-relative path (same path gives the same place across runs and machines), and moving a folder region stores `world-x/world-y` in `Folder/Folder.md`
   5. Subfolders appear inside their parent as smaller graphs in an empty spot, and zooming into one fills the screen with it as a full canvas with no visible float jitter at any nesting depth (numeric re-parenting tests plus screenshots at depths 1, 2 and 3)
 
-**Plans**: 8 plans
+**Plans**: 1/8 plans executed
 Plans:
 **Wave 1**
 
-- [ ] 03-01-PLAN.md — Spike part 1 (vault): per-folder f64 frames, stable region hash, subfolder slots, world-scale precision, partial world keys, nested fixture (CANV-07, CANV-08)
+- [x] 03-01-PLAN.md — Spike part 1 (vault): per-folder f64 frames, stable region hash, subfolder slots, world-scale precision, partial world keys, nested fixture (CANV-07, CANV-08)
 
 **Wave 2** *(blocked on Wave 1 completion)*
 
@@ -195,7 +195,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6
 |-------|----------------|--------|-----------|
 | 1. Vault model | 5/5 | Complete    | 2026-10-22 |
 | 2. Shell | 5/5 | In Progress|  |
-| 3. Canvas & graph editing | 0/TBD | Not started | - |
+| 3. Canvas & graph editing | 1/8 | In Progress|  |
 | 4. Silent research | 0/TBD | Not started | - |
 | 5. Proposed connections | 0/TBD | Not started | - |
 | 6. Knowledge tree | 0/TBD | Not started | - |

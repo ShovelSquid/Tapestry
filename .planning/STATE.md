@@ -2,18 +2,18 @@
 gsd_state_version: "1.0"
 current_phase: 3
 current_phase_name: Canvas & graph editing
-current_plan: 5
+current_plan: 2
 status: executing
-stopped_at: Completed 02-05-PLAN.md (SHELL-06 gap closure); next is phase 2 re-verification
-last_updated: "2026-10-22T21:58:10.299Z"
+stopped_at: Completed 03-01-PLAN.md
+last_updated: "2026-10-22T22:05:18.414Z"
 last_activity: 2026-10-22
-last_activity_desc: 02-05 complete (SHELL-06 camera gap closed); next is phase 2 re-verification
-state_head: d19aebc2182c64bb17e19fe2451780abd11a0eb4
+last_activity_desc: 03-01 complete (per-folder f64 frames, world-scale precision, nested fixture); next is 03-02
+state_head: 26ac5c0ee41806be6ea04a770cdc90b2d3fb975c
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 18
-  completed_plans: 10
+  completed_plans: 11
   percent: 0
 ---
 
@@ -24,17 +24,17 @@ progress:
 See: .planning/PROJECT.md (updated 2026-10-21)
 
 **Core value:** Write about a subject and watch a connected, spatial map of it build up: notes as cards on an infinite canvas, joined by links you describe, fed by sources the app finds on its own.
-**Current focus:** Phase 2 — Shell
+**Current focus:** Phase 3 — Canvas & graph editing
 
 ## Current Position
 
-Phase: 3 (Canvas & graph editing) — READY TO EXECUTE
-Current Plan: 5
+Phase: 3 (Canvas & graph editing) — EXECUTING
+Current Plan: 2
 Total Plans in Phase: 8
-Status: All 5 plans complete; next: re-verify Phase 2 (SHELL-06 gap closure, 02-VERIFICATION.md)
-Last activity: 2026-10-22 — 02-05 complete (workspace draws notes and folders through GraphCamera; selection centres the target)
+Status: Ready to execute
+Last activity: 2026-10-22 — 03-01 complete (per-folder f64 frames, world-scale precision, nested fixture); next is 03-02
 
-Progress: [░░░░░░░░░░] 0% of planned plans (10/10)
+Progress: [██████░░░░] 61% of planned plans (11/18); Phase 3: 1/8
 
 ## Performance Metrics
 
@@ -70,6 +70,7 @@ Progress: [░░░░░░░░░░] 0% of planned plans (10/10)
 | Phase 02 P03 | 9min | 3 tasks | 3 files |
 | Phase 02 P04 | 8min | 2 tasks | 4 files |
 | Phase 02 P05 | 5min | 2 tasks | 1 files |
+| Phase 03 P01 | 6min | 2 tasks | 16 files |
 
 ## Accumulated Context
 
@@ -104,6 +105,9 @@ Recent decisions affecting current work:
 - [Phase 2]: 02-05: Workspace draws every indexed note (dot) and non-root folder (ring) through GraphCamera::world_to_screen; the selected item is the only ink mark at canvas.center()
 - [Phase 2]: 02-05: ResolvedNavigation.scale keeps the raw Folder.md world-scale; only GraphCamera::zoom sanitizes it (1.0 for bad values, else clamped to [0.05, 20])
 - [Phase 2]: 02-05: folder_world_centers is one pass over notes; a folder centroid counts descendant notes, the root counts only root notes
+- [Phase 3]: 03-01: Folder.md world-x/world-y are the folder origin in parent-local units; world-scale is scale relative to parent (default 1 top-level, 0.25 per level); one-way door, HUMAN-QUESTIONS #23
+- [Phase 3]: 03-01: world-scale is written with up to 6 decimals (format_key_num); other layout keys keep 1
+- [Phase 3]: 03-01: unpositioned top-level folders take a 16x16 lattice cell of 6000 units by salted FNV-1a path hash (centre cell reserved); subfolders take an 8x4 slot band starting 2000 below the parent origin; stored level scales clamp to [0.01, 4]
 
 ### Pending Todos
 
@@ -132,6 +136,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-22T17:03:40.915Z
-Stopped at: Completed 02-05-PLAN.md (SHELL-06 gap closure); next is phase 2 re-verification
+Last session: 2026-10-22T22:05:18.395Z
+Stopped at: Completed 03-01-PLAN.md
 Resume file: None
