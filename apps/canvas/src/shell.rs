@@ -1996,7 +1996,15 @@ mod tests {
         assert!(index.notes.get("Far.md").unwrap().rect.is_some(), "Far.md must be positioned by frontmatter");
         assert!(index.notes.get("Wide.md").unwrap().rect.is_some(), "Wide.md must be positioned by frontmatter");
         let canvas = camera_canvas();
-        let markers = workspace_markers(&view, &GraphCamera::default(), canvas);
+        // The transform itself maps an overflowing or NaN world point to a
+        // non-finite screen point; `Rect::contains` alone would also reject
+        // it, so pin the mapping down independently of the bounds check.
+        let camera = GraphCamera::default();
+        assert!(!camera.world_to_screen(canvas, [1e300, 0.0]).x.is_finite());
+        assert!(!camera.world_to_screen(canvas, [0.0, f64::NAN]).y.is_finite());
+        let far = note_world_center(index.notes.get("Far.md").unwrap());
+        assert!(!camera.world_to_screen(canvas, far).x.is_finite(), "Far.md must map off the f32 range");
+        let markers = workspace_markers(&view, &camera, canvas);
         let keys: Vec<&str> = markers.iter().map(|marker| marker.key.as_str()).collect();
         assert_eq!(keys, vec!["plain.md"], "{markers:?}");
         for marker in &markers {
