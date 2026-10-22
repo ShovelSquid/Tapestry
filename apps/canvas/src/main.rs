@@ -542,13 +542,22 @@ impl App {
             }
         }
         if !shell_input::simulation_keys_active(&self.destination, focus) {
-            // Marks sit over every view, so their undo works anywhere the
-            // keyboard is free.
-            if !focus.palette_open
-                && !focus.owner_claims_keyboard
-                && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z))
-            {
-                self.marks.undo();
+            if !focus.palette_open && !focus.owner_claims_keyboard {
+                let chord =
+                    ui.input(|i| space::undo::chord(i.modifiers, i.key_pressed(egui::Key::Z)));
+                if self.destination == shell::Destination::Graph {
+                    // On the graph Cmd-Z and Cmd-Shift-Z undo canvas edits;
+                    // marks no longer receive them there.
+                    match chord {
+                        Some(space::undo::Chord::Undo) => self.space.undo(),
+                        Some(space::undo::Chord::Redo) => self.space.redo(),
+                        None => {}
+                    }
+                } else if chord.is_some() {
+                    // Marks sit over every hosted view, so their undo works
+                    // anywhere else the keyboard is free.
+                    self.marks.undo();
+                }
             }
             return;
         }
@@ -1763,6 +1772,7 @@ impl App {
                 self.explorer.focus_path = true;
             }
             shell::PaletteAction::OpenExplorer => self.explorer.reopen(),
+            shell::PaletteAction::NewNote => self.space.new_note(&self.vault_host.view()),
             shell::PaletteAction::OpenSimulation
             | shell::PaletteAction::OpenRules
             | shell::PaletteAction::OpenFiles

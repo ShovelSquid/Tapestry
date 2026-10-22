@@ -9,9 +9,11 @@ pub mod camera;
 pub mod cards;
 pub mod frames;
 pub mod interact;
+pub mod notice;
 pub mod pick;
 #[cfg(test)]
 pub mod test_support;
+pub mod undo;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -25,11 +27,14 @@ use tapestry_vault::index::{NoteMeta, key};
 use tapestry_vault::layout;
 
 use crate::shell::{NavigationKind, NavigationTarget, workspace_overlay_rects};
-use crate::vault_host::{VaultStatus, VaultView, WriteReport};
+use crate::vault_host::{VaultStatus, VaultView, WriteFailureKind, WriteReport};
 use camera::{Camera, Fly, WHEEL_ZOOM_RATE};
 use frames::Frames;
 use interact::{CanvasIntent, CardAt, Gesture, Interaction, Op, Place, WriteKind, WriteRequest};
+use notice::{Notice, NoticeAction};
 use pick::{CardPart, Drawn, Hit, Item};
+use tapestry_vault::{Outcome, VaultCmd};
+use undo::{UndoEntry, UndoStack};
 
 /// Connection elements only (UI-SPEC accent).
 pub const LINK: Color32 = Color32::from_rgb(0x4a, 0x7f, 0xc1);
@@ -74,6 +79,33 @@ pub enum ViewInput {
     PinchAt { pos: egui::Pos2, factor: f32 },
 }
 
+/// A write on its way to the Store, with the undo entry an undo or redo
+/// holds while it runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sent {
+    pub request: WriteRequest,
+    pub entry: Option<UndoEntry>,
+}
+
+impl Sent {
+    fn new(request: WriteRequest) -> Self {
+        Sent {
+            request,
+            entry: None,
+        }
+    }
+}
+
+/// The notice copy for an edit that failed.
+fn edit_failure_copy(op: Op, kind: WriteFailureKind) -> &'static str {
+    match (op, kind) {
+        (Op::CreateNote, _) => notice::COPY_CREATE_FAILED,
+        (_, WriteFailureKind::Conflict) => notice::COPY_CONFLICT,
+        (_, WriteFailureKind::LinkRefused) => notice::COPY_LINK_REFUSED,
+        _ => notice::COPY_WRITE_FAILED,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpaceOutput {
     /// The canvas rect, kept clear of marks by the caller.
@@ -102,9 +134,9 @@ pub struct Space {
     /// Pointer gestures and the transient card overlay.
     interaction: Interaction,
     /// Writes waiting for the next `pump`.
-    outbox: Vec<WriteRequest>,
+    outbox: Vec<Sent>,
     /// Sent writes by ticket, until their report arrives.
-    in_flight: BTreeMap<u64, WriteRequest>,
+    in_flight: BTreeMap<u64, Sent>,
     /// A created note to select once a snapshot holds it.
     pending_select: Option<String>,
     /// The first computed placement of each unpositioned note this
@@ -116,6 +148,10 @@ pub struct Space {
     explorer_sync: Option<String>,
     /// The time of the last auto-pan step while a card drag is live.
     last_tick: Option<f64>,
+    undo: UndoStack,
+    notice: Option<Notice>,
+    /// The latest frame or gesture time, for notices.
+    now: f64,
 }
 
 impl Default for Space {
@@ -138,6 +174,9 @@ impl Default for Space {
             overlaid: false,
             explorer_sync: None,
             last_tick: None,
+            undo: UndoStack::default(),
+            notice: None,
+            now: 0.0,
         }
     }
 }
@@ -209,6 +248,8 @@ impl Space {
             self.overlaid = false;
             self.explorer_sync = None;
             self.last_tick = None;
+            self.undo.clear();
+            self.notice = None;
             self.root = Some(snapshot.root.clone());
             self.index = None;
         }
@@ -273,6 +314,7 @@ impl Space {
     /// and rebuild the visible list.
     pub fn prepare(&mut self, view: &VaultView, canvas: egui::Rect, now: f64) {
         self.canvas = canvas;
+        self.now = now;
         let Some(index) = self.sync(view) else {
             self.items.clear();
             return;
@@ -420,7 +462,7 @@ impl Space {
     /// Feeds one pointer gesture to the state machine, picking against the
     /// last prepared visible list. Writes go to the outbox for `pump`.
     pub fn apply_gesture(&mut self, view: &VaultView, gesture: Gesture, now: f64) {
-        let _ = now;
+        self.now = now;
         let Some(index) = self.sync(view) else {
             return;
         };
@@ -452,7 +494,7 @@ impl Space {
         };
         for intent in intents {
             match intent {
-                CanvasIntent::Write(request) => self.outbox.push(request),
+                CanvasIntent::Write(request) => self.outbox.push(Sent::new(request)),
                 CanvasIntent::Select(selection) => {
                     if let Some(Selection::Card(rel)) = &selection {
                         self.explorer_sync = Some(rel.clone());
@@ -504,13 +546,13 @@ impl Space {
     /// Sends queued writes to the worker, then takes every report that has
     /// arrived. Returns those reports (tests wait on them).
     pub fn pump(&mut self, host: &crate::vault_host::VaultHost) -> Vec<WriteReport> {
-        for request in std::mem::take(&mut self.outbox) {
-            match host.write(request.cmds.clone()) {
+        for sent in std::mem::take(&mut self.outbox) {
+            match host.write(sent.request.cmds.clone()) {
                 Ok(ticket) => {
-                    self.in_flight.insert(ticket, request);
+                    self.in_flight.insert(ticket, sent);
                 }
                 // No worker: nothing was written.
-                Err(_) => self.write_failed(&request),
+                Err(_) => self.settle(sent, &[], Some(WriteFailureKind::Stopped)),
             }
         }
         let reports = host.drain_reports();
@@ -520,29 +562,143 @@ impl Space {
         reports
     }
 
-    /// What became of a sent write.
+    /// What became of a sent write: an edit pushes its undo entry, an undo
+    /// or redo moves its entry across, and a failure shows its notice.
     pub fn on_report(&mut self, report: &WriteReport) {
-        let Some(request) = self.in_flight.remove(&report.ticket) else {
+        let Some(sent) = self.in_flight.remove(&report.ticket) else {
             return;
         };
-        if report.failure.is_some() {
-            self.write_failed(&request);
-            return;
-        }
-        if request.kind == WriteKind::Edit(Op::CreateNote)
-            && let Some(tapestry_vault::VaultCmd::CreateNote { rel, .. }) = request.cmds.first()
-        {
-            self.pending_select = Some(rel.clone());
+        let failure = report.failure.as_ref().map(|f| f.kind);
+        self.settle(sent, &report.outcomes, failure);
+    }
+
+    fn settle(&mut self, sent: Sent, outcomes: &[Outcome], failure: Option<WriteFailureKind>) {
+        let now = self.now;
+        let Sent { request, entry } = sent;
+        match (&request.kind, failure) {
+            (WriteKind::Edit(op), failure) => {
+                // Commands before a failed one stay applied; they undo too.
+                if let Some(entry) = undo::entry_from(*op, outcomes) {
+                    self.undo.push(entry);
+                }
+                match failure {
+                    None => {
+                        if let Some(VaultCmd::CreateNote { rel, .. }) = request.cmds.first()
+                            && *op == Op::CreateNote
+                        {
+                            self.pending_select = Some(rel.clone());
+                        }
+                    }
+                    Some(kind) => {
+                        self.snap_back(&request);
+                        self.notice = Some(Notice::error(edit_failure_copy(*op, kind), now));
+                    }
+                }
+            }
+            (WriteKind::Undo(op), None) => {
+                if let Some(entry) = entry {
+                    self.clear_overlays(&entry);
+                    self.undo.push_redo(entry);
+                }
+                self.notice = Some(Notice::info(notice::undid(*op), now));
+            }
+            (WriteKind::Redo(op), None) => {
+                if let Some(entry) = entry {
+                    self.clear_overlays(&entry);
+                    self.undo.push_undo_keep_redo(entry);
+                }
+                self.notice = Some(Notice::info(notice::redid(*op), now));
+            }
+            // A file changed since: nothing was written and the entry goes.
+            (WriteKind::Undo(_) | WriteKind::Redo(_), Some(WriteFailureKind::Conflict)) => {
+                self.notice = Some(Notice::error(notice::COPY_UNDO_CONFLICT, now));
+            }
+            // Any other failure keeps the entry where it was for another try.
+            (WriteKind::Undo(_), Some(_)) => {
+                if let Some(entry) = entry {
+                    self.undo.push_undo_keep_redo(entry);
+                }
+                self.notice = Some(Notice::error(notice::COPY_WRITE_FAILED, now));
+            }
+            (WriteKind::Redo(_), Some(_)) => {
+                if let Some(entry) = entry {
+                    self.undo.push_redo(entry);
+                }
+                self.notice = Some(Notice::error(notice::COPY_WRITE_FAILED, now));
+            }
+            (WriteKind::SaveBody { .. }, _) => {}
         }
     }
 
-    /// A write that failed or was never sent: its cards snap back.
-    fn write_failed(&mut self, request: &WriteRequest) {
+    /// A write that failed or was never sent: its cards snap back to their
+    /// last written rect.
+    fn snap_back(&mut self, request: &WriteRequest) {
         for cmd in &request.cmds {
-            if let tapestry_vault::VaultCmd::SetLayout { rel, .. } = cmd {
+            if let VaultCmd::SetLayout { rel, .. } = cmd {
                 self.interaction.overlay.remove(rel);
             }
         }
+    }
+
+    fn clear_overlays(&mut self, entry: &UndoEntry) {
+        for file in &entry.files {
+            self.interaction.overlay.remove(&file.rel);
+        }
+    }
+
+    /// Cmd-Z on the graph: restores the last create, move or resize from
+    /// the bytes the Store reported. Nothing to undo does nothing.
+    pub fn undo(&mut self) {
+        if let Some(entry) = self.undo.take_undo() {
+            let request = WriteRequest {
+                kind: WriteKind::Undo(entry.op),
+                cmds: vec![undo::undo_cmd(&entry)],
+            };
+            self.outbox.push(Sent {
+                request,
+                entry: Some(entry),
+            });
+        }
+    }
+
+    /// Cmd-Shift-Z on the graph: puts the last undone edit back.
+    pub fn redo(&mut self) {
+        if let Some(entry) = self.undo.take_redo() {
+            let request = WriteRequest {
+                kind: WriteKind::Redo(entry.op),
+                cmds: vec![undo::redo_cmd(&entry)],
+            };
+            self.outbox.push(Sent {
+                request,
+                entry: Some(entry),
+            });
+        }
+    }
+
+    /// The Cmd-K New note command: a note at the canvas centre in the
+    /// focus folder.
+    pub fn new_note(&mut self, view: &VaultView) {
+        let Some(index) = self.sync(view) else {
+            return;
+        };
+        let folder = self.frames.nearest(&self.camera.focus).to_owned();
+        let f = self.frames.frame(&self.camera.focus);
+        let mut center = if self.canvas.is_finite() {
+            self.camera
+                .from_screen(f, self.frames.frame(&folder), self.canvas.center(), self.canvas)
+        } else {
+            self.camera.center
+        };
+        if !center.is_finite() {
+            center = DVec2::ZERO;
+        }
+        let request = interact::create_note_request(&index, &folder, center);
+        self.outbox.push(Sent::new(request));
+    }
+
+    #[cfg(test)]
+    fn notice_text(&self) -> Option<&str> {
+        self.notice.as_ref().map(|n| n.text.as_str())
     }
 
     /// The graph destination: input, then `prepare`, then the cards.
@@ -737,6 +893,15 @@ impl Space {
         {
             paint_empty_state(&painter, canvas);
         }
+
+        // The notice, over the canvas; its Undo button undoes.
+        if self.notice.as_ref().is_some_and(|n| n.expired(now)) {
+            self.notice = None;
+        }
+        let action = self.notice.as_mut().and_then(|n| n.paint(ui, canvas, now));
+        if action == Some(NoticeAction::Undo) {
+            self.undo();
+        }
         SpaceOutput {
             canvas,
             select_in_explorer: self.explorer_sync.take(),
@@ -798,8 +963,8 @@ mod tests {
     use interact::PointerButton;
     use tapestry_vault::frontmatter;
     use test_support::{
-        Headless, canvas, index_of, nested_view, nested_view_with, paint, pump_until_report,
-        temp_nested_vault, view_of, wait_snapshot,
+        Headless, canvas, edit_outside, fixture_root, index_of, nested_view, nested_view_with,
+        paint, pump_until_report, temp_nested_vault, view_of, wait_snapshot,
     };
 
     fn assert_near(actual: egui::Pos2, expected: egui::Pos2, tolerance: f32) {
@@ -936,9 +1101,9 @@ mod tests {
     /// Moves the outbox to in-flight under made-up tickets.
     fn send_fake(space: &mut Space) -> Vec<u64> {
         let mut tickets = Vec::new();
-        for request in std::mem::take(&mut space.outbox) {
+        for sent in std::mem::take(&mut space.outbox) {
             let ticket = 1000 + space.in_flight.len() as u64 + tickets.len() as u64;
-            space.in_flight.insert(ticket, request);
+            space.in_flight.insert(ticket, sent);
             tickets.push(ticket);
         }
         tickets
@@ -953,6 +1118,194 @@ mod tests {
                 kind,
                 message: String::new(),
             }),
+        }
+    }
+
+    fn read(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// Pumps until a report arrives and asserts it succeeded.
+    fn pump_ok(space: &mut Space, host: &VaultHost) -> WriteReport {
+        let report = pump_until_report(space, host);
+        assert_eq!(report.failure, None, "{report:?}");
+        report
+    }
+
+    #[test]
+    fn undo_and_redo_create_move_and_resize_end_to_end() {
+        let (root, host, view) = host_on_copy("space-undo");
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+
+        // Create, well clear of Alpha and Beta.
+        let request = interact::create_note_request(&index_of(&view), "A", DVec2::new(400.0, 700.0));
+        space.outbox.push(Sent::new(request));
+        pump_ok(&mut space, &host);
+        let rel = root.join("A/Untitled.md");
+        let created = read(&rel);
+        assert_eq!(space.undo.undo_len(), 1);
+        space.undo();
+        pump_ok(&mut space, &host);
+        assert!(!rel.exists(), "undo of create removes the note");
+        let trash: Vec<_> = std::fs::read_dir(root.join(".tapestry/trash"))
+            .unwrap()
+            .collect();
+        assert_eq!(trash.len(), 1, "it sits in the vault trash");
+        assert_eq!(space.notice_text(), Some("Undid create note."));
+        space.redo();
+        pump_ok(&mut space, &host);
+        assert_eq!(read(&rel), created, "redo puts the same bytes back");
+        assert_eq!(space.notice_text(), Some("Redid create note."));
+        assert_eq!((space.undo.undo_len(), space.undo.redo_len()), (1, 0));
+
+        // Move the never-positioned Alpha, then undo: x/y are gone again.
+        let view = wait_snapshot(&host, has_note("A/Untitled.md"));
+        space.prepare(&view, canvas(), 1.0);
+        let fixture_alpha = read(&fixture_root().join("A/Alpha.md"));
+        let alpha = space.card_screen_rect("A/Alpha.md").unwrap();
+        drag(&mut space, &view, alpha.center(), egui::vec2(60.0, 30.0));
+        pump_ok(&mut space, &host);
+        assert_ne!(read(&root.join("A/Alpha.md")), fixture_alpha);
+        space.undo();
+        pump_ok(&mut space, &host);
+        assert_eq!(read(&root.join("A/Alpha.md")), fixture_alpha);
+        assert_eq!(space.notice_text(), Some("Undid move card."));
+        let view = wait_snapshot(&host, |v| {
+            v.snapshot.as_ref().is_some_and(|s| {
+                s.index.notes["A/Alpha.md"].rect.is_none() && s.index.notes.contains_key("A/Untitled.md")
+            })
+        });
+
+        // Resize Beta from its grip, then undo: w/h are back.
+        space.prepare(&view, canvas(), 2.0);
+        let fixture_beta = read(&fixture_root().join("A/Beta.md"));
+        let beta = space.card_screen_rect("A/Beta.md").unwrap();
+        drag(&mut space, &view, beta.max - egui::vec2(4.0, 4.0), egui::vec2(50.0, 30.0));
+        pump_ok(&mut space, &host);
+        let resized = frontmatter::read_layout(&frontmatter::split(&read(&root.join("A/Beta.md"))));
+        assert_eq!((resized.w, resized.h), (Some(280.0), Some(180.0)));
+        space.undo();
+        pump_ok(&mut space, &host);
+        assert_eq!(read(&root.join("A/Beta.md")), fixture_beta);
+        assert_eq!(space.notice_text(), Some("Undid resize card."));
+        let view = wait_snapshot(&host, |v| {
+            v.snapshot.as_ref().is_some_and(|s| s.index.notes["A/Beta.md"].layout.w.is_none())
+        });
+        space.prepare(&view, canvas(), 3.0);
+        assert_eq!(space.card_screen_rect("A/Beta.md"), Some(beta));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_conflict_drops_the_entry_and_writes_nothing() {
+        let (root, host, view) = host_on_copy("space-undo-conflict");
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        let beta = space.card_screen_rect("A/Beta.md").unwrap();
+        drag(&mut space, &view, beta.center(), egui::vec2(40.0, 0.0));
+        pump_ok(&mut space, &host);
+        let path = root.join("A/Beta.md");
+        let edited = format!("{}Edited in Obsidian.\n", read(&path));
+        edit_outside(&path, &edited);
+        space.undo();
+        let report = pump_until_report(&mut space, &host);
+        assert_eq!(
+            report.failure.map(|f| f.kind),
+            Some(WriteFailureKind::Conflict)
+        );
+        assert_eq!(read(&path), edited, "the outside edit is kept");
+        assert_eq!((space.undo.undo_len(), space.undo.redo_len()), (0, 0));
+        assert_eq!(
+            space.notice_text(),
+            Some("Can’t undo: a note changed since. Your files were left as they are.")
+        );
+        assert_eq!(space.notice.as_ref().unwrap().kind, notice::NoticeKind::Error);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nothing_to_undo_shows_no_notice() {
+        let mut space = Space::default();
+        space.undo();
+        space.redo();
+        assert!(space.outbox.is_empty());
+        assert_eq!(space.notice, None);
+        let view = ab_view(Some(0.0));
+        space.prepare(&view, canvas(), 0.0);
+        space.undo();
+        space.redo();
+        assert!(space.outbox.is_empty() && space.notice.is_none());
+    }
+
+    #[test]
+    fn failed_create_and_move_show_their_copy() {
+        let view = ab_view(Some(0.0));
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        let create = interact::create_note_request(&index_of(&view), "A", DVec2::ZERO);
+        space.in_flight.insert(1, Sent::new(create));
+        space.on_report(&failed(1, WriteFailureKind::Exists));
+        assert_eq!(
+            space.notice_text(),
+            Some("Couldn’t create a note here. Check that the folder is writable, then try again.")
+        );
+        assert_eq!(space.pending_select, None);
+
+        let old = space.card_screen_rect("A/Beta.md").unwrap();
+        let cases = [
+            (
+                WriteFailureKind::Failed,
+                "Couldn’t save that change. Check that the vault folder is writable, then try again.",
+            ),
+            (
+                WriteFailureKind::Conflict,
+                "This note changed outside Tapestry. It has been reloaded; try again.",
+            ),
+        ];
+        for (kind, copy) in cases {
+            drag(&mut space, &view, old.center(), egui::vec2(30.0, 0.0));
+            let tickets = send_fake(&mut space);
+            space.on_report(&failed(tickets[0], kind));
+            assert_eq!(space.notice_text(), Some(copy));
+            space.prepare(&view, canvas(), 1.0);
+            assert_eq!(space.card_screen_rect("A/Beta.md"), Some(old), "snapped back");
+        }
+        // Nothing was written, so nothing can be undone.
+        assert_eq!(space.undo.undo_len(), 0);
+    }
+
+    #[test]
+    fn new_note_queues_a_create_at_the_canvas_centre_in_the_focus_folder() {
+        for (view, center) in [
+            (nested_view(), DVec2::new(300.0, 200.0)),
+            (ab_view(Some(0.0)), DVec2::new(1000.0, 500.0)),
+        ] {
+            let mut space = Space::default();
+            at_a(&mut space, &view, center);
+            // The canvas centre is the camera centre, in the focus folder.
+            let focus = space.camera.focus.clone();
+            let c = space.camera.center;
+            space.new_note(&view);
+            let [Sent { request, entry: None }] = &space.outbox[..] else {
+                panic!("{:?}", space.outbox);
+            };
+            assert_eq!(request.kind, WriteKind::Edit(Op::CreateNote));
+            let [VaultCmd::CreateNote { rel, body }] = &request.cmds[..] else {
+                panic!("{:?}", request.cmds);
+            };
+            let expected = if focus.is_empty() {
+                "Untitled.md".to_owned()
+            } else {
+                format!("{focus}/Untitled.md")
+            };
+            assert_eq!(rel, &expected);
+            let layout = frontmatter::read_layout(&frontmatter::split(body));
+            assert_eq!(
+                (layout.x, layout.y),
+                (Some(round1(c.x - 115.0)), Some(round1(c.y - 75.0))),
+                "{body}"
+            );
         }
     }
 
@@ -1217,7 +1570,7 @@ mod tests {
         space.apply_gesture(&view, Gesture::DoubleClick { pos: c }, 0.1);
         assert!(matches!(
             &space.outbox[..],
-            [WriteRequest { cmds, .. }]
+            [Sent { request: WriteRequest { cmds, .. }, .. }]
                 if matches!(&cmds[..], [tapestry_vault::VaultCmd::CreateNote { rel, .. }] if rel == "Untitled.md")
         ));
 

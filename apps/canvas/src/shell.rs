@@ -55,6 +55,7 @@ pub enum PaletteAction {
     Navigate(NavigationTarget),
     OpenVault,
     OpenExplorer,
+    NewNote,
 }
 
 /// What fills the main window. The graph workspace is the default; every
@@ -160,9 +161,10 @@ pub fn route_palette_action(_current: &Destination, action: &PaletteAction) -> D
         PaletteAction::OpenTerminals => Destination::Terminals,
         PaletteAction::OpenNotes => Destination::Notes,
         PaletteAction::OpenEditor(path) => Destination::File(path.clone()),
-        PaletteAction::Navigate(_) | PaletteAction::OpenVault | PaletteAction::OpenExplorer => {
-            Destination::Graph
-        }
+        PaletteAction::Navigate(_)
+        | PaletteAction::OpenVault
+        | PaletteAction::OpenExplorer
+        | PaletteAction::NewNote => Destination::Graph,
     }
 }
 
@@ -420,6 +422,7 @@ pub fn palette_entries(view: &VaultView, editor_tabs: &[PathBuf]) -> Vec<Palette
             PaletteGroup::Commands,
             PaletteAction::OpenExplorer,
         ),
+        palette_entry("New note", PaletteGroup::Commands, PaletteAction::NewNote),
     ];
     entries.extend(editor_tabs.iter().map(|path| {
         PaletteEntry {
@@ -1462,7 +1465,34 @@ mod tests {
             ),
             (PaletteAction::OpenVault, Destination::Graph),
             (PaletteAction::OpenExplorer, Destination::Graph),
+            (PaletteAction::NewNote, Destination::Graph),
         ]
+    }
+
+    #[test]
+    fn palette_lists_new_note_and_routes_it_to_the_graph() {
+        for status in [VaultStatus::Loading, VaultStatus::Ready] {
+            let view = VaultView {
+                status,
+                snapshot: None,
+            };
+            let entries = palette_entries(&view, &[]);
+            let new_note: Vec<_> = entries.iter().filter(|e| e.label == "New note").collect();
+            assert_eq!(new_note.len(), 1);
+            assert_eq!(new_note[0].group, PaletteGroup::Commands);
+            assert_eq!(new_note[0].action, PaletteAction::NewNote);
+        }
+        for start in [
+            Destination::Graph,
+            Destination::Simulation,
+            Destination::Terminals,
+            Destination::File(PathBuf::from("/vault/a.md")),
+        ] {
+            assert_eq!(
+                route_palette_action(&start, &PaletteAction::NewNote),
+                Destination::Graph
+            );
+        }
     }
 
     #[test]

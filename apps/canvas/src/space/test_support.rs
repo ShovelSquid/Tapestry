@@ -78,6 +78,12 @@ pub fn temp_nested_vault(label: &str) -> PathBuf {
     root
 }
 
+/// Writes `text` to a vault file behind the Store's back, as another app
+/// (Obsidian, an editor) would.
+pub fn edit_outside(path: &Path, text: &str) {
+    std::fs::write(path, text).expect("write the file outside the Store");
+}
+
 /// The host's view once `ready` holds (5 s deadline).
 pub fn wait_snapshot(host: &VaultHost, mut ready: impl FnMut(&VaultView) -> bool) -> VaultView {
     let deadline = Instant::now() + Duration::from_secs(5);

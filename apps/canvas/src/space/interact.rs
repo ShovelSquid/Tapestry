@@ -43,7 +43,6 @@ pub enum Op {
 }
 
 impl Op {
-    #[cfg_attr(not(test), expect(dead_code, reason = "undo notices arrive in 03-05 Task 3"))]
     pub fn label(self) -> &'static str {
         match self {
             Op::CreateNote => "create note",
@@ -60,9 +59,7 @@ impl Op {
 #[derive(Debug, Clone, PartialEq)]
 pub enum WriteKind {
     Edit(Op),
-    #[expect(dead_code, reason = "undo arrives in 03-05 Task 3")]
     Undo(Op),
-    #[expect(dead_code, reason = "redo arrives in 03-05 Task 3")]
     Redo(Op),
     #[expect(dead_code, reason = "in-card editing saves bodies from 03-06")]
     SaveBody { rel: String },
