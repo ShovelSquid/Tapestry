@@ -331,6 +331,22 @@ pub fn note_world_center(note: &tapestry_vault::index::NoteMeta) -> [f64; 2] {
     ]
 }
 
+/// Smallest and largest zoom the stub camera accepts from a folder's
+/// `world-scale`.
+pub const CAMERA_MIN_ZOOM: f64 = 0.05;
+pub const CAMERA_MAX_ZOOM: f64 = 20.0;
+/// How far past the canvas edge a marker may sit and still be painted.
+pub const CAMERA_MARKER_MARGIN: f32 = 24.0;
+
+/// Each folder's world point and scale, keyed by `FolderMeta.rel`.
+pub fn folder_world_centers(
+    index: &tapestry_vault::index::VaultIndex,
+) -> std::collections::BTreeMap<String, ([f64; 2], f64)> {
+    // RED stub.
+    let _ = index;
+    std::collections::BTreeMap::new()
+}
+
 /// One mark the workspace paints, already placed through the camera.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceMarker {
@@ -1780,6 +1796,143 @@ mod tests {
         );
     }
 
+    fn view_of(folders: &[&str], notes: Vec<ScannedNote>) -> VaultView {
+        let index = VaultIndex::build(&Scan {
+            root: "/vault".into(),
+            folders: folders.iter().map(|folder| folder.to_string()).collect(),
+            notes,
+            skipped: Vec::new(),
+            truncated: false,
+        });
+        VaultView {
+            status: VaultStatus::Ready,
+            snapshot: Some(VaultSnapshot {
+                root: "/vault".into(),
+                index: std::sync::Arc::new(index),
+            }),
+        }
+    }
+
+    #[test]
+    fn camera_folder_targets_center_their_marker_and_match_navigation() {
+        let view = view_of(
+            &["", "Research", "Research/Deep", "Mapped", "Empty"],
+            vec![
+                scanned("Research/Alpha.md"),
+                scanned("Research/Beta.md"),
+                scanned("Research/Deep/Gamma.md"),
+                scanned("Mapped/Other.md"),
+                scanned_text(
+                    "Mapped/Mapped.md",
+                    "---\nworld-x: 500\nworld-y: -200\nworld-scale: 2\n---\n",
+                ),
+            ],
+        );
+        let canvas = camera_canvas();
+        let index = &view.snapshot.as_ref().unwrap().index;
+        let alpha = world_of(&view, "Research/Alpha.md");
+        let beta = world_of(&view, "Research/Beta.md");
+        let gamma = world_of(&view, "Research/Deep/Gamma.md");
+        let centers = folder_world_centers(index);
+        let close = |actual: Option<&([f64; 2], f64)>, expected: ([f64; 2], f64)| {
+            let (center, scale) = *actual.unwrap_or_else(|| panic!("missing folder, expected {expected:?}"));
+            assert!(
+                (center[0] - expected.0[0]).abs() < 1e-9
+                    && (center[1] - expected.0[1]).abs() < 1e-9
+                    && scale == expected.1,
+                "expected {expected:?}, got {:?}",
+                (center, scale)
+            );
+        };
+        close(
+            centers.get("Research"),
+            (
+                [
+                    (alpha[0] + beta[0] + gamma[0]) / 3.0,
+                    (alpha[1] + beta[1] + gamma[1]) / 3.0,
+                ],
+                1.0,
+            ),
+        );
+        close(centers.get("Research/Deep"), (gamma, 1.0));
+        close(centers.get("Mapped"), ([500.0, -200.0], 2.0));
+        close(centers.get("Empty"), ([0.0, 0.0], 1.0));
+
+        for rel in ["Research", "Research/Deep", "Mapped", "Empty"] {
+            let resolved =
+                resolve_navigation(&view, &NavigationTarget::new(NavigationKind::Folder, rel)).unwrap();
+            assert_eq!(Some(&(resolved.center, resolved.scale)), centers.get(rel), "{rel}");
+        }
+
+        let row = explorer_rows(&view)
+            .into_iter()
+            .find(|row| matches!(row, ExplorerRow::Folder { key, .. } if key == "Mapped"))
+            .unwrap();
+        let mut camera = GraphCamera::default();
+        assert!(camera.navigate(&view, explorer_navigation_target(&view, &row).unwrap()));
+        let markers = workspace_markers(&view, &camera, canvas);
+        let mapped = marker(&markers, NavigationKind::Folder, "Mapped");
+        assert!(mapped.focused);
+        assert_near(mapped.at, canvas.center(), 1e-3);
+        assert_eq!(markers.last(), Some(mapped));
+        assert_eq!(camera.zoom(), 2.0);
+        assert_near(
+            camera.world_to_screen(canvas, [510.0, -200.0]),
+            canvas.center() + egui::vec2(20.0, 0.0),
+            1e-3,
+        );
+        assert!(
+            !markers
+                .iter()
+                .any(|marker| marker.kind == NavigationKind::Folder && marker.key.is_empty()),
+            "the root folder gets no marker: {markers:?}"
+        );
+    }
+
+    #[test]
+    fn camera_zoom_is_clamped_and_bad_scales_fall_back_to_one() {
+        let focused = |center: [f64; 2], scale: f64| GraphCamera {
+            focus: Some(ResolvedNavigation {
+                target: NavigationTarget::new(NavigationKind::Folder, "Mapped"),
+                title: "Mapped".into(),
+                center,
+                scale,
+            }),
+        };
+        for (scale, zoom) in [(2.0, 2.0), (0.0, 1.0), (-3.0, 1.0), (1e9, 20.0), (1e-9, 0.05)] {
+            assert_eq!(focused([0.0, 0.0], scale).zoom(), zoom, "scale {scale}");
+        }
+        assert_eq!(focused([0.0, 0.0], f64::NAN).zoom(), 1.0);
+        assert_eq!(focused([0.0, 0.0], f64::INFINITY).zoom(), 1.0);
+        assert_eq!(GraphCamera::default().zoom(), 1.0);
+        assert_eq!(focused([f64::NAN, 3.0], 1.0).center(), [0.0, 0.0]);
+        assert_eq!(focused([3.0, f64::INFINITY], 1.0).center(), [0.0, 0.0]);
+        assert_eq!(focused([3.0, -4.0], 1.0).center(), [3.0, -4.0]);
+    }
+
+    #[test]
+    fn camera_markers_skip_off_canvas_and_non_finite_positions() {
+        let view = view_of(
+            &[""],
+            vec![
+                scanned_text("Far.md", "---\nx: 1.0e300\ny: 0\n---\n"),
+                scanned_text("Wide.md", "---\nx: 5000\ny: 0\n---\n"),
+                scanned("Plain.md"),
+            ],
+        );
+        let index = &view.snapshot.as_ref().unwrap().index;
+        assert!(index.notes.get("Far.md").unwrap().rect.is_some(), "Far.md must be positioned by frontmatter");
+        assert!(index.notes.get("Wide.md").unwrap().rect.is_some(), "Wide.md must be positioned by frontmatter");
+        let canvas = camera_canvas();
+        let markers = workspace_markers(&view, &GraphCamera::default(), canvas);
+        let keys: Vec<&str> = markers.iter().map(|marker| marker.key.as_str()).collect();
+        assert_eq!(keys, vec!["plain.md"], "{markers:?}");
+        for marker in &markers {
+            assert!(marker.at.x.is_finite() && marker.at.y.is_finite());
+            assert!(canvas.expand(CAMERA_MARKER_MARGIN).contains(marker.at), "{marker:?}");
+        }
+    }
+
     fn painted_circles(view: &VaultView, camera: &GraphCamera) -> Vec<egui::epaint::CircleShape> {
         fn collect(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::CircleShape>) {
             match shape {
@@ -2274,6 +2427,14 @@ mod tests {
         let (none, alone) = workspace_overlay_rects(canvas, false, true);
         assert_eq!(none, None);
         assert_eq!(alone.unwrap().min, canvas.left_top() + egui::vec2(16.0, 16.0));
+    }
+
+    fn scanned_text(rel: &str, text: &str) -> ScannedNote {
+        ScannedNote {
+            text: Some(text.into()),
+            len: text.len() as u64,
+            ..scanned(rel)
+        }
     }
 
     fn scanned(rel: &str) -> ScannedNote {
