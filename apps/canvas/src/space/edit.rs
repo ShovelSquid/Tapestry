@@ -6,16 +6,21 @@
 //! The buffer holds the body only; the frontmatter never enters it, and
 //! nothing here touches the file system.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use eframe::egui;
 use egui::Galley;
-use egui::text::{CCursor, CCursorRange};
-use tapestry_vault::VaultCmd;
-use tapestry_vault::index::NoteMeta;
+use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
+use tapestry_vault::index::{NoteMeta, key};
 use tapestry_vault::layout::fnv1a64;
+use tapestry_vault::links::LinkError;
+use tapestry_vault::{VaultCmd, VaultIndex};
 
+use super::describe::{DescribeMode, DescriptionField};
 use super::interact::{WriteKind, WriteRequest};
+use crate::shell::{self, NavigationKind, PaletteAction};
+use crate::vault_host::VaultView;
 
 /// Idle time after the last keystroke before the body is saved.
 pub const AUTOSAVE_SECONDS: f64 = 0.4;
@@ -30,6 +35,11 @@ pub const COPY_LOAD_FILE: &str = "Load the file";
 pub const COPY_LOAD_ARMED: &str = "Discard my edits?";
 pub const COPY_KEEP_MINE: &str = "Keep my version";
 pub const COPY_KEEP_ARMED: &str = "Replace the file?";
+/// The `[[` popup with nothing to offer (the Cmd-K palette's copy).
+pub const COPY_NO_MATCH: &str = "No matches. Try a different search.";
+/// The `[[` popup's width and visible rows (UI-SPEC).
+pub const POPUP_WIDTH: f32 = 320.0;
+pub const POPUP_ROWS: usize = 8;
 
 /// The two ways out of a conflict, each confirmed by a second click.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +95,8 @@ pub struct CardEditor {
     pub conflict: Option<Conflict>,
     /// A cursor (char index) to place, with focus, on the next frame.
     pub cursor: Option<usize>,
+    /// The caret as a byte offset into `text`, as last drawn.
+    pub caret: usize,
     /// The last save failed: autosave waits for the next keystroke.
     pub failed: bool,
 }
@@ -104,8 +116,15 @@ impl CardEditor {
             saving: false,
             conflict: None,
             cursor: Some(cursor.map_or(end, |c| c.min(end))),
+            caret: 0,
             failed: false,
         }
+    }
+
+    /// Gives the editor the keyboard back with the caret where it was.
+    pub fn refocus(&mut self) {
+        let at = floor_boundary(&self.text, self.caret);
+        self.cursor = Some(self.text[..at].chars().count());
     }
 
     /// The buffer changed at `now`.
@@ -232,6 +251,244 @@ impl CardEditor {
     pub fn exit(&mut self) -> Option<WriteRequest> {
         self.flush()
     }
+}
+
+/// The largest char boundary of `text` at or before `byte`.
+fn floor_boundary(text: &str, byte: usize) -> usize {
+    let mut at = byte.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// The byte offset of char index `c` in `text`.
+fn byte_of(text: &str, c: usize) -> usize {
+    text.char_indices().nth(c).map_or(text.len(), |(b, _)| b)
+}
+
+/// An open `[[` before the caret: its byte start and the query typed after
+/// it. None once the link is closed, a line ends, or the text after `[[`
+/// is link syntax (`]`, `[`, `|`, `#`, `^`) rather than a search.
+pub fn link_query(text: &str, cursor_byte: usize) -> Option<(usize, String)> {
+    let before = text.get(..cursor_byte)?;
+    let start = before.as_bytes().windows(2).rposition(|w| w == [b'[', b'['])?;
+    let query = &before[start + 2..];
+    if query.contains(['\n', ']', '[', '|', '#', '^']) {
+        return None;
+    }
+    Some((start, query.to_owned()))
+}
+
+/// A note the popup offers: `(rel, title, folder)`.
+pub type Candidate = (String, String, String);
+
+/// The notes `[[query` can link to from `editing_rel`, ranked by the Cmd-K
+/// palette's matcher (one ranking behaviour app-wide).
+pub fn candidates(view: &VaultView, editing_rel: &str, query: &str) -> Vec<Candidate> {
+    let Some(snapshot) = &view.snapshot else {
+        return Vec::new();
+    };
+    let by_key: HashMap<String, &NoteMeta> = snapshot
+        .index
+        .notes
+        .values()
+        .map(|n| (key(&n.rel), n))
+        .collect();
+    let entries: Vec<_> = shell::palette_entries(view, &[])
+        .into_iter()
+        .filter(|e| matches!(&e.action, PaletteAction::Navigate(t) if t.kind == NavigationKind::Note))
+        .collect();
+    shell::fuzzy_rank(query, &entries)
+        .into_iter()
+        .filter_map(|i| {
+            let PaletteAction::Navigate(target) = &entries[i].action else {
+                return None;
+            };
+            let note = by_key.get(&target.key)?;
+            (note.rel != editing_rel).then(|| (note.rel.clone(), note.title.clone(), note.folder.clone()))
+        })
+        .collect()
+}
+
+/// Where the `[[` popup is in its flow.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompleteStage {
+    /// Choosing a note.
+    Pick,
+    /// `target` was chosen; its description is being typed.
+    Describe {
+        target: String,
+        field: DescriptionField,
+    },
+}
+
+/// The `[[` autocomplete beside the edited card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkComplete {
+    /// The byte where `[[` starts in the buffer.
+    pub start: usize,
+    pub query: String,
+    pub selected: usize,
+    pub stage: CompleteStage,
+    /// The ranked notes for `query` in the current snapshot.
+    pub rows: Vec<Candidate>,
+    /// Screen point 4 px below the caret's row.
+    pub anchor: egui::Pos2,
+    /// The selection moved by a key this frame: scroll it into view.
+    moved: bool,
+}
+
+impl LinkComplete {
+    pub fn new(start: usize, query: String) -> Self {
+        LinkComplete {
+            start,
+            query,
+            selected: 0,
+            stage: CompleteStage::Pick,
+            rows: Vec::new(),
+            anchor: egui::Pos2::ZERO,
+            moved: false,
+        }
+    }
+
+    /// Re-ranks against `view`, keeping the selection in range.
+    pub fn refresh(&mut self, view: &VaultView, editing_rel: &str) {
+        self.rows = candidates(view, editing_rel, &self.query);
+        self.clamp();
+    }
+
+    pub fn clamp(&mut self) {
+        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+    }
+
+    /// The no-match copy when there is nothing to pick.
+    pub fn empty_copy(&self) -> Option<&'static str> {
+        self.rows.is_empty().then_some(COPY_NO_MATCH)
+    }
+
+    /// Up (-1) or Down (+1).
+    pub fn step(&mut self, by: isize) {
+        let last = self.rows.len().saturating_sub(1);
+        self.selected = self.selected.saturating_add_signed(by).min(last);
+        self.moved = true;
+    }
+
+    /// Picks row `row`: the popup becomes the description field.
+    pub fn pick(&mut self, row: usize) -> bool {
+        let Some((rel, ..)) = self.rows.get(row) else {
+            return false;
+        };
+        self.selected = row;
+        self.stage = CompleteStage::Describe {
+            target: rel.clone(),
+            field: DescriptionField::new(DescribeMode::Create, ""),
+        };
+        true
+    }
+
+    /// The byte just past `[[query` in the buffer.
+    pub fn end(&self) -> usize {
+        self.start + 2 + self.query.len()
+    }
+}
+
+/// Replaces `[[query` with the described link the shared builder makes for
+/// `target` (escaped pipe on a table line) and puts the cursor after it.
+pub fn insert_link(
+    editor: &mut CardEditor,
+    complete: &LinkComplete,
+    index: &VaultIndex,
+    target: &str,
+    description: &str,
+    now: f64,
+) -> Result<(), LinkError> {
+    let text = &editor.text;
+    let start = floor_boundary(text, complete.start);
+    let end = floor_boundary(text, complete.end()).max(start);
+    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+    let in_table = text[line_start..line_end].trim().starts_with('|');
+    let link = index.build_link(target, None, description, in_table)?;
+    editor.text.replace_range(start..end, &link);
+    let after = start + link.len();
+    editor.caret = after;
+    editor.cursor = Some(editor.text[..after].chars().count());
+    editor.edited(now);
+    Ok(())
+}
+
+/// Takes Up, Down, Enter and Esc out of this frame's input (before the
+/// card's TextEdit sees them) for the open `[[` popup.
+pub fn take_popup_keys(ui: &egui::Ui) -> Vec<egui::Key> {
+    let mut keys = Vec::new();
+    ui.input_mut(|i| {
+        i.events.retain(|e| match e {
+            egui::Event::Key {
+                key: key @ (egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::Enter | egui::Key::Escape),
+                pressed,
+                ..
+            } => {
+                if *pressed {
+                    keys.push(*key);
+                }
+                false
+            }
+            _ => true,
+        });
+    });
+    keys
+}
+
+/// The `[[` popup at `complete.anchor`: up to POPUP_ROWS rows of title
+/// (14 pt) and folder (12 pt FAINT monospace), the full path in a tooltip,
+/// or the no-match copy. Returns a clicked row.
+pub fn show_popup(ctx: &egui::Context, id: egui::Id, complete: &mut LinkComplete, root: &std::path::Path) -> Option<usize> {
+    let mut clicked = None;
+    let moved = std::mem::take(&mut complete.moved);
+    egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(complete.anchor)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width(POPUP_WIDTH);
+                if let Some(copy) = complete.empty_copy() {
+                    ui.label(egui::RichText::new(copy).size(14.0));
+                    return;
+                }
+                let row_h = ui.spacing().interact_size.y.max(14.0 * 1.4) + ui.spacing().item_spacing.y;
+                egui::ScrollArea::vertical()
+                    .max_height(POPUP_ROWS as f32 * row_h)
+                    .show(ui, |ui| {
+                        for (i, (rel, title, folder)) in complete.rows.iter().enumerate() {
+                            let mut job = LayoutJob::default();
+                            job.append(title, 0.0, TextFormat::simple(egui::FontId::proportional(14.0), crate::INK));
+                            if !folder.is_empty() {
+                                job.append(
+                                    &format!("    {folder}"),
+                                    0.0,
+                                    TextFormat::simple(egui::FontId::monospace(12.0), crate::FAINT),
+                                );
+                            }
+                            job.wrap = TextWrapping {
+                                max_width: POPUP_WIDTH - 2.0 * ui.spacing().button_padding.x,
+                                max_rows: 1,
+                                break_anywhere: true,
+                                overflow_character: Some('…'),
+                            };
+                            let path = root.join(rel).display().to_string();
+                            let response = ui.selectable_label(i == complete.selected, job).on_hover_text(path);
+                            if moved && i == complete.selected {
+                                response.scroll_to_me(None);
+                            }
+                            if response.clicked() {
+                                clicked = Some(i);
+                            }
+                        }
+                    });
+            });
+        });
+    clicked
 }
 
 /// The edited card's TextEdit id.
@@ -369,6 +626,9 @@ pub fn show_editor(
                     || before.is_some_and(|b| b != editor.text);
                 if changed {
                     editor.edited(now);
+                }
+                if let Some(range) = out.cursor_range {
+                    editor.caret = byte_of(&editor.text, range.primary.index.0);
                 }
                 if editor.text.is_empty() {
                     let job = egui::text::LayoutJob::simple(
@@ -586,6 +846,184 @@ mod tests {
         ));
         // A clean editor has nothing to flush.
         assert_eq!(beta_editor().exit(), None);
+    }
+
+    #[test]
+    fn link_query_detects_an_open_double_bracket() {
+        assert_eq!(link_query("see [[gam", 9), Some((4, "gam".into())));
+        let closed = "see [[gam]] x";
+        assert_eq!(link_query(closed, closed.find(" x").unwrap()), None);
+        assert_eq!(link_query("see [[ga\nm", 11), None, "a newline ends it");
+        let open = "x[[";
+        assert_eq!(link_query(&open[1..], 2), Some((0, String::new())));
+        assert_eq!(link_query("a [[b|c", 7), None, "an alias is typed by hand");
+        assert_eq!(link_query("a [[b#c", 7), None);
+        // Only the text before the caret counts.
+        assert_eq!(link_query("see [[gam and more", 9), Some((4, "gam".into())));
+        assert_eq!(link_query("plain text", 5), None);
+        assert_eq!(link_query("é [[x", 2), None, "not a char boundary");
+    }
+
+    #[test]
+    fn autocomplete_ranks_with_the_palette_matcher_and_clamps_selection() {
+        let view = nested_view();
+        let rows = candidates(&view, "A/Beta.md", "gam");
+        assert_eq!(
+            rows.first(),
+            Some(&("A/B/C/Gamma.md".to_owned(), "Gamma".to_owned(), "A/B/C".to_owned()))
+        );
+        // Exactly fuzzy_rank's order over the palette's note entries.
+        let entries: Vec<_> = shell::palette_entries(&view, &[])
+            .into_iter()
+            .filter(|e| matches!(&e.action, PaletteAction::Navigate(t) if t.kind == NavigationKind::Note))
+            .collect();
+        use crate::shell::fuzzy_rank as palette_rank;
+        let ranked: Vec<String> = palette_rank("gam", &entries)
+            .into_iter()
+            .filter_map(|i| match &entries[i].action {
+                PaletteAction::Navigate(t) => Some(t.key.clone()),
+                _ => None,
+            })
+            .filter(|k| k != &key("A/Beta.md"))
+            .collect();
+        let keys: Vec<String> = rows.iter().map(|r| key(&r.0)).collect();
+        assert_eq!(keys, ranked);
+        // The edited note is never offered.
+        assert!(candidates(&view, "A/B/C/Gamma.md", "gam").iter().all(|r| r.0 != "A/B/C/Gamma.md"));
+
+        let names = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];
+        let texts: Vec<(String, String)> =
+            names.iter().map(|n| (format!("A/{n}.md"), format!("{n}\n"))).collect();
+        let small = crate::space::test_support::view_of(
+            &["A"],
+            texts.iter().map(|(r, t)| (r.as_str(), t.as_str())).collect(),
+        );
+        let mut c = LinkComplete::new(0, String::new());
+        c.refresh(&small, "A/Beta.md");
+        assert_eq!(c.rows.len(), 4, "an empty query lists the other notes");
+        assert_eq!(c.selected, 0, "the first row is selected");
+        c.selected = 3;
+        c.query = "epsil".into();
+        c.refresh(&small, "A/Beta.md");
+        assert_eq!(c.rows.len(), 1);
+        assert_eq!(c.selected, 0, "clamped");
+        c.step(1);
+        assert_eq!(c.selected, 0);
+        c.query = "zzqq".into();
+        c.refresh(&small, "A/Beta.md");
+        assert!(c.rows.is_empty());
+        assert_eq!(c.empty_copy(), Some("No matches. Try a different search."));
+        assert!(!c.pick(0));
+    }
+
+    #[test]
+    fn picking_a_note_and_describing_inserts_the_shared_builder_output() {
+        let view = nested_view();
+        let index = index_of(&view);
+        let describe = |before: &str, after: &str, in_table: bool| {
+            let mut ed = CardEditor::open(&index.notes["A/Alpha.md"], None);
+            ed.text = format!("{before}{after}");
+            ed.caret = before.len();
+            let (start, query) = link_query(&ed.text, ed.caret).expect("an open link");
+            let mut c = LinkComplete::new(start, query);
+            c.refresh(&view, "A/Alpha.md");
+            assert_eq!(c.rows[0].0, "A/B/C/Gamma.md");
+            assert!(c.pick(c.selected));
+            let CompleteStage::Describe { target, field } = &mut c.stage else {
+                panic!("the description field follows a pick");
+            };
+            assert_eq!(target, "A/B/C/Gamma.md");
+            assert_eq!(field.helper(), "Enter to connect · Esc to cancel");
+            field.text = "the deep note".into();
+            let description = field.submit().expect("a valid description");
+            let target = target.clone();
+            insert_link(&mut ed, &c, &index, &target, &description, 2.0).unwrap();
+            let link = index.build_link("A/B/C/Gamma.md", None, "the deep note", in_table).unwrap();
+            let prefix = &before[..start];
+            assert_eq!(ed.text, format!("{prefix}{link}{after}"));
+            assert_eq!(ed.cursor, Some(format!("{prefix}{link}").chars().count()));
+            assert_eq!(ed.changed_at, 2.0);
+            assert!(ed.is_dirty());
+            link
+        };
+        let link = describe("Alpha links [[gam", "", false);
+        assert!(link.ends_with("Gamma|the deep note]]"), "{link}");
+        // In a table the pipe is escaped.
+        let link = describe("| x | [[gam", " |\n", true);
+        assert!(link.contains("\\|"), "{link}");
+        // Text after the caret stays where it was.
+        describe("see [[gam", " and more", false);
+    }
+
+    #[test]
+    fn escape_closes_the_popup_and_keeps_the_typed_text() {
+        let view = nested_view();
+        let index = index_of(&view);
+        let mut space = Space::default();
+        let target = NavigationTarget::new(NavigationKind::Note, "A/Beta.md");
+        assert!(space.navigate_now(&view, target));
+        space.prepare(&view, canvas(), 0.0);
+        space.request_edit(&index, "A/Beta.md", EditCursor::End);
+        let body = space.editor.as_ref().unwrap().text.clone();
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut h = Headless::new();
+        h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        h.frame(&mut space, &view, canvas(), 0.1, vec![egui::Event::Text("see [[".into())]);
+        let complete = space.complete.as_ref().expect("the popup opens");
+        assert_eq!((complete.query.as_str(), complete.stage.clone()), ("", CompleteStage::Pick));
+        assert!(complete.rows.len() > 2, "an empty query lists notes");
+
+        // Down then Up move the selection; neither reaches the text.
+        h.frame(&mut space, &view, canvas(), 0.12, vec![key(egui::Key::ArrowDown)]);
+        assert_eq!(space.complete.as_ref().unwrap().selected, 1);
+        h.frame(&mut space, &view, canvas(), 0.13, vec![key(egui::Key::ArrowUp)]);
+        assert_eq!(space.complete.as_ref().unwrap().selected, 0);
+        h.frame(&mut space, &view, canvas(), 0.14, vec![key(egui::Key::ArrowDown)]);
+
+        // The query follows the typing; the selection stays in range.
+        h.frame(&mut space, &view, canvas(), 0.15, vec![egui::Event::Text("gam".into())]);
+        let complete = space.complete.as_ref().expect("still open");
+        assert_eq!(complete.query, "gam");
+        assert_eq!(complete.rows[0].0, "A/B/C/Gamma.md");
+        assert!(complete.selected < complete.rows.len());
+        let shapes = h.frame(&mut space, &view, canvas(), 0.16, Vec::new());
+        let texts: Vec<String> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t.starts_with("Gamma    A/B/C")), "{texts:?}");
+
+        // Esc closes the popup and leaves the typed text.
+        h.frame(&mut space, &view, canvas(), 0.3, vec![key(egui::Key::Escape)]);
+        assert!(space.complete.is_none());
+        let typed = format!("{body}see [[gam");
+        assert_eq!(space.editor.as_ref().expect("still editing").text, typed);
+        h.frame(&mut space, &view, canvas(), 0.35, Vec::new());
+        assert!(h.ctx.memory(|m| m.has_focus(editor_id("A/Beta.md"))), "the editor has the keys again");
+
+        // Typing again reopens it; a pick opens the description field, and
+        // Esc there closes it with nothing inserted.
+        h.frame(&mut space, &view, canvas(), 0.4, vec![egui::Event::Text("m".into())]);
+        assert_eq!(space.complete.as_ref().unwrap().query, "gamm");
+        h.frame(&mut space, &view, canvas(), 0.5, vec![key(egui::Key::Enter)]);
+        assert!(matches!(
+            &space.complete.as_ref().unwrap().stage,
+            CompleteStage::Describe { target, .. } if target == "A/B/C/Gamma.md"
+        ));
+        assert_eq!(space.editor.as_ref().unwrap().text, format!("{typed}m"), "Enter is not typed");
+        h.frame(&mut space, &view, canvas(), 0.6, vec![egui::Event::Text("deep".into())]);
+        h.frame(&mut space, &view, canvas(), 0.7, vec![key(egui::Key::Escape)]);
+        assert!(space.complete.is_none());
+        assert_eq!(space.editor.as_ref().unwrap().text, format!("{typed}m"));
     }
 
     #[test]

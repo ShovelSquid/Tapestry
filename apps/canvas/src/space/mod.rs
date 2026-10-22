@@ -7,6 +7,7 @@
 
 pub mod camera;
 pub mod cards;
+pub mod describe;
 pub mod edit;
 pub mod frames;
 pub mod interact;
@@ -22,6 +23,7 @@ use std::sync::Arc;
 
 use eframe::egui;
 use egui::Color32;
+use egui::text::CCursor;
 use glam::DVec2;
 use tapestry_vault::VaultIndex;
 use tapestry_vault::index::{NoteMeta, key};
@@ -30,7 +32,7 @@ use tapestry_vault::layout;
 use crate::shell::{NavigationKind, NavigationTarget, workspace_overlay_rects};
 use crate::vault_host::{VaultStatus, VaultView, WriteFailureKind, WriteReport};
 use camera::{Camera, Fly, WHEEL_ZOOM_RATE};
-use edit::CardEditor;
+use edit::{CardEditor, CompleteStage, LinkComplete};
 use frames::Frames;
 use interact::{
     CanvasIntent, CardAt, EditCursor, Gesture, Interaction, Op, Place, WriteKind, WriteRequest,
@@ -161,6 +163,8 @@ pub struct Space {
     editor: Option<CardEditor>,
     /// A card to open for editing once the readable-first fly lands.
     pending_edit: Option<(String, EditCursor)>,
+    /// The `[[` autocomplete of the editor, while open.
+    complete: Option<LinkComplete>,
     /// Editors closed while their save was in flight, until it settles
     /// (a later edit is flushed then).
     parked: Vec<CardEditor>,
@@ -193,6 +197,7 @@ impl Default for Space {
             now: 0.0,
             editor: None,
             pending_edit: None,
+            complete: None,
             parked: Vec::new(),
             bodies: HashMap::new(),
         }
@@ -270,6 +275,7 @@ impl Space {
             self.notice = None;
             self.editor = None;
             self.pending_edit = None;
+            self.complete = None;
             self.parked.clear();
             self.bodies.clear();
             self.root = Some(snapshot.root.clone());
@@ -317,7 +323,10 @@ impl Space {
             if let Some(editor) = &mut self.editor {
                 match index.notes.get(&editor.rel) {
                     Some(note) => editor.on_snapshot(note),
-                    None => self.editor = None,
+                    None => {
+                        self.editor = None;
+                        self.complete = None;
+                    }
                 }
             }
             // A created note is selected as soon as its file is indexed,
@@ -460,8 +469,15 @@ impl Space {
     /// Esc on the graph: a live card move or resize snaps back with no
     /// write; otherwise the selection clears. The camera never moves.
     pub fn cancel(&mut self) {
-        // Esc precedence (UI-SPEC): a live move or resize, then edit mode
+        // Esc precedence (UI-SPEC): the `[[` popup or description field
+        // (the typed text stays), a live move or resize, then edit mode
         // (the save is flushed), then the selection.
+        if self.complete.take().is_some() {
+            if let Some(editor) = &mut self.editor {
+                editor.refocus();
+            }
+            return;
+        }
         if self.interaction.cancel() {
             return;
         }
@@ -663,6 +679,7 @@ impl Space {
     /// is still in flight waits in `parked` for its report; one with an open
     /// conflict keeps its buffer there until its card is opened again.
     fn exit_edit(&mut self) {
+        self.complete = None;
         let Some(mut editor) = self.editor.take() else {
             return;
         };
@@ -1117,7 +1134,7 @@ impl Space {
         }
         // The editor over its card's body, after every card so it gets the
         // pointer (research Pattern 2 draw order).
-        self.show_editor(ui, now);
+        self.show_editor(ui, view, now);
 
         // The Phase 2 status lines.
         match &view.status {
@@ -1175,8 +1192,8 @@ impl Space {
 
 impl Space {
     /// The in-card editor of the edited card, when its body is on screen
-    /// at a drawable size.
-    fn show_editor(&mut self, ui: &mut egui::Ui, now: f64) {
+    /// at a drawable size, with its conflict strip and `[[` autocomplete.
+    fn show_editor(&mut self, ui: &mut egui::Ui, view: &VaultView, now: f64) {
         let (Some(editor), Some(index)) = (self.editor.as_mut(), self.index.clone()) else {
             return;
         };
@@ -1202,8 +1219,89 @@ impl Space {
         if text_area.height() <= 0.0 {
             return;
         }
+
+        // The popup's keys never reach the TextEdit.
+        if let Some(complete) = &mut self.complete
+            && complete.stage == CompleteStage::Pick
+        {
+            complete.refresh(view, &editor.rel);
+            for key in edit::take_popup_keys(ui) {
+                match key {
+                    egui::Key::ArrowUp => complete.step(-1),
+                    egui::Key::ArrowDown => complete.step(1),
+                    egui::Key::Enter => {
+                        complete.pick(complete.selected);
+                    }
+                    _ => {
+                        self.complete = None;
+                        editor.refocus();
+                        break;
+                    }
+                }
+            }
+        }
+
         let mut layouter = cards::body_layouter(note, &index, q, wrap_local, crate::MUTED);
-        edit::show_editor(ui, editor, text_area, q, &mut layouter, now);
+        let output = edit::show_editor(ui, editor, text_area, q, &mut layouter, now);
+
+        // `[[` before the caret opens the popup as it is typed, and its
+        // query follows the typing; anything else closes it.
+        let query = edit::link_query(&editor.text, editor.caret);
+        match (&mut self.complete, query) {
+            (None, Some((start, query))) if output.response.changed() => {
+                let mut complete = LinkComplete::new(start, query);
+                complete.refresh(view, &editor.rel);
+                self.complete = Some(complete);
+            }
+            (Some(complete), Some((start, query)))
+                if complete.stage == CompleteStage::Pick && complete.start == start =>
+            {
+                if complete.query != query {
+                    complete.query = query;
+                    complete.refresh(view, &editor.rel);
+                }
+            }
+            (Some(complete), _) if complete.stage == CompleteStage::Pick => self.complete = None,
+            _ => {}
+        }
+        let Some(complete) = &mut self.complete else {
+            return;
+        };
+        if complete.stage == CompleteStage::Pick {
+            let caret = output.galley.pos_from_cursor(CCursor::new(editor.text[..editor.caret.min(editor.text.len())].chars().count()));
+            complete.anchor = egui::pos2(
+                output.galley_pos.x + caret.min.x,
+                output.galley_pos.y + caret.max.y + 4.0,
+            );
+        }
+        let root = self.root.clone().unwrap_or_default();
+        let popup = egui::Id::new(("space-link-complete", &editor.rel));
+        match &mut complete.stage {
+            CompleteStage::Pick => {
+                if let Some(row) = edit::show_popup(ui.ctx(), popup, complete, &root) {
+                    complete.pick(row);
+                }
+            }
+            CompleteStage::Describe { target, field } => {
+                let target = target.clone();
+                match field.show(ui.ctx(), popup.with("describe"), complete.anchor) {
+                    Some(describe::DescribeOutcome::Submit(description)) => {
+                        let done = edit::insert_link(editor, complete, &index, &target, &description, now);
+                        if done.is_err() {
+                            self.notice = Some(Notice::error(notice::COPY_LINK_REFUSED, now));
+                            editor.refocus();
+                        }
+                        self.complete = None;
+                    }
+                    Some(describe::DescribeOutcome::Cancel) => {
+                        self.complete = None;
+                        editor.refocus();
+                    }
+                    None => {}
+                }
+            }
+        }
+        ui.ctx().request_repaint();
     }
 }
 
@@ -1817,6 +1915,57 @@ mod tests {
         assert_eq!(space.selection(), Some(&Selection::Card("A/Beta.md".into())));
         space.cancel();
         assert_eq!(space.selection(), None);
+    }
+
+    #[test]
+    fn autocomplete_insert_is_saved_and_journaled_end_to_end() {
+        let (root, host, view) = host_on_copy("space-autocomplete");
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        space.request_edit(&index_of(&view), "A/Beta.md", EditCursor::End);
+        let mut h = Headless::new();
+        let mut t = 1.0;
+        let mut frame = |space: &mut Space, events: Vec<egui::Event>| {
+            t += 0.05;
+            h.frame(space, &view, canvas(), t, events);
+            t
+        };
+        frame(&mut space, Vec::new());
+        frame(&mut space, vec![egui::Event::Text("Links to [[gam".into())]);
+        assert_eq!(space.complete.as_ref().unwrap().rows[0].0, "A/B/C/Gamma.md");
+        frame(&mut space, vec![key(egui::Key::Enter)]);
+        frame(&mut space, vec![egui::Event::Text("deep".into())]);
+        let done = frame(&mut space, vec![key(egui::Key::Enter)]);
+        assert!(space.complete.is_none(), "the link went in");
+        let link = index_of(&view).build_link("A/B/C/Gamma.md", None, "deep", false).unwrap();
+        let text = space.editor.as_ref().unwrap().text.clone();
+        assert!(text.ends_with(&format!("Links to {link}")), "{text:?}");
+        // The cursor sits after the link.
+        frame(&mut space, Vec::new());
+        assert_eq!(space.editor.as_ref().unwrap().caret, text.len());
+
+        // The normal autosave writes it; the Store journals the new link.
+        space.prepare(&view, canvas(), done + 0.5);
+        assert_eq!(space.outbox.len(), 1);
+        pump_ok(&mut space, &host);
+        let file = read(&root.join("A/Beta.md"));
+        assert!(file.ends_with(&format!("Links to {link}")), "{file}");
+        let journal = tapestry_vault::journal::read(&root).unwrap();
+        let last = journal.last().expect("a journal entry");
+        match &last.event {
+            tapestry_vault::journal::Event::LinkAdded {
+                path,
+                target,
+                description,
+                ..
+            } => {
+                assert_eq!(path, "A/Beta.md");
+                assert!(target.contains("Gamma"), "{target}");
+                assert_eq!(description, "deep");
+            }
+            other => panic!("not LinkAdded: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
