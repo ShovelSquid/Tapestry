@@ -301,13 +301,25 @@ impl GraphCamera {
 
     /// The world point the camera centres on: the focus centre, else the
     /// world origin.
+    /// A non-finite centre from vault layout falls back to the origin.
     pub fn center(&self) -> [f64; 2] {
-        self.focus.as_ref().map_or([0.0, 0.0], |focus| focus.center)
+        match self.focus.as_ref().map(|focus| focus.center) {
+            Some([x, y]) if x.is_finite() && y.is_finite() => [x, y],
+            _ => [0.0, 0.0],
+        }
     }
 
-    /// World units to screen points: the focus scale, else 1.
+    /// World units to screen points: the focus scale clamped to
+    /// [CAMERA_MIN_ZOOM, CAMERA_MAX_ZOOM]; 1 for a non-finite, zero or
+    /// negative scale, or with no focus. `ResolvedNavigation.scale` keeps the
+    /// raw value; only the camera reads it sanitized.
     pub fn zoom(&self) -> f64 {
-        self.focus.as_ref().map_or(1.0, |focus| focus.scale)
+        match self.focus.as_ref().map(|focus| focus.scale) {
+            Some(scale) if scale.is_finite() && scale > 0.0 => {
+                scale.clamp(CAMERA_MIN_ZOOM, CAMERA_MAX_ZOOM)
+            }
+            _ => 1.0,
+        }
     }
 
     /// The one stub-camera transform:
@@ -339,12 +351,50 @@ pub const CAMERA_MAX_ZOOM: f64 = 20.0;
 pub const CAMERA_MARKER_MARGIN: f32 = 24.0;
 
 /// Each folder's world point and scale, keyed by `FolderMeta.rel`.
+///
+/// A folder with `world-x`/`world-y`/`world-scale` in its `Folder/Folder.md`
+/// uses that point and scale. Otherwise it is the centroid of the notes it
+/// contains, descendants included, at scale 1; an empty folder sits at the
+/// origin. One pass over the notes: O(notes x folder depth).
 pub fn folder_world_centers(
     index: &tapestry_vault::index::VaultIndex,
 ) -> std::collections::BTreeMap<String, ([f64; 2], f64)> {
-    // RED stub.
-    let _ = index;
-    std::collections::BTreeMap::new()
+    let mut sums: std::collections::BTreeMap<&str, ([f64; 2], usize)> =
+        std::collections::BTreeMap::new();
+    for note in index.notes.values() {
+        let point = note_world_center(note);
+        let mut bump = |folder| {
+            let entry = sums.entry(folder).or_insert(([0.0, 0.0], 0));
+            entry.0[0] += point[0];
+            entry.0[1] += point[1];
+            entry.1 += 1;
+        };
+        if note.folder.is_empty() {
+            bump("");
+        } else {
+            for (at, _) in note.folder.match_indices('/') {
+                bump(&note.folder[..at]);
+            }
+            bump(note.folder.as_str());
+        }
+    }
+    index
+        .folders
+        .values()
+        .map(|folder| {
+            let value = if let Some((x, y, scale)) = folder.world {
+                ([x, y], scale)
+            } else {
+                match sums.get(folder.rel.as_str()) {
+                    Some(&([x, y], count)) if count > 0 => {
+                        ([x / count as f64, y / count as f64], 1.0)
+                    }
+                    _ => ([0.0, 0.0], 1.0),
+                }
+            };
+            (folder.rel.clone(), value)
+        })
+        .collect()
 }
 
 /// One mark the workspace paints, already placed through the camera.
@@ -366,26 +416,34 @@ pub fn workspace_markers(
         return Vec::new();
     };
     let focus = camera.focus.as_ref().map(|focus| &focus.target);
-    let mut markers: Vec<WorkspaceMarker> = snapshot
-        .index
-        .notes
-        .values()
-        .filter_map(|note| {
-            let key = tapestry_vault::index::key(&note.rel);
-            let at = camera.world_to_screen(canvas, note_world_center(note));
-            if !(at.x.is_finite() && at.y.is_finite()) {
-                return None;
-            }
-            let focused =
-                focus.is_some_and(|target| target.kind == NavigationKind::Note && target.key == key);
-            Some(WorkspaceMarker {
-                kind: NavigationKind::Note,
-                key,
-                at,
-                focused,
-            })
+    let bounds = canvas.expand(CAMERA_MARKER_MARGIN);
+    let place = |kind: NavigationKind, key: String, world: [f64; 2]| {
+        let at = camera.world_to_screen(canvas, world);
+        if !(at.x.is_finite() && at.y.is_finite() && bounds.contains(at)) {
+            return None;
+        }
+        let focused = focus.is_some_and(|target| target.kind == kind && target.key == key);
+        Some(WorkspaceMarker {
+            kind,
+            key,
+            at,
+            focused,
         })
-        .collect();
+    };
+    let folders = folder_world_centers(&snapshot.index)
+        .into_iter()
+        .filter(|(rel, _)| !rel.is_empty())
+        .filter_map(|(rel, (center, _))| {
+            place(NavigationKind::Folder, tapestry_vault::index::key(&rel), center)
+        });
+    let notes = snapshot.index.notes.values().filter_map(|note| {
+        place(
+            NavigationKind::Note,
+            tapestry_vault::index::key(&note.rel),
+            note_world_center(note),
+        )
+    });
+    let mut markers: Vec<WorkspaceMarker> = folders.chain(notes).collect();
     if let Some(index) = markers.iter().position(|marker| marker.focused) {
         let focused = markers.remove(index);
         markers.push(focused);
@@ -443,31 +501,10 @@ pub fn resolve_navigation(
                 .folders
                 .values()
                 .find(|folder| tapestry_vault::index::key(&folder.rel) == target.key)?;
-            let prefix = format!("{}/", folder.rel);
-            let contained: Vec<_> = snapshot
-                .index
-                .notes
-                .values()
-                .filter(|note| note.folder == folder.rel || note.rel.starts_with(&prefix))
-                .collect();
-            let (center, scale) = if let Some((x, y, scale)) = folder.world {
-                ([x, y], scale)
-            } else if contained.is_empty() {
-                ([0.0, 0.0], 1.0)
-            } else {
-                let count = contained.len() as f64;
-                let x = contained
-                    .iter()
-                    .map(|note| note.placed.x + note.placed.w / 2.0)
-                    .sum::<f64>()
-                    / count;
-                let y = contained
-                    .iter()
-                    .map(|note| note.placed.y + note.placed.h / 2.0)
-                    .sum::<f64>()
-                    / count;
-                ([x, y], 1.0)
-            };
+            let (center, scale) = folder_world_centers(&snapshot.index)
+                .get(&folder.rel)
+                .copied()
+                .unwrap_or(([0.0, 0.0], 1.0));
             Some(ResolvedNavigation {
                 target: target.clone(),
                 title: if folder.rel.is_empty() {
@@ -2484,7 +2521,17 @@ pub fn workspace(ui: &mut egui::Ui, view: &VaultView, camera: &GraphCamera) {
                     (NavigationKind::Note, false) => {
                         ui.painter().circle_filled(marker.at, 3.0, FAINT);
                     }
-                    (NavigationKind::Folder, _) => {}
+                    (NavigationKind::Folder, true) => {
+                        ui.painter().circle_stroke(
+                            marker.at,
+                            10.0,
+                            egui::Stroke::new(1.5, crate::INK),
+                        );
+                    }
+                    (NavigationKind::Folder, false) => {
+                        ui.painter()
+                            .circle_stroke(marker.at, 8.0, egui::Stroke::new(1.0, FAINT));
+                    }
                 }
             }
             let (error_rect, title_rect) =
