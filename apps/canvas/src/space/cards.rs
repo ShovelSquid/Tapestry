@@ -5,10 +5,11 @@
 //! at every zoom without churning the font atlas.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use eframe::egui;
 use egui::text::{CCursor, LayoutJob, TextFormat, TextWrapping};
-use egui::{FontId, Stroke, StrokeKind, pos2, vec2};
+use egui::{FontId, Galley, Stroke, StrokeKind, pos2, vec2};
 use tapestry_vault::index::{NoteMeta, VaultIndex};
 
 use super::pick::{CARD_PAD, Drawn, Lod, TITLE_ROW};
@@ -75,6 +76,21 @@ pub fn body_job(
     color: egui::Color32,
 ) -> LayoutJob {
     let end = body_end(text, body_start);
+    layout_job(text, body_start..end, links, q, wrap_local, color)
+}
+
+/// The one job builder behind the painted body and the in-card editor:
+/// `text[range]` at size `q`, line height 1.5 × q, the stable wrap width
+/// and the link tints.
+fn layout_job(
+    text: &str,
+    range: Range<usize>,
+    links: &[(Range<usize>, LinkTint)],
+    q: f32,
+    wrap_local: f32,
+    color: egui::Color32,
+) -> LayoutJob {
+    let (body_start, end) = (range.start, range.end);
     let format = |color| TextFormat {
         font_id: FontId::proportional(q),
         line_height: Some(1.5 * q),
@@ -104,7 +120,57 @@ pub fn body_job(
     }
     job.append(&text[at..end], 0.0, format(color));
     job.wrap.max_width = wrap_local * q / BODY_PT;
+    // The editor keeps a typed trailing space; left-aligned rows are the same.
+    job.keep_trailing_whitespace = true;
     job
+}
+
+/// Link spans of an edited buffer (the body alone), parsed as typed: links
+/// that resolve from `rel` are LINK, the rest and `^id` anchors FAINT.
+pub fn buffer_spans(text: &str, rel: &str, index: &VaultIndex) -> Vec<(Range<usize>, LinkTint)> {
+    let mut spans: Vec<_> = tapestry_vault::links::parse(text)
+        .into_iter()
+        .map(|link| {
+            let tint = match index.resolve(link.target_text(text), rel).target() {
+                Some(_) => LinkTint::Resolved,
+                None => LinkTint::Faint,
+            };
+            (link.span, tint)
+        })
+        .collect();
+    let starts = tapestry_vault::blocks::line_starts(text);
+    for block in tapestry_vault::blocks::segment(text) {
+        let Some(id) = &block.id else {
+            continue;
+        };
+        let Some(&start) = starts.get(block.lines.start) else {
+            continue;
+        };
+        let end = starts.get(block.lines.end).copied().unwrap_or(text.len());
+        let anchor = format!("^{id}");
+        if let Some(i) = text[start..end].rfind(&anchor) {
+            spans.push((start + i..start + i + anchor.len(), LinkTint::Faint));
+        }
+    }
+    spans
+}
+
+/// The TextEdit layouter of the in-card editor: the buffer laid out by the
+/// same job builder as the painted body (whole, not cut), with tints that
+/// follow typing. egui's own wrap width is ignored for the stable one.
+pub fn body_layouter<'a>(
+    note: &'a NoteMeta,
+    index: &'a VaultIndex,
+    q: f32,
+    wrap_local: f32,
+    color: egui::Color32,
+) -> impl FnMut(&egui::Ui, &dyn egui::TextBuffer, f32) -> Arc<Galley> + 'a {
+    move |ui, buffer, _wrap| {
+        let text = buffer.as_str();
+        let spans = buffer_spans(text, &note.rel, index);
+        let job = layout_job(text, 0..text.len(), &spans, q, wrap_local, color);
+        ui.fonts_mut(|f| f.layout_job(job))
+    }
 }
 
 /// The screen y of file line `line` in a body galley drawn at `galley_pos`:
@@ -162,21 +228,47 @@ fn stroke(state: CardState) -> Stroke {
     }
 }
 
+/// A painted body: its galley and where it was drawn.
+pub type BodyGalley = (Arc<Galley>, egui::Pos2);
+
+/// The rule's screen y of a card drawn at `d`.
+fn rule_y(d: &Drawn) -> f32 {
+    d.rect.min.y + ((CARD_PAD + TITLE_ROW + RULE_GAP) as f32 * d.px_per_local).round() + 0.5
+}
+
+/// The body area below the rule, inside the padding, from whole points:
+/// where the body is painted and where the in-card editor sits. `None` below Full detail or
+/// when the card leaves no room.
+pub fn body_area(d: &Drawn) -> Option<egui::Rect> {
+    if d.lod != Lod::Full {
+        return None;
+    }
+    let (r, ppl) = (d.rect, d.px_per_local);
+    let pad = CARD_PAD as f32 * ppl;
+    // Whole points, where egui also puts the editor's text.
+    let top = (rule_y(d) + RULE_GAP as f32 * ppl).round();
+    let left = (r.min.x + pad).round();
+    let area = egui::Rect::from_min_max(pos2(left, top), r.max - vec2(pad, pad));
+    (area.height() > 0.0 && area.width() > 0.0).then_some(area)
+}
+
 /// One card by its level of detail: a FAINT block under 8 px; a SHEET card
 /// with the stroke ladder and the title from 8 px; the rule and the body
-/// from 40 px.
+/// from 40 px. An edited card leaves its body to the editor. Returns the
+/// painted body galley, for placing a double-clicked cursor.
 pub fn paint_card(
     painter: &egui::Painter,
     d: &Drawn,
     note: &NoteMeta,
     index: &VaultIndex,
     state: CardState,
-) {
+    editing: bool,
+) -> Option<BodyGalley> {
     let r = d.rect;
     if d.lod == Lod::Block {
         let size = r.size().max(vec2(2.0, 2.0));
         painter.rect_filled(egui::Rect::from_center_size(r.center(), size), 0.0, crate::FAINT);
-        return;
+        return None;
     }
     let ppl = d.px_per_local;
     let radius = (12.0 * ppl).clamp(2.0, 14.0);
@@ -186,7 +278,7 @@ pub fn paint_card(
     let pad = CARD_PAD as f32 * ppl;
     let inner_w = r.width() - 2.0 * pad;
     if inner_w <= 0.0 {
-        return;
+        return None;
     }
     if let Some(q) = quantize_pt(TITLE_PT * ppl) {
         let mut job = LayoutJob::single_section(
@@ -202,17 +294,21 @@ pub fn paint_card(
         let galley = painter.layout_job(job);
         painter.galley(r.min + vec2(pad, pad), galley, crate::INK);
     }
+    let mut body = None;
     if d.lod == Lod::Full {
-        let y = r.min.y + ((CARD_PAD + TITLE_ROW + RULE_GAP) as f32 * ppl).round() + 0.5;
+        let y = rule_y(d);
         painter.line_segment(
             [pos2(r.min.x + pad, y), pos2(r.max.x - pad, y)],
             Stroke::new(1.0, crate::INK),
         );
-        paint_body(&painter, r, y + RULE_GAP as f32 * ppl, pad, note, index, ppl);
-        if state != CardState::Idle {
+        if !editing && let Some(area) = body_area(d) {
+            body = paint_body(&painter, r, area, pad, note, index, ppl);
+        }
+        if state != CardState::Idle && !editing {
             paint_grip(&painter, r);
         }
     }
+    body
 }
 
 /// The resize grip on a hovered or selected full card: two diagonal MUTED
@@ -233,29 +329,25 @@ fn paint_grip(painter: &egui::Painter, r: egui::Rect) {
 fn paint_body(
     painter: &egui::Painter,
     r: egui::Rect,
-    top: f32,
+    area: egui::Rect,
     pad: f32,
     note: &NoteMeta,
     index: &VaultIndex,
     ppl: f32,
-) {
+) -> Option<BodyGalley> {
     let text = &*note.text;
     if text[note.body_start..].trim().is_empty() {
-        return;
+        return None;
     }
-    let Some(q) = quantize_pt(BODY_PT * ppl) else {
-        return;
-    };
-    let area = egui::Rect::from_min_max(pos2(r.min.x + pad, top), r.max - vec2(pad, pad));
-    if area.height() <= 0.0 || area.width() <= 0.0 {
-        return;
-    }
+    let q = quantize_pt(BODY_PT * ppl)?;
     let links = link_spans(index, note);
     let job = body_job(text, note.body_start, &links, q, area.width() / ppl, crate::MUTED);
     let galley = painter.layout_job(job);
     let cut = body_end(text, note.body_start) < text.len();
     let clipped = galley.size().y > area.height();
-    painter.with_clip_rect(area.intersect(painter.clip_rect())).galley(area.min, galley, crate::MUTED);
+    painter
+        .with_clip_rect(area.intersect(painter.clip_rect()))
+        .galley(area.min, galley.clone(), crate::MUTED);
     if cut || clipped {
         painter.text(
             r.max - vec2(pad, pad) * 0.5,
@@ -265,6 +357,7 @@ fn paint_body(
             crate::FAINT,
         );
     }
+    Some((galley, area.min))
 }
 
 #[cfg(test)]
@@ -480,6 +573,57 @@ mod tests {
         // egui pads the cursor rect a little past its row, so test its centre.
         let cursor = ime.cursor_rect.center();
         assert!(body.contains(cursor), "{cursor:?} in {body:?}");
+    }
+
+    #[test]
+    fn edit_mode_handoff_keeps_galley_rows() {
+        let (mut space, view) = alpha_at(2.0);
+        let index = index_of(&view);
+        let alpha = &index.notes["A/Alpha.md"];
+        let body = &alpha.text[alpha.body_start..];
+        let mut h = Headless::new();
+        let shapes = h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        let painted: Vec<_> = texts(&shapes)
+            .into_iter()
+            .filter(|t| t.galley.text() == body)
+            .cloned()
+            .collect();
+        assert_eq!(painted.len(), 1, "Alpha's body is painted once");
+        let painted = &painted[0];
+
+        space.request_edit(&index, "A/Alpha.md", crate::space::interact::EditCursor::End);
+        h.frame(&mut space, &view, canvas(), 0.1, Vec::new());
+        let shapes = h.frame(&mut space, &view, canvas(), 0.2, Vec::new());
+        let edited: Vec<_> = texts(&shapes)
+            .into_iter()
+            .filter(|t| t.galley.text() == body)
+            .collect();
+        assert_eq!(edited.len(), 1, "only the editor draws the body while editing");
+        let edited = edited[0];
+        assert!(
+            (edited.pos - painted.pos).length() < 0.01,
+            "{:?} vs {:?}",
+            edited.pos,
+            painted.pos
+        );
+        let rows = |t: &egui::epaint::TextShape| {
+            t.galley
+                .rows
+                .iter()
+                .map(|r| (r.min_y(), r.char_count_including_newline().0))
+                .collect::<Vec<_>>()
+        };
+        let (a, b) = (rows(painted), rows(edited));
+        assert_eq!(a.len(), b.len(), "{a:?} vs {b:?}");
+        assert!(a.len() > 3, "{a:?}");
+        for ((ya, ca), (yb, cb)) in a.iter().zip(&b) {
+            assert!((ya - yb).abs() < 0.01, "{a:?} vs {b:?}");
+            assert_eq!(ca, cb);
+        }
+        let format = |t: &egui::epaint::TextShape| t.galley.job.sections[0].format.clone();
+        assert_eq!(format(painted).font_id, format(edited).font_id);
+        assert_eq!(format(painted).line_height, format(edited).line_height);
+        assert_eq!(painted.galley.job.wrap.max_width, edited.galley.job.wrap.max_width);
     }
 
     #[test]

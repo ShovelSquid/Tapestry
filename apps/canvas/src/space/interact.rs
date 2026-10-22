@@ -61,7 +61,6 @@ pub enum WriteKind {
     Edit(Op),
     Undo(Op),
     Redo(Op),
-    #[expect(dead_code, reason = "in-card editing saves bodies from 03-06")]
     SaveBody { rel: String },
 }
 
@@ -78,6 +77,25 @@ pub enum CanvasIntent {
     Select(Option<Selection>),
     /// Move the camera by a screen delta (a pan drag).
     PanBy(egui::Vec2),
+    /// Open the in-card editor of `rel`.
+    Edit { rel: String, cursor: EditCursor },
+    /// Leave edit mode, flushing the save.
+    ExitEdit,
+}
+
+/// Where the cursor starts when a card opens for editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditCursor {
+    End,
+    /// A char index into the body.
+    Char(usize),
+}
+
+/// A press while `edited` (a screen rect) is the card being edited: outside
+/// it, edit mode ends before the press is handled; inside, the editor has
+/// the pointer and the canvas does nothing (`None`).
+pub fn press_while_editing(pos: Pos2, edited: egui::Rect) -> Option<CanvasIntent> {
+    (!edited.contains(pos)).then_some(CanvasIntent::ExitEdit)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,12 +380,40 @@ impl Interaction {
     }
 
     /// Empty canvas or a folder frame body, in any folder: one positioned
-    /// Untitled note there. Other hits do nothing here.
-    pub fn on_double_click(&mut self, hit: &Hit, index: &VaultIndex) -> Vec<CanvasIntent> {
+    /// Untitled note there. A card body opens its editor at `body_char`
+    /// (the painted galley's char under the pointer, else the end); a
+    /// title opens it at the end. Other hits do nothing here.
+    pub fn on_double_click(
+        &mut self,
+        hit: &Hit,
+        index: &VaultIndex,
+        body_char: Option<usize>,
+    ) -> Vec<CanvasIntent> {
         match hit {
             Hit::Empty { folder, local } if local.is_finite() => {
                 self.drag = Drag::None;
                 vec![CanvasIntent::Write(create_note_request(index, folder, *local))]
+            }
+            Hit::Card {
+                rel,
+                part: CardPart::Body { .. },
+            } => {
+                self.drag = Drag::None;
+                let cursor = body_char.map_or(EditCursor::End, EditCursor::Char);
+                vec![CanvasIntent::Edit {
+                    rel: rel.clone(),
+                    cursor,
+                }]
+            }
+            Hit::Card {
+                rel,
+                part: CardPart::Title,
+            } => {
+                self.drag = Drag::None;
+                vec![CanvasIntent::Edit {
+                    rel: rel.clone(),
+                    cursor: EditCursor::End,
+                }]
             }
             _ => Vec::new(),
         }
@@ -561,7 +607,7 @@ mod tests {
             folder: "A/B".into(),
             local: DVec2::new(500.0, 300.0),
         };
-        let out = it.on_double_click(&hit, &index);
+        let out = it.on_double_click(&hit, &index, None);
         assert_eq!(out.len(), 1, "{out:?}");
         let w = writes(&out);
         assert_eq!(w.len(), 1);
@@ -587,7 +633,7 @@ mod tests {
             });
         }
         let taken = VaultIndex::build(&scan);
-        let out = it.on_double_click(&hit, &taken);
+        let out = it.on_double_click(&hit, &taken, None);
         let [VaultCmd::CreateNote { rel, .. }] = &writes(&out)[0].cmds[..] else {
             unreachable!()
         };
@@ -599,16 +645,33 @@ mod tests {
             folder: String::new(),
             local: DVec2::new(0.0, 0.0),
         };
-        let out = it.on_double_click(&root, &index);
+        let out = it.on_double_click(&root, &index, None);
         let [VaultCmd::CreateNote { rel, .. }] = &writes(&out)[0].cmds[..] else {
             unreachable!()
         };
         assert_eq!(rel, "Untitled.md");
 
-        // Cards and headers create nothing.
-        assert!(it.on_double_click(&body_hit("A/Beta.md"), &index).is_empty());
+        // Cards open their editor instead; headers create nothing.
+        assert_eq!(
+            it.on_double_click(&body_hit("A/Beta.md"), &index, Some(7)),
+            vec![CanvasIntent::Edit {
+                rel: "A/Beta.md".into(),
+                cursor: EditCursor::Char(7)
+            }]
+        );
+        let title = Hit::Card {
+            rel: "A/Beta.md".into(),
+            part: CardPart::Title,
+        };
+        assert_eq!(
+            it.on_double_click(&title, &index, Some(7)),
+            vec![CanvasIntent::Edit {
+                rel: "A/Beta.md".into(),
+                cursor: EditCursor::End
+            }]
+        );
         assert!(
-            it.on_double_click(&Hit::FolderHeader { folder: "A".into() }, &index)
+            it.on_double_click(&Hit::FolderHeader { folder: "A".into() }, &index, None)
                 .is_empty()
         );
     }

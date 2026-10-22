@@ -7,6 +7,7 @@
 
 pub mod camera;
 pub mod cards;
+pub mod edit;
 pub mod frames;
 pub mod interact;
 pub mod notice;
@@ -29,8 +30,11 @@ use tapestry_vault::layout;
 use crate::shell::{NavigationKind, NavigationTarget, workspace_overlay_rects};
 use crate::vault_host::{VaultStatus, VaultView, WriteFailureKind, WriteReport};
 use camera::{Camera, Fly, WHEEL_ZOOM_RATE};
+use edit::CardEditor;
 use frames::Frames;
-use interact::{CanvasIntent, CardAt, Gesture, Interaction, Op, Place, WriteKind, WriteRequest};
+use interact::{
+    CanvasIntent, CardAt, EditCursor, Gesture, Interaction, Op, Place, WriteKind, WriteRequest,
+};
 use notice::{Notice, NoticeAction};
 use pick::{CardPart, Drawn, Hit, Item};
 use tapestry_vault::{Outcome, VaultCmd};
@@ -152,6 +156,13 @@ pub struct Space {
     notice: Option<Notice>,
     /// The latest frame or gesture time, for notices.
     now: f64,
+    /// The card being written in, if any.
+    editor: Option<CardEditor>,
+    /// Editors closed while their save was in flight, until it settles
+    /// (a later edit is flushed then).
+    parked: Vec<CardEditor>,
+    /// Last frame's painted body galleys by rel, for a double-clicked cursor.
+    bodies: HashMap<String, cards::BodyGalley>,
 }
 
 impl Default for Space {
@@ -177,6 +188,9 @@ impl Default for Space {
             undo: UndoStack::default(),
             notice: None,
             now: 0.0,
+            editor: None,
+            parked: Vec::new(),
+            bodies: HashMap::new(),
         }
     }
 }
@@ -250,6 +264,9 @@ impl Space {
             self.last_tick = None;
             self.undo.clear();
             self.notice = None;
+            self.editor = None;
+            self.parked.clear();
+            self.bodies.clear();
             self.root = Some(snapshot.root.clone());
             self.index = None;
         }
@@ -289,6 +306,14 @@ impl Space {
             };
             if !kept {
                 self.selection = None;
+            }
+            // The edited note follows the disk; a note that went away
+            // closes its editor.
+            if let Some(editor) = &mut self.editor {
+                match index.notes.get(&editor.rel) {
+                    Some(note) => editor.on_snapshot(note),
+                    None => self.editor = None,
+                }
             }
             // A created note is selected as soon as its file is indexed.
             if let Some(rel) = &self.pending_select
@@ -360,6 +385,10 @@ impl Space {
         let (overlay, memo) = (&self.interaction.overlay, &self.memo);
         let rect_of = |n: &NoteMeta| drawn_rect(overlay, memo, n);
         self.items = pick::visible(&index, &self.frames, &self.camera, canvas, &rect_of, raised);
+        // The autosave: once the buffer has been idle long enough.
+        if let Some(request) = self.editor.as_mut().and_then(|e| e.due_save(now)) {
+            self.outbox.push(Sent::new(request));
+        }
     }
 
     /// Where a navigation ends: a card centred (zoomed to one px per local
@@ -424,7 +453,6 @@ impl Space {
     }
 
     /// The card's rect in the last prepared visible list.
-    #[cfg_attr(not(test), expect(dead_code, reason = "in-card editing places its TextEdit here from 03-05 on"))]
     pub fn card_screen_rect(&self, rel: &str) -> Option<egui::Rect> {
         self.items.iter().find_map(|d| match &d.item {
             Item::Card { rel: r } if r == rel => Some(d.rect),
@@ -466,6 +494,16 @@ impl Space {
         let Some(index) = self.sync(view) else {
             return;
         };
+        // While a card is edited, a press inside it is the editor's, and one
+        // outside ends edit mode before the canvas handles it.
+        if let (Gesture::Press { pos, .. } | Gesture::Click { pos } | Gesture::DoubleClick { pos }, Some(edited)) =
+            (gesture, self.edited_rect())
+        {
+            match interact::press_while_editing(pos, edited) {
+                None => return,
+                Some(intent) => self.apply_intent(&index, intent),
+            }
+        }
         let place = SpacePlace {
             index: &index,
             frames: &self.frames,
@@ -489,19 +527,128 @@ impl Space {
             }
             Gesture::DoubleClick { pos } => {
                 let hit = pick::pick(&self.items, &self.frames, &self.camera, self.canvas, pos);
-                self.interaction.on_double_click(&hit, &index)
+                // The char under the pointer in last frame's painted body.
+                let body_char = match &hit {
+                    Hit::Card {
+                        rel,
+                        part: CardPart::Body { .. },
+                    } => self
+                        .bodies
+                        .get(rel)
+                        .map(|(galley, at)| galley.cursor_from_pos(pos - *at).index.0),
+                    _ => None,
+                };
+                self.interaction.on_double_click(&hit, &index, body_char)
             }
         };
         for intent in intents {
-            match intent {
-                CanvasIntent::Write(request) => self.outbox.push(Sent::new(request)),
-                CanvasIntent::Select(selection) => {
-                    if let Some(Selection::Card(rel)) = &selection {
-                        self.explorer_sync = Some(rel.clone());
-                    }
-                    self.selection = selection;
+            self.apply_intent(&index, intent);
+        }
+    }
+
+    fn apply_intent(&mut self, index: &VaultIndex, intent: CanvasIntent) {
+        match intent {
+            CanvasIntent::Write(request) => self.outbox.push(Sent::new(request)),
+            CanvasIntent::Select(selection) => {
+                if let Some(Selection::Card(rel)) = &selection {
+                    self.explorer_sync = Some(rel.clone());
                 }
-                CanvasIntent::PanBy(delta) => self.apply_view_input(ViewInput::PanBy(delta)),
+                self.selection = selection;
+            }
+            CanvasIntent::PanBy(delta) => self.apply_view_input(ViewInput::PanBy(delta)),
+            CanvasIntent::Edit { rel, cursor } => self.request_edit(index, &rel, cursor),
+            CanvasIntent::ExitEdit => self.exit_edit(),
+        }
+    }
+
+    /// The edited card's screen rect in the last prepared visible list.
+    fn edited_rect(&self) -> Option<egui::Rect> {
+        self.editor.as_ref().and_then(|e| self.card_screen_rect(&e.rel))
+    }
+
+    /// The note being written in, if any (its ports are not offered).
+    #[cfg_attr(not(test), expect(dead_code, reason = "connections read it from 03-07"))]
+    pub fn editing(&self) -> Option<&str> {
+        self.editor.as_ref().map(|e| e.rel.as_str())
+    }
+
+    /// Opens `rel`'s card for writing, with the cursor at `cursor`, and
+    /// selects it. Another card's editor closes first.
+    fn request_edit(&mut self, index: &VaultIndex, rel: &str, cursor: EditCursor) {
+        let Some(note) = index.notes.get(rel) else {
+            return;
+        };
+        if frames::is_folder_note(rel) {
+            return;
+        }
+        self.selection = Some(Selection::Card(rel.to_owned()));
+        let char_index = match cursor {
+            EditCursor::End => None,
+            EditCursor::Char(c) => Some(c),
+        };
+        if let Some(editor) = &mut self.editor
+            && editor.rel == rel
+        {
+            let end = editor.text.chars().count();
+            editor.cursor = Some(char_index.map_or(end, |c| c.min(end)));
+            return;
+        }
+        self.exit_edit();
+        self.editor = Some(CardEditor::open(note, char_index));
+    }
+
+    /// Leaves edit mode: the pending save is flushed. An editor whose save
+    /// is still in flight waits in `parked` for its report.
+    fn exit_edit(&mut self) {
+        let Some(mut editor) = self.editor.take() else {
+            return;
+        };
+        if let Some(request) = editor.flush() {
+            self.outbox.push(Sent::new(request));
+        }
+        if editor.saving {
+            self.parked.push(editor);
+        }
+    }
+
+    /// A body save settled: the editor that sent it, open or parked, takes
+    /// the result.
+    fn settle_save(&mut self, rel: &str, request: &WriteRequest, outcomes: &[Outcome], failure: Option<WriteFailureKind>) {
+        let sent = request.cmds.iter().find_map(|cmd| match cmd {
+            VaultCmd::WriteBody { body, .. } => Some(body.as_str()),
+            _ => None,
+        });
+        let after = outcomes
+            .iter()
+            .flat_map(|o| &o.files)
+            .find(|f| f.rel == rel)
+            .and_then(|f| f.after.as_deref());
+        let open = self.editor.as_ref().is_some_and(|e| e.rel == rel && e.saving);
+        let parked = if open {
+            None
+        } else {
+            self.parked.iter().position(|e| e.rel == rel && e.saving)
+        };
+        let editor = match (self.editor.as_mut(), parked) {
+            (Some(editor), _) if open => editor,
+            (_, Some(i)) => &mut self.parked[i],
+            _ => return,
+        };
+        match (failure, sent) {
+            (None, Some(sent)) => editor.on_saved(sent, after),
+            _ => {
+                editor.on_save_failed();
+                self.notice = Some(Notice::error(notice::COPY_WRITE_FAILED, self.now));
+            }
+        }
+        // A parked editor flushes what was typed after its last save.
+        if let Some(i) = parked {
+            let request = self.parked[i].flush();
+            match request {
+                Some(request) => self.outbox.push(Sent::new(request)),
+                None => {
+                    self.parked.remove(i);
+                }
             }
         }
     }
@@ -626,7 +773,9 @@ impl Space {
                 }
                 self.notice = Some(Notice::error(notice::COPY_WRITE_FAILED, now));
             }
-            (WriteKind::SaveBody { .. }, _) => {}
+            (WriteKind::SaveBody { rel }, failure) => {
+                self.settle_save(rel, &request, outcomes, failure);
+            }
         }
     }
 
@@ -782,8 +931,12 @@ impl Space {
         }
 
         // Zoom at the pointer: pinch or Cmd+wheel, else the vertical wheel.
-        // Horizontal scroll does nothing.
-        if let Some(pos) = response.hover_pos() {
+        // Horizontal scroll does nothing. Over the edited card the wheel
+        // scrolls its text instead.
+        let over_editor = |pos: egui::Pos2| self.edited_rect().is_some_and(|r| r.contains(pos));
+        if let Some(pos) = response.hover_pos()
+            && !over_editor(pos)
+        {
             let (scroll_y, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
             if zoom != 1.0 {
                 self.apply_view_input(ViewInput::PinchAt { pos, factor: zoom });
@@ -802,8 +955,18 @@ impl Space {
         {
             ui.ctx().request_repaint();
         }
+        // An unsaved buffer saves itself without further input.
+        if let Some(editor) = &self.editor
+            && editor.is_dirty()
+        {
+            let wait = (editor.changed_at + edit::AUTOSAVE_SECONDS - now).max(0.0);
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.01));
+        }
 
-        let hover = response.hover_pos().map(|p| self.pick(p));
+        let hover = response
+            .hover_pos()
+            .filter(|p| self.edited_rect().is_none_or(|r| !r.contains(*p)))
+            .map(|p| self.pick(p));
         let cursor = if self.interaction.is_resizing() {
             Some(egui::CursorIcon::ResizeNwSe)
         } else if self.interaction.is_panning() || self.interaction.dragged().is_some() {
@@ -830,6 +993,8 @@ impl Space {
         }
 
         let painter = ui.painter_at(canvas);
+        self.bodies.clear();
+        let editing = self.editor.as_ref().map(|e| e.rel.clone());
         if let Some(index) = &self.index
             && view.snapshot.is_some()
         {
@@ -851,9 +1016,15 @@ impl Space {
                 } else {
                     cards::CardState::Idle
                 };
-                cards::paint_card(&painter, d, note, index, state);
+                let edited = editing.as_deref() == Some(rel.as_str());
+                if let Some(body) = cards::paint_card(&painter, d, note, index, state, edited) {
+                    self.bodies.insert(rel.clone(), body);
+                }
             }
         }
+        // The editor over its card's body, after every card so it gets the
+        // pointer (research Pattern 2 draw order).
+        self.show_editor(ui, now);
 
         // The Phase 2 status lines.
         match &view.status {
@@ -906,6 +1077,31 @@ impl Space {
             canvas,
             select_in_explorer: self.explorer_sync.take(),
         }
+    }
+}
+
+impl Space {
+    /// The in-card editor of the edited card, when its body is on screen
+    /// at a drawable size.
+    fn show_editor(&mut self, ui: &mut egui::Ui, now: f64) {
+        let (Some(editor), Some(index)) = (self.editor.as_mut(), self.index.clone()) else {
+            return;
+        };
+        let Some(note) = index.notes.get(&editor.rel) else {
+            return;
+        };
+        let Some(d) = self.items.iter().find(|d| matches!(&d.item, Item::Card { rel } if *rel == editor.rel)) else {
+            return;
+        };
+        let (Some(area), Some(q)) = (
+            cards::body_area(d),
+            cards::quantize_pt(cards::BODY_PT * d.px_per_local),
+        ) else {
+            return;
+        };
+        let wrap_local = area.width() / d.px_per_local;
+        let mut layouter = cards::body_layouter(note, &index, q, wrap_local, crate::MUTED);
+        edit::show_editor(ui, editor, area, q, &mut layouter, now);
     }
 }
 
@@ -1194,6 +1390,70 @@ mod tests {
         });
         space.prepare(&view, canvas(), 3.0);
         assert_eq!(space.card_screen_rect("A/Beta.md"), Some(beta));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The body area of `rel`'s card as last prepared.
+    fn body_of(space: &Space, rel: &str) -> egui::Rect {
+        let d = space
+            .items
+            .iter()
+            .find(|d| matches!(&d.item, Item::Card { rel: r } if r == rel))
+            .expect("the card is drawn");
+        cards::body_area(d).expect("the card shows its body")
+    }
+
+    #[test]
+    fn typing_in_a_card_saves_the_body_end_to_end() {
+        let (root, host, view) = host_on_copy("space-typing");
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        let path = root.join("A/Beta.md");
+        let original = read(&path);
+        let start = frontmatter::body_start(&original);
+        let body = body_of(&space, "A/Beta.md");
+        space.apply_gesture(&view, Gesture::DoubleClick { pos: body.center() }, 0.0);
+        assert_eq!(space.editing(), Some("A/Beta.md"));
+        assert_eq!(space.selection(), Some(&Selection::Card("A/Beta.md".into())));
+        let editor = space.editor.as_mut().unwrap();
+        assert_eq!(editor.text, &original[start..], "the body only");
+        let t = 1.0;
+        editor.text = "Beta now says more.\n".into();
+        editor.edited(t);
+
+        space.prepare(&view, canvas(), t + 0.2);
+        assert!(space.outbox.is_empty(), "no write before the pause");
+        assert!(space.pump(&host).is_empty());
+        space.prepare(&view, canvas(), t + 0.5);
+        assert_eq!(space.outbox.len(), 1);
+        pump_ok(&mut space, &host);
+        let expected = format!("{}Beta now says more.\n", &original[..start]);
+        assert_eq!(read(&path), expected, "the frontmatter bytes are kept");
+        let editor = space.editor.as_ref().unwrap();
+        assert!(!editor.is_dirty() && !editor.saving);
+        assert_eq!(editor.base_hash, layout::fnv1a64(expected.as_bytes()));
+        // One write: nothing follows.
+        space.prepare(&view, canvas(), t + 1.0);
+        assert!(space.outbox.is_empty());
+
+        // The snapshot with the new body leaves the buffer as it is, and
+        // the card paints it once edit mode ends.
+        let view = wait_snapshot(&host, |v| {
+            v.snapshot
+                .as_ref()
+                .is_some_and(|s| s.index.notes["A/Beta.md"].text.contains("says more"))
+        });
+        space.prepare(&view, canvas(), t + 1.1);
+        assert_eq!(space.editor.as_ref().unwrap().text, "Beta now says more.\n");
+        space.exit_edit();
+        assert!(space.outbox.is_empty(), "nothing left to flush");
+        let shapes = Headless::new().frame(&mut space, &view, canvas(), t + 1.2, Vec::new());
+        assert!(
+            text_shapes(&shapes)
+                .iter()
+                .any(|(s, _)| s.galley.text() == "Beta now says more.\n"),
+            "the card paints the new body"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
