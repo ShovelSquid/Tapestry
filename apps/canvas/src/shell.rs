@@ -298,6 +298,54 @@ impl GraphCamera {
         self.focus = Some(resolved);
         true
     }
+
+    /// The world point the camera centres on: the focus centre, else the
+    /// world origin.
+    pub fn center(&self) -> [f64; 2] {
+        self.focus.as_ref().map_or([0.0, 0.0], |focus| focus.center)
+    }
+
+    /// World units to screen points: the focus scale, else 1.
+    pub fn zoom(&self) -> f64 {
+        self.focus.as_ref().map_or(1.0, |focus| focus.scale)
+    }
+
+    /// The one stub-camera transform:
+    /// `screen = canvas.center() + (world - center) * zoom`.
+    pub fn world_to_screen(&self, canvas: egui::Rect, world: [f64; 2]) -> egui::Pos2 {
+        // RED stub: ignores the focus, as workspace() did before 02-05.
+        canvas.center() + egui::vec2(world[0] as f32, world[1] as f32)
+    }
+}
+
+/// A note's world point: the centre of its placed rect. Both the camera
+/// target and the workspace marker read it, so a selected note lands at the
+/// canvas centre by construction.
+pub fn note_world_center(note: &tapestry_vault::index::NoteMeta) -> [f64; 2] {
+    [
+        note.placed.x + note.placed.w / 2.0,
+        note.placed.y + note.placed.h / 2.0,
+    ]
+}
+
+/// One mark the workspace paints, already placed through the camera.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceMarker {
+    pub kind: NavigationKind,
+    pub key: String,
+    pub at: egui::Pos2,
+    pub focused: bool,
+}
+
+/// Every mark the workspace paints for `view` under `camera`, focused last.
+pub fn workspace_markers(
+    view: &VaultView,
+    camera: &GraphCamera,
+    canvas: egui::Rect,
+) -> Vec<WorkspaceMarker> {
+    // RED stub.
+    let _ = (view, camera, canvas);
+    Vec::new()
 }
 
 pub fn navigation_target(
@@ -1592,6 +1640,181 @@ mod tests {
         };
         assert!(!camera.navigate(&empty_view, target));
         assert_eq!(camera, previous);
+    }
+
+    fn two_note_view() -> VaultView {
+        let index = VaultIndex::build(&Scan {
+            root: "/vault".into(),
+            folders: vec!["".into(), "Research".into()],
+            notes: vec![scanned("Research/Alpha.md"), scanned("Research/Beta.md")],
+            skipped: Vec::new(),
+            truncated: false,
+        });
+        VaultView {
+            status: VaultStatus::Ready,
+            snapshot: Some(VaultSnapshot {
+                root: "/vault".into(),
+                index: std::sync::Arc::new(index),
+            }),
+        }
+    }
+
+    fn world_of(view: &VaultView, rel: &str) -> [f64; 2] {
+        note_world_center(view.snapshot.as_ref().unwrap().index.notes.get(rel).unwrap())
+    }
+
+    fn camera_canvas() -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))
+    }
+
+    fn assert_near(actual: egui::Pos2, expected: egui::Pos2, tolerance: f32) {
+        assert!(
+            (actual - expected).length() <= tolerance,
+            "expected {expected:?}, got {actual:?}"
+        );
+    }
+
+    fn marker<'a>(markers: &'a [WorkspaceMarker], kind: NavigationKind, rel: &str) -> &'a WorkspaceMarker {
+        let key = tapestry_vault::index::key(rel);
+        markers
+            .iter()
+            .find(|marker| marker.kind == kind && marker.key == key)
+            .unwrap_or_else(|| panic!("no {kind:?} marker for {rel} in {markers:?}"))
+    }
+
+    #[test]
+    fn camera_two_targets_place_the_same_world_point_differently() {
+        let view = two_note_view();
+        let canvas = camera_canvas();
+        let alpha = world_of(&view, "Research/Alpha.md");
+        let beta = world_of(&view, "Research/Beta.md");
+        assert_ne!(alpha, beta, "fixture notes must sit at different world points");
+
+        let mut on_alpha = GraphCamera::default();
+        assert!(on_alpha.navigate(&view, NavigationTarget::new(NavigationKind::Note, "Research/Alpha.md")));
+        let mut on_beta = GraphCamera::default();
+        assert!(on_beta.navigate(&view, NavigationTarget::new(NavigationKind::Note, "Research/Beta.md")));
+
+        assert_eq!(on_alpha.world_to_screen(canvas, alpha), canvas.center());
+        assert_eq!(on_beta.world_to_screen(canvas, beta), canvas.center());
+        assert_eq!(GraphCamera::default().world_to_screen(canvas, [0.0, 0.0]), canvas.center());
+
+        let p = [40.0, -25.0];
+        let from_alpha = on_alpha.world_to_screen(canvas, p);
+        let from_beta = on_beta.world_to_screen(canvas, p);
+        assert_ne!(from_alpha, from_beta);
+        let expected = egui::vec2((beta[0] - alpha[0]) as f32, (beta[1] - alpha[1]) as f32);
+        assert!(
+            ((from_alpha - from_beta) - expected).length() <= 1e-3,
+            "difference {:?} should equal the world offset {expected:?}",
+            from_alpha - from_beta
+        );
+    }
+
+    #[test]
+    fn camera_selecting_a_note_moves_it_to_the_canvas_center_and_moves_the_rest() {
+        let view = two_note_view();
+        let canvas = camera_canvas();
+        let alpha = world_of(&view, "Research/Alpha.md");
+        let beta = world_of(&view, "Research/Beta.md");
+
+        let row = explorer_rows(&view)
+            .into_iter()
+            .find(|row| matches!(row, ExplorerRow::Note { key, .. } if key == "Research/Alpha.md"))
+            .unwrap();
+        let mut camera = GraphCamera::default();
+        assert!(camera.navigate(&view, explorer_navigation_target(&view, &row).unwrap()));
+        let markers = workspace_markers(&view, &camera, canvas);
+        let on_alpha = marker(&markers, NavigationKind::Note, "Research/Alpha.md");
+        let beta_before = marker(&markers, NavigationKind::Note, "Research/Beta.md");
+        assert!(on_alpha.focused);
+        assert_near(on_alpha.at, canvas.center(), 1e-3);
+        assert!(!beta_before.focused);
+        assert!((beta_before.at - canvas.center()).length() > 1.0);
+
+        let beta_target = NavigationTarget::new(NavigationKind::Note, "Research/Beta.md");
+        let palette_target = palette_entries(&view, &[])
+            .into_iter()
+            .find_map(|entry| match entry.action {
+                PaletteAction::Navigate(target) if target == beta_target => Some(target),
+                _ => None,
+            })
+            .unwrap();
+        assert!(camera.navigate(&view, palette_target));
+        let markers = workspace_markers(&view, &camera, canvas);
+        let on_beta = marker(&markers, NavigationKind::Note, "Research/Beta.md");
+        let alpha_after = marker(&markers, NavigationKind::Note, "Research/Alpha.md");
+        assert!(on_beta.focused);
+        assert_near(on_beta.at, canvas.center(), 1e-3);
+        assert!(!alpha_after.focused);
+        assert_near(
+            alpha_after.at,
+            canvas.center() + egui::vec2((alpha[0] - beta[0]) as f32, (alpha[1] - beta[1]) as f32),
+            1e-3,
+        );
+    }
+
+    fn painted_circles(view: &VaultView, camera: &GraphCamera) -> Vec<egui::epaint::CircleShape> {
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::CircleShape>) {
+            match shape {
+                egui::epaint::Shape::Circle(circle) => out.push(*circle),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(camera_canvas()),
+                ..Default::default()
+            },
+            |ui| workspace(ui, view, camera),
+        );
+        // Headless: no renderer takes the font atlas upload.
+        output.textures_delta.clear();
+        let mut circles = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut circles);
+        }
+        circles
+    }
+
+    fn has_circle(
+        circles: &[egui::epaint::CircleShape],
+        at: egui::Pos2,
+        radius: f32,
+        fill: egui::Color32,
+    ) -> bool {
+        circles.iter().any(|circle| {
+            circle.radius == radius && circle.fill == fill && (circle.center - at).length() <= 0.5
+        })
+    }
+
+    #[test]
+    fn camera_workspace_paints_the_selected_note_at_the_canvas_center() {
+        let view = two_note_view();
+        let canvas = camera_canvas();
+        let alpha = world_of(&view, "Research/Alpha.md");
+        let beta = world_of(&view, "Research/Beta.md");
+        let center = egui::pos2(400.0, 300.0);
+
+        let mut camera = GraphCamera::default();
+        assert!(camera.navigate(&view, NavigationTarget::new(NavigationKind::Note, "Research/Alpha.md")));
+        let circles = painted_circles(&view, &camera);
+        assert!(has_circle(&circles, center, 5.0, crate::INK), "no ink focus mark at the centre in {circles:?}");
+        let beta_at = camera.world_to_screen(canvas, beta);
+        assert_near(beta_at, center + egui::vec2((beta[0] - alpha[0]) as f32, (beta[1] - alpha[1]) as f32), 1e-3);
+        assert!(has_circle(&circles, beta_at, 3.0, FAINT), "no faint Beta mark at {beta_at:?} in {circles:?}");
+
+        assert!(camera.navigate(&view, NavigationTarget::new(NavigationKind::Note, "Research/Beta.md")));
+        let circles = painted_circles(&view, &camera);
+        assert!(has_circle(&circles, center, 5.0, crate::INK), "no ink focus mark at the centre in {circles:?}");
+        let alpha_at = center + egui::vec2((alpha[0] - beta[0]) as f32, (alpha[1] - beta[1]) as f32);
+        assert!(has_circle(&circles, alpha_at, 3.0, FAINT), "no faint Alpha mark at {alpha_at:?} in {circles:?}");
     }
 
     fn tool_actions() -> Vec<(PaletteAction, Destination)> {
