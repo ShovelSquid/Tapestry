@@ -124,7 +124,6 @@ None yet.
 ### Blockers/Concerns
 
 - [Phase 3]: Camera/coordinate spike done (03-02 numeric, 03-04 text/IME/galley line y)
-- [Phase 3]: 17 files under apps/canvas/src (outside space/) carry uncommitted formatting-only diffs from a stray `cargo fmt` (HUMAN-QUESTIONS #27); revert was refused by the permission classifier. Plans touching main.rs/shell.rs/vault_host.rs must not commit those hunks.
 - [Phase 2]: SHELL-06 gap closed by 02-05 (workspace draws through GraphCamera::world_to_screen; six camera_* tests); awaiting phase re-verification
 - [Phase 4]: Re-verify free-provider limits at phase start (OpenAlex keyless ~100 searches/day, DDG challenge behavior)
 - Shared worktree: commit only own paths; `cargo build`/`cargo test` for `tapestry-canvas` and `tapestry-canvas-app` must pass after every plan
