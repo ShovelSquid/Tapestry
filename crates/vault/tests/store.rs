@@ -965,3 +965,140 @@ fn card_events_append_without_note_writes() {
         Event::CardDismissed { .. }
     ));
 }
+
+fn change(rel: &str, before: Option<&str>, after: Option<&str>) -> tapestry_vault::FileChange {
+    tapestry_vault::FileChange {
+        rel: rel.into(),
+        before: before.map(str::to_owned),
+        after: after.map(str::to_owned),
+    }
+}
+
+fn read(root: &std::path::Path, rel: &str) -> String {
+    fs::read_to_string(root.join(rel)).unwrap()
+}
+
+#[test]
+fn outcome_files_record_before_and_after() {
+    let root = common::temp_vault("store-outcome-files");
+    let mut store = with_scripted(&root, &["id0001", "id0002"]);
+
+    let created = store
+        .apply(VaultCmd::CreateNote {
+            rel: "Topic/New.md".into(),
+            body: "Hello\n".into(),
+        })
+        .unwrap();
+    let created_text = read(&root, "Topic/New.md");
+    assert_eq!(
+        created.files,
+        vec![change("Topic/New.md", None, Some(&created_text))]
+    );
+
+    let before = read(&root, "Welcome.md");
+    let patch = LayoutPatch {
+        x: Some(40.0),
+        y: Some(80.0),
+        ..Default::default()
+    };
+    let moved = store
+        .apply(VaultCmd::SetLayout {
+            rel: "Welcome.md".into(),
+            patch: patch.clone(),
+        })
+        .unwrap();
+    let after = read(&root, "Welcome.md");
+    assert_ne!(before, after);
+    assert_eq!(
+        moved.files,
+        vec![change("Welcome.md", Some(&before), Some(&after))]
+    );
+    let unchanged = store
+        .apply(VaultCmd::SetLayout {
+            rel: "Welcome.md".into(),
+            patch,
+        })
+        .unwrap();
+    assert!(unchanged.files.is_empty());
+    assert!(unchanged.written.is_empty());
+
+    let world = store
+        .apply(VaultCmd::SetFolderWorld {
+            folder: "Other".into(),
+            x: 10.0,
+            y: 20.0,
+            scale: 0.5,
+        })
+        .unwrap();
+    let folder_text = read(&root, "Other/Other.md");
+    assert_eq!(
+        world.files,
+        vec![change("Other/Other.md", None, Some(&folder_text))]
+    );
+
+    let source_before = read(&root, "Welcome.md");
+    let target_before = read(&root, "Blocks.md");
+    let source_line = line_of(&source_before, "Start at");
+    let target_line = line_of(&target_before, "- item alpha");
+    let linked = store
+        .apply(VaultCmd::AddLink {
+            source_rel: "Welcome.md".into(),
+            line: source_line,
+            target_rel: "Blocks.md".into(),
+            target_line: Some(target_line),
+            description: "why".into(),
+            link_path: "Blocks".into(),
+            base_hash: None,
+        })
+        .unwrap();
+    let source_after = read(&root, "Welcome.md");
+    let target_after = read(&root, "Blocks.md");
+    assert_eq!(
+        linked.files,
+        vec![
+            change("Blocks.md", Some(&target_before), Some(&target_after)),
+            change("Welcome.md", Some(&source_before), Some(&source_after)),
+        ]
+    );
+
+    let link = links::parse(&source_after)
+        .into_iter()
+        .find(|link| link.target_text(&source_after) == "Blocks")
+        .unwrap();
+    let removed = store
+        .apply(VaultCmd::RemoveLink {
+            rel: "Welcome.md".into(),
+            span: link.span.clone(),
+            base_hash: tapestry_vault::layout::fnv1a64(source_after.as_bytes()),
+        })
+        .unwrap();
+    let source_final = read(&root, "Welcome.md");
+    assert_eq!(
+        removed.files,
+        vec![change("Welcome.md", Some(&source_after), Some(&source_final))]
+    );
+
+    let links_text = read(&root, "Links.md");
+    let anchor_line = line_of(&links_text, "First link");
+    let anchored = store
+        .apply(VaultCmd::InsertAnchor {
+            rel: "Links.md".into(),
+            line: anchor_line,
+            base_hash: None,
+        })
+        .unwrap();
+    // "First link" already carries ^src-1: reusing it writes nothing.
+    assert!(anchored.files.is_empty());
+    let heading_line = line_of(&links_text, "Heading link");
+    let anchored = store
+        .apply(VaultCmd::InsertAnchor {
+            rel: "Links.md".into(),
+            line: heading_line,
+            base_hash: None,
+        })
+        .unwrap();
+    assert_eq!(
+        anchored.files,
+        vec![change("Links.md", Some(&links_text), Some(&read(&root, "Links.md")))]
+    );
+}

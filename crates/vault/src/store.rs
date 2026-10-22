@@ -59,11 +59,32 @@ pub enum VaultCmd {
     },
 }
 
+/// One file a command changed: its exact text before and after, `None`
+/// when the file was absent. Undo restores `before`; redo restores `after`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    pub rel: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+impl FileChange {
+    fn new(rel: &str, before: Option<&str>, after: Option<&str>) -> Self {
+        Self {
+            rel: rel.to_owned(),
+            before: before.map(str::to_owned),
+            after: after.map(str::to_owned),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Outcome {
     pub written: Vec<String>,
     pub id: Option<String>,
     pub link: Option<String>,
+    /// Every file written, in write order. Empty when nothing was written.
+    pub files: Vec<FileChange>,
 }
 
 #[derive(Debug)]
@@ -281,6 +302,7 @@ impl Store {
                         self.estimate_before_rewrite(&rel, &text)?;
                         self.write_atomic(&rel, &path, new.as_bytes())?;
                         Ok(Outcome {
+                            files: vec![FileChange::new(&rel, Some(&text), Some(&new))],
                             written: vec![rel],
                             ..Default::default()
                         })
@@ -345,6 +367,7 @@ impl Store {
         self.append_event(now, Event::NoteCreated { path: rel.clone() })?;
         self.stamped.insert(rel.clone());
         Ok(Outcome {
+            files: vec![FileChange::new(&rel, None, Some(&text))],
             written: vec![rel],
             ..Default::default()
         })
@@ -388,6 +411,7 @@ impl Store {
                     self.estimate_before_rewrite(&rel, &text)?;
                     self.write_atomic(&rel, &path, new.as_bytes())?;
                     Ok(Outcome {
+                        files: vec![FileChange::new(&rel, Some(&text), Some(&new))],
                         written: vec![rel],
                         ..Default::default()
                     })
@@ -404,6 +428,7 @@ impl Store {
                 self.append_event(now, Event::NoteCreated { path: rel.clone() })?;
                 self.stamped.insert(rel.clone());
                 Ok(Outcome {
+                    files: vec![FileChange::new(&rel, None, Some(&text))],
                     written: vec![rel],
                     ..Default::default()
                 })
@@ -435,6 +460,7 @@ impl Store {
         self.estimate_before_rewrite(&rel, &text)?;
         self.write_atomic(&rel, &path, new.as_bytes())?;
         Ok(Outcome {
+            files: vec![FileChange::new(&rel, Some(&text), Some(&new))],
             written: vec![rel],
             id: Some(anchor.id),
             ..Default::default()
@@ -522,17 +548,24 @@ impl Store {
         )?;
         let source_new = updated;
         let mut written = Vec::new();
+        let mut files = Vec::new();
         if let (Some(edit), Some(text)) = (target_edit, target_text) {
             let anchored = edit.apply(&text);
             self.estimate_before_rewrite(&target_rel, &text)?;
             self.write_atomic(&target_rel, &target_path, anchored.as_bytes())?;
             written.push(target_rel.clone());
+            files.push(FileChange::new(&target_rel, Some(&text), Some(&anchored)));
         }
         // If the source write fails after an anchor was added, the orphaned
         // target id is harmless and can be reused by a later link operation.
         self.estimate_before_rewrite(&source_rel, &source_text)?;
         self.write_atomic(&source_rel, &source_path, source_new.as_bytes())?;
         written.push(source_rel.clone());
+        files.push(FileChange::new(
+            &source_rel,
+            Some(&source_text),
+            Some(&source_new),
+        ));
         let now = (self.clock)();
         self.append_event(
             now,
@@ -549,6 +582,7 @@ impl Store {
             written,
             id: target_id,
             link: Some(link),
+            files,
         })
     }
 
@@ -595,6 +629,7 @@ impl Store {
             },
         )?;
         Ok(Outcome {
+            files: vec![FileChange::new(&rel, Some(&text), Some(&new))],
             written: vec![rel],
             ..Default::default()
         })

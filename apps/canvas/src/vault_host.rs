@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use tapestry_vault::index::VaultIndex;
 use tapestry_vault::scan;
-use tapestry_vault::{Change, Store, Watch, WatchMsg};
+use tapestry_vault::{Change, Outcome, Store, VaultCmd, Watch, WatchMsg, WriteError};
+#[cfg(test)]
+use tapestry_vault::FileChange;
 
 const COMMAND_CAPACITY: usize = 8;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -54,6 +56,65 @@ pub enum SelectError {
     Stopped,
 }
 
+/// Why a write batch stopped. Commands before the failed one stay applied
+/// and are reported in `WriteReport::outcomes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteFailureKind {
+    /// The file changed since the caller read it.
+    Conflict,
+    /// A note already exists where one was to be created.
+    Exists,
+    /// The note or folder is not there.
+    NotFound,
+    /// The link or anchor can't be made, found, or described as asked.
+    LinkRefused,
+    /// Disk, path, or splice failure.
+    Failed,
+    /// No vault is open to write to.
+    Stopped,
+}
+
+fn failure_kind(error: &WriteError) -> WriteFailureKind {
+    match error {
+        WriteError::Conflict { .. } => WriteFailureKind::Conflict,
+        WriteError::Exists(_) => WriteFailureKind::Exists,
+        WriteError::NotFound(_) => WriteFailureKind::NotFound,
+        WriteError::SameNote
+        | WriteError::NoLinkAt { .. }
+        | WriteError::Link(_)
+        | WriteError::Block(_) => WriteFailureKind::LinkRefused,
+        WriteError::Io(_)
+        | WriteError::Splice(_)
+        | WriteError::BadPath(_)
+        | WriteError::Symlink(_) => WriteFailureKind::Failed,
+    }
+}
+
+/// The first command of a batch that failed: its position in the batch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteFailure {
+    pub index: usize,
+    pub kind: WriteFailureKind,
+    pub message: String,
+}
+
+/// What became of one `VaultHost::write` batch. Sent after the snapshot
+/// showing its changes is published.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteReport {
+    pub ticket: u64,
+    /// One per applied command, in batch order, up to the failed one.
+    pub outcomes: Vec<Outcome>,
+    pub failure: Option<WriteFailure>,
+}
+
+struct WriteJob {
+    ticket: u64,
+    cmds: Vec<VaultCmd>,
+}
+
+const NO_VAULT: &str = "No vault is open.";
+
 /// Shown once the worker has stopped, over the last snapshot it published.
 const WORKER_STOPPED: &str =
     "The vault worker stopped, so this vault no longer refreshes. Restart Tapestry to open it again.";
@@ -62,6 +123,10 @@ const WORKER_STOPPED: &str =
 /// All filesystem, Store, Watch, and index work belongs to the worker thread.
 pub struct VaultHost {
     commands: SyncSender<Command>,
+    /// Unbounded on purpose: a dropped layout write would be data loss.
+    writes: mpsc::Sender<WriteJob>,
+    reports: Receiver<WriteReport>,
+    write_sent: AtomicU64,
     worker: thread::JoinHandle<()>,
     published: Arc<Mutex<VaultView>>,
     /// Folder switches sent, and those the worker has finished (opened or
@@ -173,6 +238,8 @@ impl VaultHost {
 
     fn start_startup(startup: Startup, fallback_interval: Duration, ctx: egui::Context) -> Self {
         let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_CAPACITY);
+        let (write_tx, write_rx) = mpsc::channel();
+        let (report_tx, report_rx) = mpsc::channel();
         let (watch_tx, watch_rx) = mpsc::channel();
         #[cfg(test)]
         let watch_messages = watch_tx.clone();
@@ -189,6 +256,10 @@ impl VaultHost {
                 run_worker(
                     startup,
                     command_rx,
+                    Writes {
+                        jobs: write_rx,
+                        reports: report_tx,
+                    },
                     watch_tx,
                     watch_rx,
                     worker_published,
@@ -200,6 +271,9 @@ impl VaultHost {
             .expect("vault worker thread must start");
         Self {
             commands: command_tx,
+            writes: write_tx,
+            reports: report_rx,
+            write_sent: AtomicU64::new(0),
             worker,
             published,
             sent: AtomicU64::new(0),
@@ -250,6 +324,29 @@ impl VaultHost {
 
     pub fn request_rescan(&self) -> bool {
         self.commands.try_send(Command::Rescan).is_ok()
+    }
+
+    /// Queue a batch for the worker's Store and return its ticket at once.
+    /// The queue is unbounded, so a write is never refused as busy; only a
+    /// stopped worker refuses it. The batch's `WriteReport` arrives through
+    /// `drain_reports` once the snapshot showing it is published.
+    pub fn write(&self, cmds: Vec<VaultCmd>) -> Result<u64, SelectError> {
+        // VaultHost is not Sync (it owns the report Receiver), so one thread
+        // takes tickets and sends: jobs reach the worker in ticket order.
+        let ticket = self.write_sent.fetch_add(1, Ordering::SeqCst) + 1;
+        self.writes
+            .send(WriteJob { ticket, cmds })
+            .map_err(|_| SelectError::Stopped)?;
+        Ok(ticket)
+    }
+
+    /// Every write report that has arrived, in ticket order. Never waits.
+    pub fn drain_reports(&self) -> Vec<WriteReport> {
+        let mut reports = Vec::new();
+        while let Ok(report) = self.reports.try_recv() {
+            reports.push(report);
+        }
+        reports
     }
 
     #[cfg(test)]
@@ -305,9 +402,78 @@ fn classify_changed_paths(store: &mut Store, paths: &[String]) -> bool {
     external
 }
 
+/// The worker's ends of the write queue and the report channel.
+struct Writes {
+    jobs: Receiver<WriteJob>,
+    reports: mpsc::Sender<WriteReport>,
+}
+
+/// Apply every queued write batch in ticket order, publish one snapshot when
+/// any of them wrote a file, then send the reports. A batch stops at its
+/// first failing command; the commands before it stay applied.
+fn apply_queued_writes(
+    writes: &Writes,
+    active: &mut Option<ActiveVault>,
+    published: &Arc<Mutex<VaultView>>,
+    generation: &mut u64,
+    ctx: &egui::Context,
+) {
+    let mut reports = Vec::new();
+    let mut wrote = false;
+    while let Ok(job) = writes.jobs.try_recv() {
+        let mut report = WriteReport {
+            ticket: job.ticket,
+            outcomes: Vec::new(),
+            failure: None,
+        };
+        match active.as_mut() {
+            None => {
+                report.failure = Some(WriteFailure {
+                    index: 0,
+                    kind: WriteFailureKind::Stopped,
+                    message: NO_VAULT.into(),
+                });
+            }
+            Some(active) => {
+                for (index, cmd) in job.cmds.into_iter().enumerate() {
+                    match active.store.apply(cmd) {
+                        Ok(outcome) => {
+                            wrote |= !outcome.files.is_empty();
+                            report.outcomes.push(outcome);
+                        }
+                        Err(error) => {
+                            report.failure = Some(WriteFailure {
+                                index,
+                                kind: failure_kind(&error),
+                                message: error.to_string(),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        reports.push(report);
+    }
+    if reports.is_empty() {
+        return;
+    }
+    if wrote && let Some(active) = active.as_ref() {
+        match build_snapshot(&active.root, generation) {
+            Ok(snapshot) => publish(published, VaultStatus::Ready, Some(snapshot)),
+            Err(error) => publish_error_keep_snapshot(published, error),
+        }
+    }
+    for report in reports {
+        let _ = writes.reports.send(report);
+    }
+    ctx.request_repaint();
+}
+
 fn run_worker(
     startup: Startup,
     commands: Receiver<Command>,
+    writes: Writes,
     watch_tx: mpsc::Sender<WatchMsg>,
     watch_rx: Receiver<WatchMsg>,
     published: Arc<Mutex<VaultView>>,
@@ -315,11 +481,16 @@ fn run_worker(
     fallback_interval: Duration,
     ctx: egui::Context,
 ) {
-    let mut active = open_initial(&startup, &watch_tx, &published);
+    // Every snapshot this worker publishes takes the next generation, so
+    // generations strictly increase across opens, switches and refreshes.
+    let mut generation = 0u64;
+    let mut active = open_initial(&startup, &watch_tx, &published, &mut generation);
     ctx.request_repaint();
     let mut last_rescan = Instant::now();
 
     loop {
+        // Writes first: the poll below bounds how long a write waits.
+        apply_queued_writes(&writes, &mut active, &published, &mut generation, &ctx);
         match commands.recv_timeout(POLL_INTERVAL) {
             Ok(Command::SelectRoot {
                 path,
@@ -330,7 +501,7 @@ fn run_worker(
                 // its watcher live, so the snapshot still on screen keeps
                 // refreshing. Both watchers live on this thread, so the swap
                 // is as serialized as dropping first.
-                match open_vault(&path, create_if_missing, &watch_tx) {
+                match open_vault(&path, create_if_missing, &watch_tx, &mut generation) {
                     Ok((replacement, snapshot)) => {
                         // Dropping the old ActiveVault drops its watcher.
                         active = Some(replacement);
@@ -357,7 +528,7 @@ fn run_worker(
             Ok(Command::Panic) => panic!("vault worker test panic"),
             Ok(Command::Rescan) => {
                 if let Some(active) = active.as_mut() {
-                    refresh_and_repaint(active, &published, &ctx);
+                    refresh_and_repaint(active, &published, &mut generation, &ctx);
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -380,14 +551,14 @@ fn run_worker(
                 // now only advances its stat baseline, while this known
                 // external change triggers the immutable snapshot rebuild.
                 let _ = active.store.rescan();
-                match build_snapshot(&active.root) {
+                match build_snapshot(&active.root, &mut generation) {
                     Ok(snapshot) => publish(&published, VaultStatus::Ready, Some(snapshot)),
                     Err(error) => publish_error_keep_snapshot(&published, error),
                 }
                 ctx.request_repaint();
                 last_rescan = Instant::now();
             } else if rescan || last_rescan.elapsed() >= fallback_interval {
-                refresh_and_repaint(active, &published, &ctx);
+                refresh_and_repaint(active, &published, &mut generation, &ctx);
                 last_rescan = Instant::now();
             }
         }
@@ -400,8 +571,9 @@ fn open_initial(
     startup: &Startup,
     watch_tx: &mpsc::Sender<WatchMsg>,
     published: &Arc<Mutex<VaultView>>,
+    generation: &mut u64,
 ) -> Option<ActiveVault> {
-    let error = match open_vault(&startup.root, startup.create_if_missing, watch_tx) {
+    let error = match open_vault(&startup.root, startup.create_if_missing, watch_tx, generation) {
         Ok((active, snapshot)) => {
             if startup.remember_initial {
                 remember_root(&active.root);
@@ -412,7 +584,7 @@ fn open_initial(
         Err(error) => error,
     };
     if let Some(fallback) = &startup.fallback
-        && let Ok((active, snapshot)) = open_vault(fallback, true, watch_tx)
+        && let Ok((active, snapshot)) = open_vault(fallback, true, watch_tx, generation)
     {
         let status = VaultStatus::Error(format!("{error}. Showing the default vault instead."));
         publish(published, status, Some(snapshot));
@@ -426,6 +598,7 @@ fn open_vault(
     path: &Path,
     create_if_missing: bool,
     watch_tx: &mpsc::Sender<WatchMsg>,
+    generation: &mut u64,
 ) -> Result<(ActiveVault, VaultSnapshot), String> {
     if create_if_missing {
         std::fs::create_dir_all(path).map_err(|error| {
@@ -451,23 +624,32 @@ fn open_vault(
         )
     })?;
     active.store.seed_known(&scan);
-    let snapshot = VaultSnapshot {
-        root: scan.root.clone(),
-        index: Arc::new(VaultIndex::build(&scan)),
-    };
-    Ok((active, snapshot))
+    Ok((active, snapshot_of(&scan, generation)))
 }
 
-fn build_snapshot(root: &Path) -> Result<VaultSnapshot, String> {
+/// The index for `scan`, stamped with the next generation before it is
+/// shared.
+fn snapshot_of(scan: &scan::Scan, generation: &mut u64) -> VaultSnapshot {
+    let mut index = VaultIndex::build(scan);
+    *generation += 1;
+    index.generation = *generation;
+    VaultSnapshot {
+        root: scan.root.clone(),
+        index: Arc::new(index),
+    }
+}
+
+fn build_snapshot(root: &Path, generation: &mut u64) -> Result<VaultSnapshot, String> {
     let scan = scan::scan(root)
         .map_err(|error| format!("Could not read vault folder {}: {error}", root.display()))?;
-    Ok(VaultSnapshot {
-        root: scan.root.clone(),
-        index: Arc::new(VaultIndex::build(&scan)),
-    })
+    Ok(snapshot_of(&scan, generation))
 }
 
-fn refresh_if_changed(active: &mut ActiveVault, published: &Arc<Mutex<VaultView>>) {
+fn refresh_if_changed(
+    active: &mut ActiveVault,
+    published: &Arc<Mutex<VaultView>>,
+    generation: &mut u64,
+) {
     let changed = match active.store.rescan() {
         Ok(changes) => changes
             .iter()
@@ -486,7 +668,7 @@ fn refresh_if_changed(active: &mut ActiveVault, published: &Arc<Mutex<VaultView>
     // Store's stat baseline holds notes only, so a folder made, renamed, or
     // removed outside the app is found by comparing the folder set.
     if changed || folders_changed(&active.root, published) {
-        match build_snapshot(&active.root) {
+        match build_snapshot(&active.root, generation) {
             Ok(snapshot) => publish(published, VaultStatus::Ready, Some(snapshot)),
             Err(error) => publish_error_keep_snapshot(published, error),
         }
@@ -521,10 +703,11 @@ fn folders_changed(root: &Path, published: &Arc<Mutex<VaultView>>) -> bool {
 fn refresh_and_repaint(
     active: &mut ActiveVault,
     published: &Arc<Mutex<VaultView>>,
+    generation: &mut u64,
     ctx: &egui::Context,
 ) {
     let before = view_signature(published);
-    refresh_if_changed(active, published);
+    refresh_if_changed(active, published, generation);
     if view_signature(published) != before {
         ctx.request_repaint();
     }
@@ -596,6 +779,168 @@ mod tests {
                 view.status
             );
             thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_reports(host: &VaultHost, count: usize) -> Vec<WriteReport> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut reports = Vec::new();
+        while reports.len() < count {
+            reports.extend(host.drain_reports());
+            assert!(
+                Instant::now() < deadline,
+                "only {} of {count} write reports arrived",
+                reports.len()
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        reports
+    }
+
+    fn layout(rel: &str, x: f64, y: f64) -> VaultCmd {
+        VaultCmd::SetLayout {
+            rel: rel.into(),
+            patch: tapestry_vault::LayoutPatch {
+                x: Some(x),
+                y: Some(y),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn host_with_note(label: &str, text: &str) -> (PathBuf, VaultHost, VaultView) {
+        let root = temp_root(label);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("note.md"), text).unwrap();
+        let host = VaultHost::start_with(
+            root.clone(),
+            false,
+            Duration::from_secs(60),
+            egui::Context::default(),
+        );
+        let view = wait_for(&host, |view| matches!(view.status, VaultStatus::Ready));
+        (root, host, view)
+    }
+
+    fn finish(root: PathBuf, host: VaultHost) {
+        drop(host);
+        thread::sleep(POLL_INTERVAL + Duration::from_millis(20));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn write_applies_publishes_a_new_generation_and_reports() {
+        let (root, host, view) = host_with_note("write-applies", "hello\n");
+        let g0 = view.snapshot.unwrap().index.generation;
+
+        let sent = Instant::now();
+        assert_eq!(host.write(vec![layout("note.md", 40.0, 80.0)]), Ok(1));
+        let reports = wait_for_reports(&host, 1);
+        eprintln!("write-to-report latency: {:?}", sent.elapsed());
+        let after = std::fs::read_to_string(root.join("note.md")).unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert_eq!(report.ticket, 1);
+        assert_eq!(report.failure, None);
+        assert_eq!(
+            report.outcomes[0].files,
+            vec![FileChange {
+                rel: "note.md".into(),
+                before: Some("hello\n".into()),
+                after: Some(after),
+            }]
+        );
+        // Published before the report was sent: no waiting, no watcher.
+        let snapshot = host.view().snapshot.unwrap();
+        assert!(snapshot.index.generation > g0);
+        assert_eq!(
+            snapshot.index.notes["note.md"].rect,
+            Some(tapestry_vault::layout::Rect {
+                x: 40.0,
+                y: 80.0,
+                w: 230.0,
+                h: 150.0
+            })
+        );
+        finish(root, host);
+    }
+
+    #[test]
+    fn write_failures_are_reported_by_ticket_and_keep_the_snapshot() {
+        let (root, host, _) = host_with_note("write-failures", "hello\n");
+
+        let exists = host
+            .write(vec![VaultCmd::CreateNote {
+                rel: "note.md".into(),
+                body: "again\n".into(),
+            }])
+            .unwrap();
+        let report = wait_for_reports(&host, 1).remove(0);
+        assert_eq!(report.ticket, exists);
+        assert!(report.outcomes.is_empty());
+        let failure = report.failure.unwrap();
+        assert_eq!((failure.index, failure.kind), (0, WriteFailureKind::Exists));
+        assert!(!failure.message.is_empty());
+
+        let batch = host
+            .write(vec![
+                layout("note.md", 12.0, 34.0),
+                VaultCmd::RemoveLink {
+                    rel: "note.md".into(),
+                    span: 0..2,
+                    base_hash: 1,
+                },
+            ])
+            .unwrap();
+        let report = wait_for_reports(&host, 1).remove(0);
+        assert_eq!(report.ticket, batch);
+        assert_eq!(report.outcomes.len(), 1);
+        let failure = report.failure.unwrap();
+        assert_eq!((failure.index, failure.kind), (1, WriteFailureKind::Conflict));
+        let rect = host.view().snapshot.unwrap().index.notes["note.md"].rect;
+        assert_eq!(rect.map(|r| (r.x, r.y)), Some((12.0, 34.0)));
+        finish(root, host);
+    }
+
+    #[test]
+    fn write_queue_never_reports_busy() {
+        let (root, host, _) = host_with_note("write-queue", "hello\n");
+        for i in 1..=200u64 {
+            let x = if i % 2 == 0 { 10.0 } else { 20.0 };
+            assert_eq!(host.write(vec![layout("note.md", x, 0.0)]), Ok(i));
+        }
+        let reports = wait_for_reports(&host, 200);
+        let tickets: Vec<u64> = reports.iter().map(|report| report.ticket).collect();
+        assert_eq!(tickets, (1..=200).collect::<Vec<_>>());
+        assert!(reports.iter().all(|report| report.failure.is_none()));
+        let rect = host.view().snapshot.unwrap().index.notes["note.md"].rect;
+        assert_eq!(rect.map(|r| r.x), Some(10.0));
+        finish(root, host);
+    }
+
+    #[test]
+    fn failure_kinds_map_every_store_error() {
+        use WriteFailureKind::*;
+        let cases = [
+            (WriteError::Conflict { rel: "a.md".into() }, Conflict),
+            (WriteError::Exists("a.md".into()), Exists),
+            (WriteError::NotFound("a.md".into()), NotFound),
+            (WriteError::SameNote, LinkRefused),
+            (WriteError::NoLinkAt { rel: "a.md".into() }, LinkRefused),
+            (
+                WriteError::Link(tapestry_vault::links::LinkError::EmptyDescription),
+                LinkRefused,
+            ),
+            (
+                WriteError::Block(tapestry_vault::blocks::BlockError::Heading),
+                LinkRefused,
+            ),
+            (WriteError::Io(std::io::Error::other("disk")), Failed),
+            (WriteError::BadPath("..".into()), Failed),
+            (WriteError::Symlink("a.md".into()), Failed),
+        ];
+        for (error, kind) in cases {
+            assert_eq!(failure_kind(&error), kind, "{error}");
         }
     }
 
