@@ -286,7 +286,8 @@ pub fn splice_layout(text: &str, patch: &LayoutPatch) -> Result<Option<String>, 
     if entries.is_empty() {
         return Ok(None);
     }
-    let lines: Vec<String> = entries.iter().map(|&(k, v)| format!("{k}: {}", format_num(v))).collect();
+    let lines: Vec<String> =
+        entries.iter().map(|&(k, v)| format!("{k}: {}", format_key_num(k, v))).collect();
     match split(text) {
         Frontmatter::Absent => {
             let out = prepend_block(text, &lines);
@@ -299,7 +300,7 @@ pub fn splice_layout(text: &str, patch: &LayoutPatch) -> Result<Option<String>, 
             let mut edits: Vec<(Range<usize>, String)> = Vec::new();
             let mut insert = String::new();
             for &(key, v) in &entries {
-                let new = format_num(v);
+                let new = format_key_num(key, v);
                 let Some(old) = map.get(key) else {
                     insert.push_str(&format!("{key}: {new}{}", region.le.as_str()));
                     continue;
@@ -322,7 +323,7 @@ pub fn splice_layout(text: &str, patch: &LayoutPatch) -> Result<Option<String>, 
                     continue;
                 }
                 if let Num::Finite(o) = old
-                    && format_num(o) == new
+                    && format_key_num(key, o) == new
                 {
                     continue;
                 }
@@ -357,7 +358,9 @@ fn verify(before: &Mapping, out: &str, written: &[(&str, Want)]) -> Result<(), S
     for (key, want) in written {
         let got = after.get(*key);
         let ok = match (want, got) {
-            (Want::Num(v), Some(got)) => matches!(number(got), Num::Finite(n) if format_num(n) == format_num(*v)),
+            (Want::Num(v), Some(got)) => {
+                matches!(number(got), Num::Finite(n) if format_key_num(key, n) == format_key_num(key, *v))
+            }
             (Want::Text(t), Some(Value::String(s))) => s == t,
             _ => false,
         };
@@ -400,10 +403,32 @@ pub fn ensure_created(text: &str, iso: &str) -> Result<Option<String>, SpliceErr
 /// A number as the app writes it: one decimal at most, integers without `.0`,
 /// never in exponent form.
 pub fn format_num(v: f64) -> String {
-    let r = (v * 10.0).round() / 10.0;
+    round_to(v, 1)
+}
+
+/// Decimals kept for `world-scale`. A folder nested three levels deep sits at
+/// 1/64 of the root (`0.015625`), so one decimal would round it to 0.
+pub const WORLD_SCALE_DECIMALS: i32 = 6;
+
+/// A number as the app writes it for `key`: `world-scale` keeps up to
+/// `WORLD_SCALE_DECIMALS` decimals, every other key one (`format_num`).
+/// Integers print without `.0`, zero prints as `0`, never in exponent form.
+pub fn format_key_num(key: &str, v: f64) -> String {
+    match key {
+        "world-scale" => round_to(v, WORLD_SCALE_DECIMALS),
+        _ => format_num(v),
+    }
+}
+
+fn round_to(v: f64, decimals: i32) -> String {
+    let p = 10f64.powi(decimals);
+    // A value so large that scaling overflows already has no fraction.
+    let r = if (v * p).is_finite() { (v * p).round() / p } else { v };
     if r == 0.0 {
         return "0".to_owned();
     }
+    // `Display` for f64 never uses exponent form; it prints the shortest
+    // digits that round-trip, so 0.015625 stays 0.015625 and 0.25 stays 0.25.
     format!("{r}")
 }
 

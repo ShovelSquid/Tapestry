@@ -63,6 +63,16 @@ pub fn temp_vault(name: &str) -> PathBuf {
     root
 }
 
+/// A copy of `tests/fixtures/nested-vault` (A, A/B, A/B/C, Topic, Empty).
+pub fn temp_nested_vault(name: &str) -> PathBuf {
+    let root = temp_dir(name);
+    copy_tree(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nested-vault"),
+        &root,
+    );
+    root
+}
+
 pub fn snapshot(root: &Path) -> BTreeMap<String, (bool, u64, Option<SystemTime>, u64)> {
     fn walk(
         root: &Path,

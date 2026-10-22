@@ -49,7 +49,14 @@ pub struct BlockInfo {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FolderMeta {
     pub rel: String,
+    /// All three `world-*` keys, only when every one is present (Phase 2 shape).
     pub world: Option<(f64, f64, f64)>,
+    /// `world-x`/`world-y` from `Folder/Folder.md`: the folder's origin in its
+    /// parent's local units. Read on its own, without `world-scale`.
+    pub world_xy: Option<(f64, f64)>,
+    /// `world-scale` from `Folder/Folder.md`: the folder's scale relative to
+    /// its parent. Read on its own, without `world-x`/`world-y`.
+    pub world_scale: Option<f64>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinkRec {
@@ -212,11 +219,19 @@ impl VaultIndex {
             };
             let world = world_note
                 .and_then(|n| Some((n.layout.world_x?, n.layout.world_y?, n.layout.world_scale?)));
+            let world_xy = world_note
+                .and_then(|n| Some((n.layout.world_x?, n.layout.world_y?)))
+                .filter(|(x, y)| x.is_finite() && y.is_finite());
+            let world_scale = world_note
+                .and_then(|n| n.layout.world_scale)
+                .filter(|s| s.is_finite());
             index.folders.insert(
                 folder.clone(),
                 FolderMeta {
                     rel: folder.clone(),
                     world,
+                    world_xy,
+                    world_scale,
                 },
             );
             let positioned: Vec<Rect> = index
@@ -271,6 +286,16 @@ impl VaultIndex {
             }
         }
         index
+    }
+
+    /// Every folder's frame to the root (`root = (x, y) + scale * local`),
+    /// from its `Folder/Folder.md` world keys or a stable path hash.
+    pub fn folder_frames(&self) -> BTreeMap<String, layout::Frame> {
+        layout::folder_frames(
+            self.folders
+                .values()
+                .map(|f| (f.rel.as_str(), f.world_xy, f.world_scale)),
+        )
     }
 
     pub fn resolve(&self, path: &str, source_rel: &str) -> Resolution {

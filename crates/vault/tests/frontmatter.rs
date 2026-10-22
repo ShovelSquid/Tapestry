@@ -168,7 +168,7 @@ fn world_keys_splice_like_card_keys() {
     golden(
         "---\nworld-x: 10\nworld-y: 20\nworld-scale: 1\n---\n",
         &[("world-x", 15.0), ("world-scale", 0.25)],
-        "---\nworld-x: 15\nworld-y: 20\nworld-scale: 0.3\n---\n",
+        "---\nworld-x: 15\nworld-y: 20\nworld-scale: 0.25\n---\n",
     );
     let fm = split("---\nworld-x: 10\n---\n");
     assert_eq!(read_layout(&fm).world_x, Some(10.0));

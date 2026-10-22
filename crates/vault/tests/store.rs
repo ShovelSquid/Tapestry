@@ -476,6 +476,57 @@ fn set_folder_world() {
 }
 
 #[test]
+fn folder_world_scale_survives_store_scan_and_frames() {
+    use tapestry_vault::layout::{Frame, SUB_SCALE};
+    let root = common::temp_nested_vault("store-frames");
+
+    // Fixture defaults, before any write.
+    let frames = VaultIndex::build(&scan(&root).unwrap()).folder_frames();
+    assert_eq!(frames[""], Frame::ROOT);
+    assert_eq!(frames[""], Frame { x: 0.0, y: 0.0, scale: 1.0 });
+    // Topic.md has only world-x/world-y.
+    assert_eq!(frames["Topic"], Frame { x: 12000.0, y: -6000.0, scale: 1.0 });
+    // B.md has only world-scale: 0.5.
+    assert_eq!(frames["A/B"].scale, frames["A"].scale * 0.5);
+    assert_eq!(frames["A/B/C"].scale, frames["A/B"].scale * SUB_SCALE);
+
+    let mut store = store_at(&root);
+    store
+        .apply(VaultCmd::SetFolderWorld {
+            folder: "A/B/C".into(),
+            x: 40.0,
+            y: 2400.0,
+            scale: 0.015625,
+        })
+        .unwrap();
+    let c = fs::read_to_string(root.join("A/B/C/C.md")).unwrap();
+    for line in ["world-x: 40", "world-y: 2400", "world-scale: 0.015625"] {
+        assert!(c.lines().any(|l| l == line), "missing {line:?} in {c:?}");
+    }
+    let frames = VaultIndex::build(&scan(&root).unwrap()).folder_frames();
+    assert_eq!(frames["A/B/C"].scale, frames["A/B"].scale * 0.015625);
+    assert_eq!(
+        frames["A/B/C"].to_root((0.0, 0.0)),
+        frames["A/B"].to_root((40.0, 2400.0))
+    );
+
+    store
+        .apply(VaultCmd::SetFolderWorld {
+            folder: "A/B".into(),
+            x: 0.0,
+            y: 2000.0,
+            scale: 0.25,
+        })
+        .unwrap();
+    let b = fs::read_to_string(root.join("A/B/B.md")).unwrap();
+    assert!(b.lines().any(|l| l == "world-scale: 0.25"), "{b:?}");
+    assert!(!b.contains("world-scale: 0.3"), "{b:?}");
+    let frames = VaultIndex::build(&scan(&root).unwrap()).folder_frames();
+    assert_eq!(frames["A/B"].scale, frames["A"].scale * 0.25);
+    assert_eq!(frames["A/B"].to_root((0.0, 0.0)), frames["A"].to_root((0.0, 2000.0)));
+}
+
+#[test]
 fn insert_anchor_command_reuses_and_creates_and_checks_hash() {
     let root = common::temp_vault("store-anchor");
     let original = fs::read_to_string(root.join("Blocks.md")).unwrap();
