@@ -237,6 +237,16 @@ fn parent_of(rel: &str) -> &str {
     rel.rsplit_once('/').map_or("", |(p, _)| p)
 }
 
+/// One level's scale from a stored `world-scale`: absent, non-finite, zero or
+/// negative values take the depth default; others are clamped to
+/// [`MIN_LEVEL_SCALE`, `MAX_LEVEL_SCALE`] so no frame can collapse or blow up.
+fn level_scale(stored: Option<f64>, default: f64) -> f64 {
+    match stored {
+        Some(s) if s.is_finite() && s > 0.0 => s.clamp(MIN_LEVEL_SCALE, MAX_LEVEL_SCALE),
+        _ => default,
+    }
+}
+
 /// A folder's stored `world-x`/`world-y` and `world-scale`, each optional.
 type StoredWorld = (Option<(f64, f64)>, Option<f64>);
 
@@ -292,11 +302,8 @@ pub fn folder_frames<'a>(
         let p = &parent[rel];
         let base = out[p.as_str()];
         let local = xy.unwrap_or(places[rel.as_str()]);
-        let level = if p.is_empty() {
-            scale.unwrap_or(1.0)
-        } else {
-            scale.unwrap_or(SUB_SCALE)
-        };
+        let default = if p.is_empty() { 1.0 } else { SUB_SCALE };
+        let level = level_scale(scale, default);
         let (x, y) = base.to_root(local);
         out.insert(rel.clone(), Frame { x, y, scale: base.scale * level });
     }
@@ -352,5 +359,123 @@ mod tests {
             assert!(occupied.iter().all(|rect: &Rect| !rect.intersects(&next)));
             occupied.push(next);
         }
+    }
+
+    #[test]
+    fn folder_regions_are_stable_distinct_and_skip_the_centre_cell() {
+        let paths = ["Topic", "A", "Empty", "Research", "Zeta"];
+        let regions = folder_regions(&paths);
+        assert_eq!(regions.len(), 5);
+        let limit = (REGION_LATTICE / 2) as f64 * REGION_CELL;
+        let values: Vec<(f64, f64)> = regions.values().copied().collect();
+        for (n, v) in values.iter().enumerate() {
+            assert_ne!(*v, (0.0, 0.0), "centre cell is kept for root notes");
+            assert!(values[n + 1..].iter().all(|w| w != v), "{v:?} shared");
+            for c in [v.0, v.1] {
+                assert_eq!(c % REGION_CELL, 0.0, "{c} off the lattice");
+                assert!(c.abs() <= limit, "{c} outside the lattice");
+            }
+        }
+        let shuffled = ["Zeta", "Research", "Empty", "A", "Topic"];
+        assert_eq!(folder_regions(&shuffled), regions);
+        assert_eq!(folder_regions(&paths), regions);
+        assert_eq!(folder_regions(&["./Topic/"])["Topic"], folder_regions(&["Topic"])["Topic"]);
+        // Goldens: pinned once from the first implementation. Never recompute
+        // them from the code under test; a change here moves users' folders.
+        let golden: BTreeMap<String, (f64, f64)> = [
+            ("A", (-12000.0, -6000.0)),
+            ("Empty", (-18000.0, -42000.0)),
+            ("Research", (-24000.0, -48000.0)),
+            ("Topic", (18000.0, -30000.0)),
+            ("Zeta", (-42000.0, -30000.0)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        assert_eq!(regions, golden);
+    }
+
+    #[test]
+    fn region_collisions_rehash_in_sorted_order() {
+        // 300 folders, more than the 255 non-centre lattice cells, so the
+        // fallback ring walk must run and still end.
+        let names: Vec<String> = (0..300).map(|n| format!("Folder {n:03}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let regions = folder_regions(&refs);
+        assert_eq!(regions.len(), 300);
+        let cells: BTreeSet<(i64, i64)> = regions
+            .values()
+            .map(|(x, y)| ((x / REGION_CELL) as i64, (y / REGION_CELL) as i64))
+            .collect();
+        assert_eq!(cells.len(), 300, "two folders share a cell");
+        assert!(!cells.contains(&(0, 0)));
+        let half = REGION_LATTICE / 2;
+        assert!(cells.iter().any(|(i, j)| *i < -half || *i >= half || *j < -half || *j >= half));
+        let mut reversed = refs.clone();
+        reversed.reverse();
+        assert_eq!(folder_regions(&reversed), regions);
+    }
+
+    #[test]
+    fn subfolder_slots_depend_only_on_sibling_paths() {
+        let slots = subfolder_slots(&["A/B", "A/D", "A/E"]);
+        assert_eq!(slots.len(), 3);
+        let values: Vec<(f64, f64)> = slots.values().copied().collect();
+        for (n, v) in values.iter().enumerate() {
+            assert!(v.1 >= SLOT_BAND, "{v:?} above the slot band");
+            assert!(values[n + 1..].iter().all(|w| w != v), "{v:?} shared");
+        }
+        for order in [["A/E", "A/D", "A/B"], ["A/D", "A/B", "A/E"]] {
+            assert_eq!(subfolder_slots(&order), slots);
+        }
+        // Goldens: pinned once from the first implementation. Never recompute.
+        let golden: BTreeMap<String, (f64, f64)> = [
+            ("A/B", (0.0, 4400.0)),
+            ("A/D", (-3600.0, 3200.0)),
+            ("A/E", (-3600.0, 5600.0)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        assert_eq!(slots, golden);
+        // More siblings than band cells: every one still gets its own slot.
+        let many: Vec<String> = (0..40).map(|n| format!("A/S{n}")).collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let slots = subfolder_slots(&refs);
+        let distinct: BTreeSet<(i64, i64)> =
+            slots.values().map(|(x, y)| (*x as i64, *y as i64)).collect();
+        assert_eq!(distinct.len(), 40);
+    }
+
+    #[test]
+    fn folder_frames_sanitize_bad_values() {
+        let frames = folder_frames([
+            ("Nan", None, Some(f64::NAN)),
+            ("Zero", None, Some(0.0)),
+            ("Neg", None, Some(-2.0)),
+            ("Huge", None, Some(1e9)),
+            ("Inf", Some((f64::INFINITY, 0.0)), None),
+            ("Huge/Tiny", None, Some(1e-9)),
+            ("A", None, None),
+            ("A/B", None, None),
+            ("A/B/C", None, None),
+            ("A/B/C/D", None, None),
+        ]);
+        for name in ["Nan", "Zero", "Neg"] {
+            assert_eq!(frames[name].scale, 1.0, "{name}");
+        }
+        assert_eq!(frames["Huge"].scale, MAX_LEVEL_SCALE);
+        assert_eq!(frames["Huge/Tiny"].scale, frames["Huge"].scale * MIN_LEVEL_SCALE);
+        let regions = folder_regions(&["Nan", "Zero", "Neg", "Huge", "Inf", "A"]);
+        let (x, y) = regions["Inf"];
+        assert_eq!(frames["Inf"], Frame { x, y, scale: 1.0 });
+        assert_eq!(frames["A/B/C/D"].scale, SUB_SCALE * SUB_SCALE * SUB_SCALE);
+        for (rel, f) in &frames {
+            assert!(f.x.is_finite() && f.y.is_finite(), "{rel}: {f:?}");
+            assert!(f.scale.is_finite() && f.scale > 0.0, "{rel}: {f:?}");
+        }
+        let f = frames["A/B/C"];
+        let back = f.from_root(f.to_root((40.0, 2400.0)));
+        assert!((back.0 - 40.0).abs() < 1e-9 && (back.1 - 2400.0).abs() < 1e-9);
     }
 }

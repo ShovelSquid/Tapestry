@@ -104,6 +104,28 @@ fn index_reads_folder_world_positions_blocks_and_bad_frontmatter() {
 }
 
 #[test]
+fn folder_meta_reads_partial_world_keys() {
+    let root = common::temp_nested_vault("index-partial-world");
+    let index = VaultIndex::build(&scan(&root).unwrap());
+    // Topic.md holds only world-x/world-y.
+    let topic = &index.folders["Topic"];
+    assert_eq!(topic.world_xy, Some((12000.0, -6000.0)));
+    assert_eq!(topic.world_scale, None);
+    assert_eq!(topic.world, None);
+    // B.md holds only world-scale.
+    let b = &index.folders["A/B"];
+    assert_eq!(b.world_scale, Some(0.5));
+    assert_eq!(b.world_xy, None);
+    assert_eq!(b.world, None);
+    // Empty has no notes (only a dot file) but is still a folder.
+    let empty = &index.folders["Empty"];
+    assert_eq!(empty.world_xy, None);
+    assert_eq!(empty.world_scale, None);
+    assert!(index.notes.values().all(|n| n.folder != "Empty"));
+    assert!(index.folder_frames().contains_key("Empty"));
+}
+
+#[test]
 fn resolver_uses_obsidian_paths_and_surfaces_ambiguity() {
     let (_, index) = fixture("index-resolve");
     assert_eq!(

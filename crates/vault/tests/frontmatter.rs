@@ -8,8 +8,8 @@ mod common;
 use std::fs;
 
 use tapestry_vault::frontmatter::{
-    APP_KEYS, Frontmatter, Invalid, LayoutPatch, SpliceError, ensure_created, format_num, read_layout,
-    splice_layout, split,
+    APP_KEYS, Frontmatter, Invalid, LayoutPatch, SpliceError, ensure_created, format_key_num, format_num,
+    read_layout, splice_layout, split,
 };
 use tapestry_vault::{Store, VaultCmd, WriteError};
 use yaml_serde::{Mapping, Value};
@@ -63,7 +63,7 @@ fn golden(input: &str, pairs: &[(&str, f64)], expected: &str) {
     let after = yaml_of(&out);
     for &(k, v) in pairs {
         let got = after.get(k).and_then(Value::as_f64).unwrap_or_else(|| panic!("{k} missing in {out:?}"));
-        assert_eq!(format_num(got), format_num(v), "{k}");
+        assert_eq!(format_key_num(k, got), format_key_num(k, v), "{k}");
     }
     for (k, v) in &before {
         let patched = k.as_str().is_some_and(|k| pairs.iter().any(|(p, _)| *p == k));
@@ -172,6 +172,26 @@ fn world_keys_splice_like_card_keys() {
     );
     let fm = split("---\nworld-x: 10\n---\n");
     assert_eq!(read_layout(&fm).world_x, Some(10.0));
+}
+
+#[test]
+fn world_scale_precision_is_kept_and_no_op_detected() {
+    golden(
+        "---\nworld-scale: 1\n---\n",
+        &[("world-scale", 0.015625)],
+        "---\nworld-scale: 0.015625\n---\n",
+    );
+    assert_eq!(
+        splice_layout("---\nworld-scale: 0.015625\n---\n", &patch(&[("world-scale", 0.015625)])),
+        Ok(None)
+    );
+    assert_eq!(format_key_num("world-scale", 0.1 + 0.2), "0.3");
+    assert_eq!(format_key_num("x", 10.04), "10");
+    assert_eq!(format_key_num("world-scale", 1.0), "1");
+    assert_eq!(format_key_num("world-scale", 1e-9), "0");
+    assert_eq!(format_key_num("world-scale", 0.25), "0.25");
+    let big = format_key_num("world-scale", 1e21);
+    assert!(big.bytes().all(|b| b.is_ascii_digit()), "{big}");
 }
 
 #[test]
