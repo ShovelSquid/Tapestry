@@ -221,6 +221,16 @@ impl VaultHost {
         )
     }
 
+    /// Opens `root` (not created when missing) without remembering it:
+    /// `vault.json` is never written. For `TAPESTRY_VAULT` runs.
+    pub fn start_at(root: PathBuf, ctx: egui::Context) -> Self {
+        Self::start_startup(
+            Startup::new(root, false).without_persisting(),
+            Duration::from_secs(60),
+            ctx,
+        )
+    }
+
     #[cfg(test)]
     fn start_with(
         root: PathBuf,
@@ -1051,6 +1061,27 @@ mod tests {
         thread::sleep(POLL_INTERVAL + Duration::from_millis(20));
         std::fs::remove_dir_all(first).unwrap();
         std::fs::remove_dir_all(second).unwrap();
+    }
+
+    #[test]
+    fn start_at_opens_a_folder_without_remembering_it() {
+        let root = temp_root("start-at");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("note.md"), "hello\n").unwrap();
+        let vault_json = crate::ide::state_dir().unwrap().join("vault.json");
+        let before = std::fs::read(&vault_json).ok();
+        let host = VaultHost::start_at(root.clone(), egui::Context::default());
+        let view = wait_for(&host, |view| matches!(view.status, VaultStatus::Ready));
+        let snapshot = view.snapshot.expect("a ready snapshot");
+        assert_eq!(snapshot.root, root.canonicalize().unwrap());
+        assert!(snapshot.index.notes.contains_key("note.md"));
+        assert_eq!(
+            std::fs::read(&vault_json).ok(),
+            before,
+            "{} was written",
+            vault_json.display()
+        );
+        finish(root, host);
     }
 
     #[test]

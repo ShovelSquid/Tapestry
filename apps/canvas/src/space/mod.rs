@@ -455,7 +455,8 @@ mod tests {
     use crate::shell::{
         ExplorerRow, PaletteAction, explorer_navigation_target, explorer_rows, palette_entries,
     };
-    use test_support::{canvas, index_of, nested_view, paint};
+    use crate::vault_host::VaultSnapshot;
+    use test_support::{canvas, index_of, nested_view, paint, view_of};
 
     fn assert_near(actual: egui::Pos2, expected: egui::Pos2, tolerance: f32) {
         assert!(
@@ -472,6 +473,30 @@ mod tests {
                 self.frames.frame(folder),
             )
         }
+    }
+
+    /// Where a point of `folder` (local units) is on screen now.
+    fn screen_of(space: &Space, folder: &str, local: DVec2) -> egui::Pos2 {
+        space.camera.to_screen(
+            space.frames.frame(&space.camera.focus),
+            space.frames.frame(folder),
+            local,
+            space.canvas,
+        )
+    }
+
+    fn center_of(r: layout::Rect) -> DVec2 {
+        DVec2::new(r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    /// Folder A with Alpha at `alpha_x` (or without Alpha) and Beta at 300.
+    fn ab_view(alpha_x: Option<f64>) -> VaultView {
+        let alpha = alpha_x.map(|x| format!("---\nx: {x}\ny: 0\n---\nAlpha\n"));
+        let mut notes = vec![("A/Beta.md", "---\nx: 300\ny: 0\n---\nBeta\n")];
+        if let Some(text) = &alpha {
+            notes.push(("A/Alpha.md", text.as_str()));
+        }
+        view_of(&["A"], notes)
     }
 
     fn note_target(rel: &str) -> NavigationTarget {
@@ -622,5 +647,249 @@ mod tests {
         }
         let after = space.card_screen_rect("A/Alpha.md").unwrap();
         assert!(after.width() > start.width() * 1.05, "{start:?} -> {after:?}");
+    }
+
+    #[test]
+    fn camera_two_targets_place_the_same_world_point_differently() {
+        let view = nested_view();
+        let index = index_of(&view);
+        let alpha = center_of(index.notes["A/Alpha.md"].placed);
+        let beta = center_of(index.notes["A/Beta.md"].placed);
+        let mut on_alpha = Space::default();
+        let mut on_beta = Space::default();
+        assert!(on_alpha.navigate_now(&view, note_target("A/Alpha.md")));
+        assert!(on_beta.navigate_now(&view, note_target("A/Beta.md")));
+        on_alpha.prepare(&view, canvas(), 0.0);
+        on_beta.prepare(&view, canvas(), 0.0);
+        assert_near(screen_of(&on_alpha, "A", alpha), canvas().center(), 1e-3);
+        assert_near(screen_of(&on_beta, "A", beta), canvas().center(), 1e-3);
+
+        let k = on_alpha.ppl("A");
+        assert!((k - on_beta.ppl("A")).abs() < 1e-9);
+        let p = DVec2::new(17.0, -40.0);
+        let d = (beta - alpha) * k;
+        let expected = screen_of(&on_beta, "A", p) + egui::vec2(d.x as f32, d.y as f32);
+        assert_near(screen_of(&on_alpha, "A", p), expected, 1e-3);
+    }
+
+    #[test]
+    fn camera_folder_target_fits_the_folder_to_ninety_percent() {
+        let view = nested_view();
+        let mut space = Space::default();
+        assert!(space.navigate_now(&view, NavigationTarget::new(NavigationKind::Folder, "A/B")));
+        space.prepare(&view, canvas(), 0.0);
+        let r = space
+            .frames
+            .screen_rect(&space.camera, "A/B", canvas())
+            .expect("A/B is on screen");
+        assert_near(r.center(), canvas().center(), 1e-3);
+        let fill = (r.width() / canvas().width()).max(r.height() / canvas().height()) as f64;
+        assert!((fill - 0.9).abs() < 1e-6, "{fill}");
+        assert_eq!(space.selection(), Some(&Selection::Folder("A/B".into())));
+
+        // The root fits its bounds the same way, down to the zoom clamp:
+        // the fixture's Topic sits at world 12000, so its root needs less
+        // than MIN_ZOOM.
+        assert!(space.navigate_now(&view, NavigationTarget::new(NavigationKind::Folder, "")));
+        space.prepare(&view, canvas(), 0.0);
+        let b = space.frames.get("").unwrap().bounds;
+        let wanted = 0.9 * (canvas().width() as f64 / b.w).min(canvas().height() as f64 / b.h);
+        let expected = wanted.max(camera::MIN_ZOOM);
+        assert!((space.ppl("") - expected).abs() < 1e-9, "{} vs {expected}", space.ppl(""));
+        let root_c = DVec2::new(b.x + b.w / 2.0, b.y + b.h / 2.0);
+        assert_near(screen_of(&space, "", root_c), canvas().center(), 1e-3);
+        // A small vault's root fits to exactly 90%.
+        let small = ab_view(Some(0.0));
+        let mut space = Space::default();
+        assert!(space.navigate_now(&small, NavigationTarget::new(NavigationKind::Folder, "")));
+        space.prepare(&small, canvas(), 0.0);
+        let b = space.frames.get("").unwrap().bounds;
+        let w = b.w * space.ppl("") / canvas().width() as f64;
+        let h = b.h * space.ppl("") / canvas().height() as f64;
+        assert!((w.max(h) - 0.9).abs() < 1e-6, "{w} {h}");
+    }
+
+    #[test]
+    fn camera_small_card_target_zooms_its_folder_to_one_px_per_unit() {
+        let view = nested_view();
+        let mut space = Space::default();
+        space.prepare(&view, canvas(), 0.0);
+        space.camera = Camera {
+            focus: String::new(),
+            center: DVec2::ZERO,
+            zoom: 0.05,
+        };
+        assert!(space.navigate_now(&view, note_target("A/B/C/Gamma.md")));
+        space.prepare(&view, canvas(), 0.0);
+        assert!((space.ppl("A/B/C") - 1.0).abs() < 1e-9, "{}", space.ppl("A/B/C"));
+
+        // Gamma already 300 px tall: the zoom stays.
+        space.camera = Camera {
+            focus: "A/B/C".into(),
+            center: DVec2::ZERO,
+            zoom: 2.0,
+        };
+        assert!(space.navigate_now(&view, note_target("A/B/C/Gamma.md")));
+        space.prepare(&view, canvas(), 0.0);
+        assert!((space.ppl("A/B/C") - 2.0).abs() < 1e-9, "{}", space.ppl("A/B/C"));
+        let gamma = space.card_screen_rect("A/B/C/Gamma.md").unwrap();
+        assert!((gamma.height() - 300.0).abs() < 1e-2);
+        assert_near(gamma.center(), canvas().center(), 1e-3);
+    }
+
+    #[test]
+    fn navigation_centers_valid_targets_and_ignores_stale_snapshot_keys() {
+        let view = nested_view();
+        let mut space = Space::default();
+        // Keys are matched case-insensitively.
+        assert!(space.navigate_now(&view, note_target("A/ALPHA.MD")));
+        space.prepare(&view, canvas(), 0.0);
+        let alpha = space.card_screen_rect("A/Alpha.md").unwrap();
+        assert_near(alpha.center(), canvas().center(), 1e-3);
+
+        let camera = space.camera.clone();
+        let selection = space.selection().cloned();
+        assert!(!space.navigate_now(&view, note_target("A/Missing.md")));
+        assert!(!space.navigate(&view, NavigationTarget::new(NavigationKind::Folder, "Nowhere")));
+        space.prepare(&view, canvas(), 0.0);
+        assert_eq!(space.camera, camera);
+        assert_eq!(space.selection().cloned(), selection);
+        assert_eq!(space.card_screen_rect("A/Alpha.md"), Some(alpha));
+    }
+
+    #[test]
+    fn camera_fly_takes_point_three_seconds_and_input_cancels_it() {
+        let view = nested_view();
+        let index = index_of(&view);
+        let alpha = center_of(index.notes["A/Alpha.md"].placed);
+        let beta = center_of(index.notes["A/Beta.md"].placed);
+        let mut space = Space::default();
+        assert!(space.navigate(&view, note_target("A/Alpha.md")));
+        space.prepare(&view, canvas(), 0.0);
+        let start = screen_of(&space, "A", alpha);
+        let to_go = (start - canvas().center()).length();
+        assert!(to_go > 10.0, "Alpha starts at {start:?}");
+        space.prepare(&view, canvas(), 0.15);
+        let mid = (screen_of(&space, "A", alpha) - canvas().center()).length();
+        assert!(mid > 1e-3 && mid < to_go - 1e-3, "{mid} of {to_go}");
+        space.prepare(&view, canvas(), 0.31);
+        assert_near(screen_of(&space, "A", alpha), canvas().center(), 1e-3);
+        assert!(space.fly.is_none());
+
+        // Input stops a running fly where it is.
+        assert!(space.navigate(&view, note_target("A/Beta.md")));
+        space.prepare(&view, canvas(), 1.0);
+        space.prepare(&view, canvas(), 1.1);
+        space.apply_view_input(ViewInput::PanBy(egui::vec2(5.0, 0.0)));
+        space.prepare(&view, canvas(), 1.1);
+        let stopped = screen_of(&space, "A", beta);
+        assert!((stopped - canvas().center()).length() > 1.0, "{stopped:?}");
+        space.prepare(&view, canvas(), 1.5);
+        assert_near(screen_of(&space, "A", beta), stopped, 1e-3);
+    }
+
+    #[test]
+    fn camera_selection_survives_a_moved_note_without_moving_the_camera() {
+        let before = ab_view(Some(0.0));
+        let mut space = Space::default();
+        assert!(space.navigate_now(&before, note_target("A/Alpha.md")));
+        space.prepare(&before, canvas(), 0.0);
+        let points = [DVec2::ZERO, DVec2::new(300.0, 0.0), DVec2::new(-120.0, 75.0)];
+        let seen: Vec<_> = points.iter().map(|p| screen_of(&space, "A", *p)).collect();
+
+        let moved = ab_view(Some(900.0));
+        space.prepare(&moved, canvas(), 0.1);
+        assert_eq!(space.selection(), Some(&Selection::Card("A/Alpha.md".into())));
+        for (p, s) in points.iter().zip(&seen) {
+            assert_near(screen_of(&space, "A", *p), *s, 1e-3);
+        }
+    }
+
+    #[test]
+    fn camera_selection_clears_when_the_target_is_deleted() {
+        let with = ab_view(Some(0.0));
+        let mut space = Space::default();
+        assert!(space.navigate_now(&with, note_target("A/Alpha.md")));
+        space.prepare(&with, canvas(), 0.0);
+        assert!(space.selection().is_some());
+        space.prepare(&ab_view(None), canvas(), 0.1);
+        assert_eq!(space.selection(), None);
+        space.prepare(&ab_view(Some(0.0)), canvas(), 0.2);
+        assert_eq!(space.selection(), None);
+
+        // A selected folder that goes away clears too.
+        let view = nested_view();
+        assert!(space.navigate_now(&view, NavigationTarget::new(NavigationKind::Folder, "A")));
+        space.prepare(&view, canvas(), 0.3);
+        assert_eq!(space.selection(), Some(&Selection::Folder("A".into())));
+        let snapshot = view.snapshot.as_ref().unwrap();
+        let mut index = (*snapshot.index).clone();
+        index.folders.retain(|rel, _| !rel.starts_with('A'));
+        index.notes.retain(|rel, _| !rel.starts_with("A/"));
+        let gone = VaultView {
+            status: VaultStatus::Ready,
+            snapshot: Some(VaultSnapshot {
+                root: snapshot.root.clone(),
+                index: Arc::new(index),
+            }),
+        };
+        space.prepare(&gone, canvas(), 0.4);
+        assert_eq!(space.selection(), None);
+    }
+
+    #[test]
+    fn camera_vault_switch_resets_camera_and_selection() {
+        let view = ab_view(Some(0.0));
+        let mut space = Space::default();
+        assert!(space.navigate_now(&view, note_target("A/Beta.md")));
+        space.prepare(&view, canvas(), 0.0);
+        assert!(space.selection().is_some());
+        let snapshot = view.snapshot.as_ref().unwrap();
+        let other = VaultView {
+            status: VaultStatus::Ready,
+            snapshot: Some(VaultSnapshot {
+                root: "/another-vault".into(),
+                index: Arc::new((*snapshot.index).clone()),
+            }),
+        };
+        // A navigation queued for the old vault does not carry over either.
+        assert!(space.navigate(&view, note_target("A/Alpha.md")));
+        space.prepare(&other, canvas(), 0.1);
+        assert_eq!(space.selection(), None);
+        assert!(space.fly.is_none() && space.pending.is_none());
+        // The default camera's picture: root origin at the centre, 1 px per unit.
+        assert_near(screen_of(&space, "", DVec2::ZERO), canvas().center(), 1e-3);
+        assert!((space.ppl("") - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn camera_bad_layout_values_never_reach_the_painter() {
+        let view = view_of(
+            &[],
+            vec![
+                ("far.md", "---\nx: 1.0e300\ny: 0\n---\nFar away.\n"),
+                ("neg.md", "---\nx: 0\ny: 0\nw: -5\n---\nNegative width.\n"),
+            ],
+        );
+        let mut space = Space::default();
+        let shapes = paint(&mut space, &view, canvas(), 0.0);
+        assert!(!shapes.is_empty());
+        for shape in &shapes {
+            let r = shape.visual_bounding_rect();
+            if r != egui::Rect::NOTHING {
+                assert!(r.is_finite(), "{shape:?}");
+            }
+        }
+        let neg = space.card_screen_rect("neg.md").expect("neg is drawn");
+        assert!((neg.width() as f64 / space.ppl("") - 230.0).abs() < 1e-3);
+        assert_eq!(space.card_screen_rect("far.md"), None);
+        // Navigating to the far card still leaves finite shapes.
+        assert!(space.navigate_now(&view, note_target("far.md")));
+        for shape in paint(&mut space, &view, canvas(), 0.1) {
+            let r = shape.visual_bounding_rect();
+            if r != egui::Rect::NOTHING {
+                assert!(r.is_finite(), "{shape:?}");
+            }
+        }
     }
 }

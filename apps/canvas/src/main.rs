@@ -226,6 +226,9 @@ struct App {
     chords: shell_input::ShellChords,
     /// The graph destination: cards on a pannable, zoomable canvas.
     space: space::Space,
+    /// `TAPESTRY_GOTO=<folder-or-note>`: applied once, with no animation,
+    /// when the first snapshot arrives.
+    goto: Option<String>,
     /// The notes pane: writing that isn't rules.
     notebook: notes::Notes,
     highlights: highlight::Highlights,
@@ -317,11 +320,15 @@ impl App {
         });
         let engine = world.parent().map_or(world.clone(), |p| p.to_path_buf());
         // Fresh and screenshot runs never write the user's vault choice.
-        let vault_host = vault_host::VaultHost::start(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../world/vault"),
-            !fresh_start(),
-            cc.egui_ctx.clone(),
-        );
+        // `TAPESTRY_VAULT=<dir>` opens that folder without remembering it.
+        let vault_host = match std::env::var_os("TAPESTRY_VAULT") {
+            Some(dir) => vault_host::VaultHost::start_at(PathBuf::from(dir), cc.egui_ctx.clone()),
+            None => vault_host::VaultHost::start(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../world/vault"),
+                !fresh_start(),
+                cc.egui_ctx.clone(),
+            ),
+        };
         Self {
             timeline: Timeline::new(rules),
             // `TAPESTRY_FILL=files` (or canvas, rules…) opens with that pane's
@@ -340,6 +347,7 @@ impl App {
             palette: shell::PaletteState::default(),
             chords: shell_input::ShellChords::default(),
             space: space::Space::default(),
+            goto: std::env::var("TAPESTRY_GOTO").ok(),
             notebook: notes::Notes::new(&world),
             highlights: highlight::Highlights::new(&cc.egui_ctx),
             marks: marks::Marks::new(),
@@ -1645,6 +1653,25 @@ impl eframe::App for App {
                     shell::ExplorerAction::Navigate(target) => {
                         self.space.navigate(&view, target);
                     }
+                }
+            }
+            if let Some(snapshot) = &view.snapshot
+                && let Some(goto) = self.goto.take()
+            {
+                let folder = tapestry_vault::index::key(&goto);
+                let kind = if snapshot
+                    .index
+                    .folders
+                    .keys()
+                    .any(|rel| tapestry_vault::index::key(rel) == folder)
+                {
+                    shell::NavigationKind::Folder
+                } else {
+                    shell::NavigationKind::Note
+                };
+                let target = shell::NavigationTarget::new(kind, &goto);
+                if !self.space.navigate_now(&view, target) {
+                    eprintln!("TAPESTRY_GOTO: no folder or note {goto:?} in this vault");
                 }
             }
             // Marks don't follow pan and zoom, so they never start over the canvas.
