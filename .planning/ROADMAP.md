@@ -211,3 +211,13 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6
 Plans:
 
 - [ ] TBD (promote with /gsd-review-backlog when ready)
+
+### Phase 999.2: Agent orchestration on the Tapestry vault (BACKLOG)
+
+**Goal:** [Captured for future planning] An orchestrator that assigns agents to tasks, with the file tree, agents, delegation, summaries, active inputs and live edits shown as a persistent vault on the Tapestry canvas. Plan as soon as Phase 3 is complete (Kaelen, 2026-10-22); builds on 999.1. See the phase directory CONTEXT.md.
+**Requirements:** TBD
+**Plans:** 0 plans
+
+Plans:
+
+- [ ] TBD (promote with /gsd-review-backlog when ready)

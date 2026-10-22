@@ -119,7 +119,7 @@ Recent decisions affecting current work:
 
 ### Pending Todos
 
-None yet.
+- When Phase 3 is complete (verified or verification_deferred_human): promote backlog 999.2 (agent orchestration on the Tapestry vault) with /gsd-review-backlog, then discuss and plan it before continuing with Phase 4 (Kaelen, 2026-10-22). See .planning/phases/999.2-agent-orchestration-on-the-tapestry-vault/999.2-CONTEXT.md.
 
 ### Blockers/Concerns
 
