@@ -2,7 +2,7 @@
 stream: memory-mcp
 status: in-progress
 plans_total: 3
-plans_done: 0
+plans_done: 1
 updated: 2026-10-22
 ---
 
@@ -12,8 +12,8 @@ Contract: `.planning/streams/memory-mcp.md`. Loop: `.planning/streams/STREAM-LOO
 Base: `ws/shared` (S0 crates `tapestry-embed`, `tapestry-source-meta`).
 
 ## Position
-Plan set written (01 server + schemas, 02 write tools, 03 recall + seed
-smoke + full session). Next step: execute 01-PLAN.md.
+01 done (server, schemas, config; 4 tests). Next step: execute
+02-PLAN.md (write tools).
 
 ## Decisions
 - D-1: Hand-rolled JSON-RPC over newline-delimited stdio (no MCP crate in
@@ -25,6 +25,8 @@ smoke + full session). Next step: execute 01-PLAN.md.
 - D-4: `recall` ranks by word overlap only (embeddings are out of scope);
   tests use a frozen copy of the seed vault in `tests/fixtures/seed/`.
 - D-5: Temp-dir test helper written by hand; no `tempfile` dependency.
+- D-6: Tool failures are tool results with `isError: true` and a JSON
+  `{error, message}` body, not JSON-RPC errors.
 
 ## Contract change requests
 None yet.
