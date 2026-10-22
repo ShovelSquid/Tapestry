@@ -1,7 +1,8 @@
 ---
 phase: 02-shell
 verified: 2026-10-22T17:06:32Z
-status: human_needed
+status: passed
+human_verification_deferred: "Human checks deferred non-blocking to .context/HUMAN-QUESTIONS.md #13-#21 per unattended-run rule (.claude/CLAUDE.md); WR-01 from 02-05-REVIEW fixed in f8debbb"
 score: 10/11 must-haves verified
 covered_files:
   - .planning/REQUIREMENTS.md
@@ -63,7 +64,7 @@ human_verification:
 
 **Phase Goal:** The app opens on one infinite canvas showing the vault with an Obsidian-style explorer and a Cmd-K palette, every existing tool still works full-window, and egui_dock is gone.
 **Verified:** 2026-10-22T17:06:32Z
-**Status:** human_needed
+**Status:** passed (human checks deferred to .context/HUMAN-QUESTIONS.md #13-#21; unattended run)
 **Re-verification:** Yes (after gap closure by plan 02-05)
 
 ## Re-verification Summary
