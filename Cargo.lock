@@ -3679,6 +3679,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tapestry-vault-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tapestry-vault",
+]
+
+[[package]]
 name = "tapestry-view"
 version = "0.1.0"
 dependencies = [
