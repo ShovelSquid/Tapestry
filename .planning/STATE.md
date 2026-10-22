@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 current_phase: 3
 current_phase_name: Canvas & graph editing
-current_plan: 5
+current_plan: 6
 status: executing
-stopped_at: Completed 03-04-PLAN.md
-last_updated: "2026-10-22T23:05:05.774Z"
+stopped_at: Completed 03-05-PLAN.md
+last_updated: "2026-10-22T23:37:36.222Z"
 last_activity: 2026-10-22
-last_activity_desc: "03-04 complete (painter cards on the space camera, fly-to navigation, quantized crisp card text with body, link tints and galley line_y; stub removed); next is 03-05"
-state_head: a62cb04330c762bf024d4c6e048cf46e1fcb4dd6
+last_activity_desc: "03-05 complete (double-click create, move/resize with one write on release, placement memo, undo/redo by hash-guarded Restore, notices, Cmd-K New note); next is 03-06"
+state_head: 6a53b059d8d678b09ed66e53569ca69ead620707
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 18
-  completed_plans: 14
-  percent: 78
+  completed_plans: 15
+  percent: 83
 ---
 
 # Project State
@@ -29,12 +29,12 @@ See: .planning/PROJECT.md (updated 2026-10-21)
 ## Current Position
 
 Phase: 3 (Canvas & graph editing) — EXECUTING
-Current Plan: 5
+Current Plan: 6
 Total Plans in Phase: 8
 Status: Ready to execute
-Last activity: 2026-10-22 — 03-04 complete (painter cards on the space camera, fly-to navigation, quantized crisp card text with body, link tints and galley line_y; stub removed); next is 03-05
+Last activity: 2026-10-22 — 03-05 complete (double-click create, move/resize with one write on release, placement memo, undo/redo by hash-guarded Restore, notices, Cmd-K New note); next is 03-06
 
-Progress: [████████░░] 78% of planned plans (14/18); Phase 3: 4/8
+Progress: [████████░░] 83% of planned plans (15/18); Phase 3: 5/8
 
 ## Performance Metrics
 
@@ -74,6 +74,7 @@ Progress: [████████░░] 78% of planned plans (14/18); Phase 3
 | Phase 03 P02 | 12min | 3 tasks | 6 files |
 | Phase 03 P03 | 7min | 3 tasks | 5 files |
 | Phase 03 P04 | 35min | 3 tasks | 10 files |
+| Phase 03 P05 | 18min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -116,6 +117,9 @@ Recent decisions affecting current work:
 - [Phase 3]: 03-03: writes go on an unbounded ticketed queue; the worker publishes a new-generation snapshot before each WriteReport; write-to-report latency 110-126 ms (100 ms poll)
 - [Phase 3]: 03-03: undo/redo is whole-file VaultCmd::Restore from Outcome.files; all hashes checked first; removed notes go to .tapestry/trash/<ms>-<n>-<rel %2F-escaped>, never unlinked
 - [Phase 3]: 03-04: card text is laid out at 2^(round(12·log2 s)/12) pt (6-208 pt, TEXT_CEIL_PT 208 not 128); body wrap width is wrap_local × q / 14 so breaks never change with zoom; bodies cut at 4000 chars
+- [Phase 3]: 03-05: pan, card move and resize share one pure gesture machine (CanvasIntent::PanBy); presses count only where the canvas is the top egui layer
+- [Phase 3]: 03-05: undo/redo replays Store-reported FileChange text as one hash-guarded Restore; a Conflict drops the entry and writes nothing; UNDO_CAP 100, cleared on vault switch
+- [Phase 3]: 03-05: unpositioned cards keep their first computed rect for the session (placement memo); a dragged card selects on release and syncs the explorer row without navigating
 
 ### Pending Todos
 
@@ -144,6 +148,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-22T23:05:05.755Z
-Stopped at: Completed 03-04-PLAN.md
+Last session: 2026-10-22T23:37:36.204Z
+Stopped at: Completed 03-05-PLAN.md
 Resume file: None

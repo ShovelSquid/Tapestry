@@ -105,7 +105,7 @@ Plans:
   4. Each top-level folder occupies its own world region derived from a stable hash of its vault-relative path (same path gives the same place across runs and machines), and moving a folder region stores `world-x/world-y` in `Folder/Folder.md`
   5. Subfolders appear inside their parent as smaller graphs in an empty spot, and zooming into one fills the screen with it as a full canvas with no visible float jitter at any nesting depth (numeric re-parenting tests plus screenshots at depths 1, 2 and 3)
 
-**Plans**: 4/8 plans executed
+**Plans**: 5/8 plans executed
 Plans:
 **Wave 1**
 
@@ -122,7 +122,7 @@ Plans:
 
 **Wave 4** *(blocked on Wave 3 completion)*
 
-- [ ] 03-05-PLAN.md — Create, move and resize cards with write-on-release, undo/redo, notices, Cmd-K New note (CANV-02, CANV-03, CANV-09)
+- [x] 03-05-PLAN.md — Create, move and resize cards with write-on-release, undo/redo, notices, Cmd-K New note (CANV-02, CANV-03, CANV-09)
 
 **Wave 5** *(blocked on Wave 4 completion)*
 
@@ -195,7 +195,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6
 |-------|----------------|--------|-----------|
 | 1. Vault model | 5/5 | Complete    | 2026-10-22 |
 | 2. Shell | 5/5 | In Progress|  |
-| 3. Canvas & graph editing | 4/8 | In Progress|  |
+| 3. Canvas & graph editing | 5/8 | In Progress|  |
 | 4. Silent research | 0/TBD | Not started | - |
 | 5. Proposed connections | 0/TBD | Not started | - |
 | 6. Knowledge tree | 0/TBD | Not started | - |
