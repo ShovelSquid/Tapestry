@@ -2,5 +2,6 @@
 //! Every write goes through `tapestry_vault::store::Store`.
 
 pub mod config;
+pub mod note;
 pub mod rpc;
 pub mod tools;

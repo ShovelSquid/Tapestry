@@ -46,7 +46,11 @@ impl TempVault {
     }
 
     pub fn server(&self) -> Server {
-        Server::new(Tools::new(self.store()))
+        Server::new(self.tools())
+    }
+
+    pub fn tools(&self) -> Tools {
+        Tools::new(self.store()).with_clock(|| 1_790_000_000_000)
     }
 
     pub fn path(&self) -> &Path {
