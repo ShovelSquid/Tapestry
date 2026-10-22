@@ -2,18 +2,18 @@
 gsd_state_version: "1.0"
 current_phase: 2
 current_phase_name: Shell
-current_plan: 4
-status: gaps_found
-stopped_at: Phase 2 verification found SHELL-06 camera gap; next is gap closure
-last_updated: "2026-10-22T16:56:40.450Z"
+current_plan: 5
+status: executing
+stopped_at: Completed 02-05-PLAN.md (SHELL-06 gap closure); next is phase 2 re-verification
+last_updated: "2026-10-22T17:03:40.931Z"
 last_activity: 2026-10-22
-last_activity_desc: Phase 2 verified gaps_found (9/11); SHELL-06 camera gap needs closure
-state_head: 97696495f615735603f75a26096a49db3c64d7c7
+last_activity_desc: 02-05 complete (SHELL-06 camera gap closed); next is phase 2 re-verification
+state_head: f52fb8e2a2a61b5be512d7408e42985af5e7705c
 progress:
   total_phases: 6
-  completed_phases: 1
+  completed_phases: 0
   total_plans: 10
-  completed_plans: 9
+  completed_plans: 10
   percent: 0
 ---
 
@@ -28,13 +28,13 @@ See: .planning/PROJECT.md (updated 2026-10-21)
 
 ## Current Position
 
-Phase: 2 (Shell) — READY TO EXECUTE
-Current Plan: 4
+Phase: 2 (Shell) — EXECUTING
+Current Plan: 5
 Total Plans in Phase: 5
-Status: Verification gaps_found (9/11) — next: `/gsd-plan-phase 2 --gaps`, execute, re-verify (see 02-VERIFICATION.md)
-Last activity: 2026-10-22 — 02-04 complete (screenshots on wall clock, hidden sim paused, egui_dock removed)
+Status: All 5 plans complete; next: re-verify Phase 2 (SHELL-06 gap closure, 02-VERIFICATION.md)
+Last activity: 2026-10-22 — 02-05 complete (workspace draws notes and folders through GraphCamera; selection centres the target)
 
-Progress: [░░░░░░░░░░] 0% of planned plans (9/9)
+Progress: [██████████] 100% of planned plans (10/10)
 
 ## Performance Metrics
 
@@ -69,6 +69,7 @@ Progress: [░░░░░░░░░░] 0% of planned plans (9/9)
 | Phase 02 P02 | 12min | 3 tasks | 3 files |
 | Phase 02 P03 | 9min | 3 tasks | 3 files |
 | Phase 02 P04 | 8min | 2 tasks | 4 files |
+| Phase 02 P05 | 5min | 2 tasks | 1 files |
 
 ## Accumulated Context
 
@@ -100,6 +101,9 @@ Recent decisions affecting current work:
 - [Phase 2]: 02-04: Simulation clock and catch-up run only while Simulation is the destination (clock_step returns None when hidden)
 - [Phase 2]: 02-04: Shell presentation, files folder, and open editors persist in local shell.json; vault choice stays in vault.json; the synced legacy layout record is read once as fallback and never written
 - [Phase 2]: 02-04: egui_dock removed; Tab variants and Debug names kept for marks pane keys; saved editors close from the File view header
+- [Phase 2]: 02-05: Workspace draws every indexed note (dot) and non-root folder (ring) through GraphCamera::world_to_screen; the selected item is the only ink mark at canvas.center()
+- [Phase 2]: 02-05: ResolvedNavigation.scale keeps the raw Folder.md world-scale; only GraphCamera::zoom sanitizes it (1.0 for bad values, else clamped to [0.05, 20])
+- [Phase 2]: 02-05: folder_world_centers is one pass over notes; a folder centroid counts descendant notes, the root counts only root notes
 
 ### Pending Todos
 
@@ -108,7 +112,7 @@ None yet.
 ### Blockers/Concerns
 
 - [Phase 3]: Camera/coordinate spike must come first (f32 precision at nesting depth, egui text/IME/hit-test under transforms, galley line y for line-anchored edges)
-- [Phase 2]: SHELL-06 gap: explorer/palette selection resolves GraphCamera center/scale but nothing draws through it; close via `/gsd-plan-phase 2 --gaps` (02-VERIFICATION.md)
+- [Phase 2]: SHELL-06 gap closed by 02-05 (workspace draws through GraphCamera::world_to_screen; six camera_* tests); awaiting phase re-verification
 - [Phase 4]: Re-verify free-provider limits at phase start (OpenAlex keyless ~100 searches/day, DDG challenge behavior)
 - Shared worktree: commit only own paths; `cargo build`/`cargo test` for `tapestry-canvas` and `tapestry-canvas-app` must pass after every plan
 
@@ -122,6 +126,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-22T09:56:09.805Z
-Stopped at: Phase 2 verification gaps_found (SHELL-06)
-Resume file: .planning/phases/02-shell/02-VERIFICATION.md
+Last session: 2026-10-22T17:03:40.915Z
+Stopped at: Completed 02-05-PLAN.md (SHELL-06 gap closure); next is phase 2 re-verification
+Resume file: None
