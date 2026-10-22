@@ -224,7 +224,8 @@ struct App {
     palette: shell::PaletteState,
     /// Shell chords taken out of this frame's raw input, applied in `ui`.
     chords: shell_input::ShellChords,
-    graph_camera: shell::GraphCamera,
+    /// The graph destination: cards on a pannable, zoomable canvas.
+    space: space::Space,
     /// The notes pane: writing that isn't rules.
     notebook: notes::Notes,
     highlights: highlight::Highlights,
@@ -338,7 +339,7 @@ impl App {
             explorer: shell::ExplorerState::default(),
             palette: shell::PaletteState::default(),
             chords: shell_input::ShellChords::default(),
-            graph_camera: shell::GraphCamera::default(),
+            space: space::Space::default(),
             notebook: notes::Notes::new(&world),
             highlights: highlight::Highlights::new(&cc.egui_ctx),
             marks: marks::Marks::new(),
@@ -527,7 +528,7 @@ impl App {
                     return;
                 }
                 shell_input::EscapeRoute::GraphCancel => {
-                    self.graph_camera.focus = None;
+                    self.space.cancel();
                     consume(ui);
                 }
             }
@@ -1642,13 +1643,13 @@ impl eframe::App for App {
                         }
                     },
                     shell::ExplorerAction::Navigate(target) => {
-                        self.graph_camera.navigate(&view, target);
+                        self.space.navigate(&view, target);
                     }
                 }
             }
-            // Follow the focus through vault refreshes; drop it once it's gone.
-            self.graph_camera.refresh(&view);
-            shell::workspace(ui, &view, &self.graph_camera);
+            // Marks don't follow pan and zoom, so they never start over the canvas.
+            let out = self.space.show(ui, &view);
+            self.marks.keep_clear(out.canvas);
         }
         let explorer_shows = !self.destination.is_hosted();
         self.take_ide_handoffs();
@@ -1722,7 +1723,7 @@ impl App {
                 });
             }
             shell::PaletteAction::Navigate(target) => {
-                self.graph_camera.navigate(&self.vault_host.view(), target);
+                self.space.navigate(&self.vault_host.view(), target);
             }
             shell::PaletteAction::OpenVault => {
                 self.explorer.reopen();

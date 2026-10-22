@@ -7,6 +7,7 @@ use eframe::egui;
 use tapestry_vault::VaultIndex;
 use tapestry_vault::scan::{NoteStatus, Scan, ScannedNote};
 
+use super::Space;
 use crate::vault_host::{VaultSnapshot, VaultStatus, VaultView};
 
 /// The nested fixture vault from 03-01 (read only).
@@ -114,4 +115,70 @@ pub fn canvas() -> egui::Rect {
 /// The index behind a ready view.
 pub fn index_of(view: &VaultView) -> Arc<VaultIndex> {
     view.snapshot.as_ref().expect("ready view").index.clone()
+}
+
+/// A headless egui context with the app's fonts, kept across frames so
+/// egui's own input smoothing (wheel) and memory carry over.
+pub struct Headless {
+    pub ctx: egui::Context,
+}
+
+impl Headless {
+    pub fn new() -> Self {
+        let ctx = egui::Context::default();
+        // Registers the "title" family the card titles use (research Pitfall 7).
+        crate::install_fonts(&ctx);
+        Headless { ctx }
+    }
+
+    /// One `Space::show` frame at `now` with `events`; the painted shapes,
+    /// flattened.
+    pub fn frame(
+        &mut self,
+        space: &mut Space,
+        view: &VaultView,
+        canvas: egui::Rect,
+        now: f64,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::Shape> {
+        let mut output = self.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(canvas),
+                time: Some(now),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                space.show(ui, view);
+            },
+        );
+        // Headless: no renderer takes the font atlas upload.
+        output.textures_delta.clear();
+        let mut shapes = Vec::new();
+        for clipped in output.shapes {
+            flatten(clipped.shape, &mut shapes);
+        }
+        shapes
+    }
+}
+
+fn flatten(shape: egui::epaint::Shape, out: &mut Vec<egui::epaint::Shape>) {
+    match shape {
+        egui::epaint::Shape::Vec(shapes) => {
+            for shape in shapes {
+                flatten(shape, out);
+            }
+        }
+        shape => out.push(shape),
+    }
+}
+
+/// Runs `Space::show` headless for one frame and returns the flattened shapes.
+pub fn paint(
+    space: &mut Space,
+    view: &VaultView,
+    canvas: egui::Rect,
+    now: f64,
+) -> Vec<egui::epaint::Shape> {
+    Headless::new().frame(space, view, canvas, now, Vec::new())
 }
