@@ -56,6 +56,36 @@ Filled in by the planner per task. Requirement → test map from research:
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
+### Per-task map (planner, 2026-10-22)
+
+| Plan / Task | Requirement | Automated command (each has a `<fails_when>` in the plan) | Status |
+|-------------|-------------|-----------------------------------------------------------|--------|
+| 03-01 T1 (tracer) | CANV-07, CANV-08 | `cargo test -p tapestry-vault --offline --test store folder_world_scale_survives_store_scan_and_frames` | ⬜ |
+| 03-01 T2 | CANV-07, CANV-08 | `cargo test -p tapestry-vault --offline layout`; `--test index folder_meta_reads_partial_world_keys`; `--test frontmatter world_scale_precision_is_kept_and_no_op_detected` | ⬜ |
+| 03-02 T1 (tracer) | CANV-01, CANV-08 | `cargo test -p tapestry-canvas-app --offline space::` | ⬜ |
+| 03-02 T2 | CANV-01, CANV-08 | `cargo test -p tapestry-canvas-app --offline space::camera` | ⬜ |
+| 03-02 T3 | CANV-01, CANV-08 | `cargo test -p tapestry-canvas-app --offline space::pick` | ⬜ |
+| 03-03 T1 (tracer) | Host write path, CANV-03 | `cargo test -p tapestry-canvas-app --offline vault_host::tests::write`; `cargo test -p tapestry-vault --offline --test store outcome_files_record_before_and_after` | ⬜ |
+| 03-03 T2 | CANV-04, CANV-06 | `cargo test -p tapestry-vault --offline --test store write_body`; `... link_description` | ⬜ |
+| 03-03 T3 | CANV-09 | `cargo test -p tapestry-vault --offline --test store restore`; `cargo test -p tapestry-canvas-app --offline vault_host::tests::write_restore_reports_files_for_undo` | ⬜ |
+| 03-04 T1 (tracer) | CANV-01 | `cargo test -p tapestry-canvas-app --offline space::tests`; `TAPESTRY_SHOT=target/space-tracer.png:0.5` run | ⬜ |
+| 03-04 T2 | SHELL-06 regression | `cargo test -p tapestry-canvas-app --offline camera`; `... navigation`; `... vault_host::tests::start_at_opens_a_folder_without_remembering_it`; `TAPESTRY_VAULT`/`TAPESTRY_GOTO=A` screenshot | ⬜ |
+| 03-04 T3 | CANV-01 | `cargo test -p tapestry-canvas-app --offline space::cards`; `cargo test -p tapestry-vault --offline note_meta_carries_text_and_body_start` | ⬜ |
+| 03-05 T1 (tracer) | CANV-02 | `cargo test -p tapestry-canvas-app --offline space::interact`; `... space::tests::double_click_on_empty_canvas_creates_a_note_end_to_end` | ⬜ |
+| 03-05 T2 | CANV-03 | `cargo test -p tapestry-canvas-app --offline space::interact::tests::write_count`; `cargo test -p tapestry-vault --offline --test store unchanged_layout_is_not_written_and_bad_frontmatter_is_untouched` | ⬜ |
+| 03-05 T3 | CANV-09 | `cargo test -p tapestry-canvas-app --offline space::undo`; `... space::`; `... palette` | ⬜ |
+| 03-06 T1 (tracer) | CANV-04 | `cargo test -p tapestry-canvas-app --offline space::edit`; `... space::tests::typing_in_a_card_saves_the_body_end_to_end` | ⬜ |
+| 03-06 T2 | CANV-04 | `cargo test -p tapestry-canvas-app --offline space::` | ⬜ |
+| 03-06 T3 | CANV-05 (`[[`) | `cargo test -p tapestry-canvas-app --offline space::edit`; `... space::describe` | ⬜ |
+| 03-07 T1 (tracer) | CANV-05 | `cargo test -p tapestry-canvas-app --offline space::interact`; `... space::tests::link_drag_across_folders_writes_a_described_block_link_end_to_end` | ⬜ |
+| 03-07 T2 | CANV-06 | `cargo test -p tapestry-canvas-app --offline space::edges` | ⬜ |
+| 03-07 T3 | CANV-06, CANV-09 | `cargo test -p tapestry-canvas-app --offline space::` | ⬜ |
+| 03-08 T1 (tracer) | CANV-07 | `cargo test -p tapestry-canvas-app --offline space::tests::moving_a_folder_region_writes_folder_md_end_to_end` | ⬜ |
+| 03-08 T2 | CANV-08, CANV-09 | `cargo test -p tapestry-canvas-app --offline space::` | ⬜ |
+| 03-08 T3 | CANV-08 (screenshots), phase gate | depth 1/2/3 `TAPESTRY_VAULT` + `TAPESTRY_GOTO` + `TAPESTRY_SHOT` runs; full suite command | ⬜ |
+
+Wave 0 items land in: nested-vault fixture and new store tests (03-01 T1, 03-03), shared space test helpers (03-02 T1, extended in 03-04 and 03-05), `TAPESTRY_VAULT`/`TAPESTRY_GOTO` (03-04 T2). No three consecutive tasks lack an automated command.
+
 ---
 
 ## Wave 0 Requirements

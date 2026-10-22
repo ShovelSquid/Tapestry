@@ -105,7 +105,37 @@ Plans:
   4. Each top-level folder occupies its own world region derived from a stable hash of its vault-relative path (same path gives the same place across runs and machines), and moving a folder region stores `world-x/world-y` in `Folder/Folder.md`
   5. Subfolders appear inside their parent as smaller graphs in an empty spot, and zooming into one fills the screen with it as a full canvas with no visible float jitter at any nesting depth (numeric re-parenting tests plus screenshots at depths 1, 2 and 3)
 
-**Plans**: TBD
+**Plans**: 8 plans
+Plans:
+**Wave 1**
+
+- [ ] 03-01-PLAN.md — Spike part 1 (vault): per-folder f64 frames, stable region hash, subfolder slots, world-scale precision, partial world keys, nested fixture (CANV-07, CANV-08)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+
+- [ ] 03-02-PLAN.md — Spike part 2 (app): f64 camera, re-parenting hysteresis, fly-to, one pick() (CANV-01, CANV-08)
+- [ ] 03-03-PLAN.md — Write path: host write channel and reports, post-write snapshots, WriteBody, SetLinkDescription, Restore/trash (CANV-03, CANV-04, CANV-06, CANV-09)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+
+- [ ] 03-04-PLAN.md — Painter cards replace the stub: pan/zoom, LOD, crisp quantized text, SHELL-06 on the new camera, TAPESTRY_VAULT/GOTO (CANV-01)
+
+**Wave 4** *(blocked on Wave 3 completion)*
+
+- [ ] 03-05-PLAN.md — Create, move and resize cards with write-on-release, undo/redo, notices, Cmd-K New note (CANV-02, CANV-03, CANV-09)
+
+**Wave 5** *(blocked on Wave 4 completion)*
+
+- [ ] 03-06-PLAN.md — In-card editing with autosave and conflict strip, `[[` autocomplete, description field (CANV-04, CANV-05)
+
+**Wave 6** *(blocked on Wave 5 completion)*
+
+- [ ] 03-07-PLAN.md — Connections: line ports, cross-folder link drag, labelled curves, edit/remove, undo (CANV-05, CANV-06, CANV-09)
+
+**Wave 7** *(blocked on Wave 6 completion)*
+
+- [ ] 03-08-PLAN.md — Folder regions and nested sub-worlds: frame chrome, region move, zoom-to-fill, breadcrumb, depth 1-3 screenshots (CANV-07, CANV-08, CANV-09)
+
 **UI hint**: yes
 **Planning notes**: Open with a camera/coordinate spike before any card UI: per-folder f64 frames, hysteresis on re-parenting, painter-based cards with font size scaled by zoom, LOD, galley cache, and a check of egui text/IME/hit-test under transforms and galley line y (needed for line-anchored edges). Natural internal order is canvas core (camera, cards, edit, undo), then connections, then folder regions and nested sub-worlds. Do not use `egui::Scene` (text blurs on zoom). Marks do not follow pan/zoom: disable draw-anywhere on the canvas or document it.
 
