@@ -1102,3 +1102,221 @@ fn outcome_files_record_before_and_after() {
         vec![change("Links.md", Some(&links_text), Some(&read(&root, "Links.md")))]
     );
 }
+
+fn hash(text: &str) -> u64 {
+    tapestry_vault::layout::fnv1a64(text.as_bytes())
+}
+
+fn note_vault(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let root = common::temp_dir(name);
+    for (rel, text) in files {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    root
+}
+
+fn link_events(root: &std::path::Path) -> Vec<Event> {
+    journal::read(root)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.event)
+        .filter(|event| matches!(event, Event::LinkAdded { .. } | Event::LinkRemoved { .. }))
+        .collect()
+}
+
+fn link_span(text: &str, target: &str) -> std::ops::Range<usize> {
+    links::parse(text)
+        .into_iter()
+        .find(|link| link.target_text(text) == target)
+        .unwrap()
+        .span
+}
+
+#[test]
+fn write_body_keeps_frontmatter_bytes_and_journals_link_delta() {
+    let text = "---\nx: 10 # keep\ntags: [a]\n---\nold [[Alpha|first]]\n";
+    let root = note_vault("store-write-body", &[("note.md", text)]);
+    let mut store = store_at(&root);
+    let out = store
+        .apply(VaultCmd::WriteBody {
+            rel: "note.md".into(),
+            body: "new [[Beta|second]]\n".into(),
+            base_hash: hash(text),
+        })
+        .unwrap();
+    let after = "---\nx: 10 # keep\ntags: [a]\n---\nnew [[Beta|second]]\n";
+    assert_eq!(read(&root, "note.md"), after);
+    assert_eq!(out.written, vec!["note.md".to_owned()]);
+    assert_eq!(out.files, vec![change("note.md", Some(text), Some(after))]);
+    assert_eq!(
+        link_events(&root),
+        vec![
+            Event::LinkRemoved {
+                path: "note.md".into(),
+                line: 4,
+                target: "Alpha".into(),
+                description: Some("first".into()),
+            },
+            Event::LinkAdded {
+                path: "note.md".into(),
+                line: 4,
+                block: None,
+                target: "Beta".into(),
+                target_block: None,
+                description: "second".into(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn write_body_refuses_a_stale_base_hash() {
+    let text = "---\ny: 1\n---\nbody [[Alpha]]\n";
+    let bare = "just text\n";
+    let root = note_vault("store-write-body-stale", &[("note.md", text), ("bare.md", bare)]);
+    let mut store = store_at(&root);
+    assert!(matches!(
+        store.apply(VaultCmd::WriteBody {
+            rel: "note.md".into(),
+            body: "other\n".into(),
+            base_hash: hash("something else"),
+        }),
+        Err(WriteError::Conflict { .. })
+    ));
+    assert_eq!(read(&root, "note.md"), text);
+
+    let before = common::snapshot(&root);
+    let same = store
+        .apply(VaultCmd::WriteBody {
+            rel: "note.md".into(),
+            body: "body [[Alpha]]\n".into(),
+            base_hash: hash(text),
+        })
+        .unwrap();
+    assert!(same.files.is_empty() && same.written.is_empty());
+    assert_eq!(common::snapshot(&root), before);
+    assert!(journal::read(&root).unwrap().is_empty());
+
+    let out = store
+        .apply(VaultCmd::WriteBody {
+            rel: "bare.md".into(),
+            body: "replaced\n".into(),
+            base_hash: hash(bare),
+        })
+        .unwrap();
+    assert_eq!(read(&root, "bare.md"), "replaced\n");
+    assert_eq!(out.files, vec![change("bare.md", Some(bare), Some("replaced\n"))]);
+}
+
+#[test]
+fn link_description_replaces_only_the_alias() {
+    let cases = [
+        ("See [[Beta|old words]] here.\n", "See [[Beta|new words]] here.\n"),
+        ("See [[Beta]] here.\n", "See [[Beta|new words]] here.\n"),
+        ("See [[Beta#^id1|x]] here.\n", "See [[Beta#^id1|new words]] here.\n"),
+        (
+            "| h | i |\n|---|---|\n| a | [[Beta\\|old]] |\n",
+            "| h | i |\n|---|---|\n| a | [[Beta\\|new words]] |\n",
+        ),
+        (
+            "| h | i |\n|---|---|\n| a | [[Beta]] |\n",
+            "| h | i |\n|---|---|\n| a | [[Beta\\|new words]] |\n",
+        ),
+    ];
+    for (i, (text, expected)) in cases.into_iter().enumerate() {
+        let root = note_vault(&format!("store-link-desc-{i}"), &[("note.md", text)]);
+        let mut store = store_at(&root);
+        let out = store
+            .apply(VaultCmd::SetLinkDescription {
+                rel: "note.md".into(),
+                span: link_span(text, "Beta"),
+                description: "  new\n words ".into(),
+                base_hash: hash(text),
+            })
+            .unwrap();
+        assert_eq!(read(&root, "note.md"), expected, "case {i}");
+        assert_eq!(out.files, vec![change("note.md", Some(text), Some(expected))]);
+    }
+}
+
+#[test]
+fn link_description_refuses_bad_input_without_writing() {
+    let text = "See [[Beta|old]] and ![[Beta]] here.\n";
+    let root = note_vault("store-link-desc-bad", &[("note.md", text)]);
+    let mut store = store_at(&root);
+    let span = link_span(text, "Beta");
+    let embed = links::parse(text)
+        .into_iter()
+        .find(|link| link.embed)
+        .unwrap()
+        .span;
+    let set = |span: std::ops::Range<usize>, description: &str, base_hash: u64| {
+        VaultCmd::SetLinkDescription {
+            rel: "note.md".into(),
+            span,
+            description: description.into(),
+            base_hash,
+        }
+    };
+    let before = common::snapshot(&root);
+    assert!(matches!(
+        store.apply(set(span.clone(), "fine", hash("stale"))),
+        Err(WriteError::Conflict { .. })
+    ));
+    assert!(matches!(
+        store.apply(set(0..3, "fine", hash(text))),
+        Err(WriteError::NoLinkAt { .. })
+    ));
+    assert!(matches!(
+        store.apply(set(embed, "fine", hash(text))),
+        Err(WriteError::NoLinkAt { .. })
+    ));
+    for bad in ["", "   ", "a|b", "[x]"] {
+        assert!(
+            matches!(
+                store.apply(set(span.clone(), bad, hash(text))),
+                Err(WriteError::Link(_))
+            ),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(read(&root, "note.md"), text);
+    assert_eq!(common::snapshot(&root), before);
+    assert!(journal::read(&root).unwrap().is_empty());
+}
+
+#[test]
+fn link_description_journals_removed_then_added() {
+    let text = "intro\n\nSee [[Beta|old]] here.\n";
+    let root = note_vault("store-link-desc-journal", &[("note.md", text)]);
+    let mut store = store_at(&root);
+    store
+        .apply(VaultCmd::SetLinkDescription {
+            rel: "note.md".into(),
+            span: link_span(text, "Beta"),
+            description: "new".into(),
+            base_hash: hash(text),
+        })
+        .unwrap();
+    assert_eq!(
+        link_events(&root),
+        vec![
+            Event::LinkRemoved {
+                path: "note.md".into(),
+                line: 2,
+                target: "Beta".into(),
+                description: Some("old".into()),
+            },
+            Event::LinkAdded {
+                path: "note.md".into(),
+                line: 2,
+                block: None,
+                target: "Beta".into(),
+                target_block: None,
+                description: "new".into(),
+            },
+        ]
+    );
+}

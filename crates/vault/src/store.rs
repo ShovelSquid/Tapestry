@@ -57,6 +57,20 @@ pub enum VaultCmd {
     CardDismissed {
         rel: String,
     },
+    /// Replace the text after the frontmatter. `body` never includes the
+    /// frontmatter, whose bytes stay exactly as they are.
+    WriteBody {
+        rel: String,
+        body: String,
+        base_hash: u64,
+    },
+    /// Replace the description of the link at `span`, or add one.
+    SetLinkDescription {
+        rel: String,
+        span: Range<usize>,
+        description: String,
+        base_hash: u64,
+    },
 }
 
 /// One file a command changed: its exact text before and after, `None`
@@ -345,7 +359,173 @@ impl Store {
             } => self.remove_link(rel, span, base_hash),
             VaultCmd::CardKept { rel } => self.card_event(rel, true),
             VaultCmd::CardDismissed { rel } => self.card_event(rel, false),
+            VaultCmd::WriteBody {
+                rel,
+                body,
+                base_hash,
+            } => self.write_body(rel, body, base_hash),
+            VaultCmd::SetLinkDescription {
+                rel,
+                span,
+                description,
+                base_hash,
+            } => self.set_link_description(rel, span, description, base_hash),
         }
+    }
+
+    /// Read a note for a rewrite guarded by `base_hash`.
+    fn read_guarded(&self, rel: &str, base_hash: u64) -> Result<(PathBuf, String), WriteError> {
+        check_rel(rel)?;
+        let path = self.existing_note(rel)?;
+        let text = read_text(&path, rel)?;
+        if fnv1a64(text.as_bytes()) != base_hash {
+            return Err(WriteError::Conflict {
+                rel: rel.to_owned(),
+            });
+        }
+        Ok((path, text))
+    }
+
+    /// Write `new` over `text` and journal the links that changed. Writes
+    /// nothing when the text is unchanged.
+    fn rewrite_with_delta(
+        &mut self,
+        rel: String,
+        path: &Path,
+        text: &str,
+        new: String,
+    ) -> Result<Outcome, WriteError> {
+        if new == text {
+            return Ok(Outcome::default());
+        }
+        self.estimate_before_rewrite(&rel, text)?;
+        self.write_atomic(&rel, path, new.as_bytes())?;
+        let now = (self.clock)();
+        self.journal_link_delta(&rel, text, &new, now)?;
+        Ok(Outcome {
+            files: vec![FileChange::new(&rel, Some(text), Some(&new))],
+            written: vec![rel],
+            ..Default::default()
+        })
+    }
+
+    fn write_body(
+        &mut self,
+        rel: String,
+        body: String,
+        base_hash: u64,
+    ) -> Result<Outcome, WriteError> {
+        let (path, text) = self.read_guarded(&rel, base_hash)?;
+        let start = frontmatter::body_start(&text);
+        let mut new = String::with_capacity(start + body.len());
+        new.push_str(&text[..start]);
+        new.push_str(&body);
+        self.rewrite_with_delta(rel, &path, &text, new)
+    }
+
+    fn set_link_description(
+        &mut self,
+        rel: String,
+        span: Range<usize>,
+        description: String,
+        base_hash: u64,
+    ) -> Result<Outcome, WriteError> {
+        let (path, text) = self.read_guarded(&rel, base_hash)?;
+        let link = links::parse(&text)
+            .into_iter()
+            .find(|link| link.span == span && !link.embed)
+            .ok_or_else(|| WriteError::NoLinkAt { rel: rel.clone() })?;
+        let description = links::validate_description(&description)?;
+        let mut new = String::with_capacity(text.len() + description.len() + 2);
+        match &link.alias {
+            Some(alias) => {
+                new.push_str(&text[..alias.start]);
+                new.push_str(&description);
+                new.push_str(&text[alias.end..]);
+            }
+            None => {
+                // Before the closing `]]`.
+                let close = span.end - 2;
+                let line = blocks::line_of(&text, span.start);
+                let in_table = blocks::segment(&text)
+                    .iter()
+                    .any(|b| b.kind == BlockKind::Table && b.lines.contains(&line));
+                new.push_str(&text[..close]);
+                new.push_str(if in_table { "\\|" } else { "|" });
+                new.push_str(&description);
+                new.push_str(&text[close..]);
+            }
+        }
+        self.rewrite_with_delta(rel, &path, &text, new)
+    }
+
+    /// Journal the described links that differ between two texts of one
+    /// note: `LinkRemoved` for those only in `before`, then `LinkAdded` for
+    /// those only in `after`. Links are compared as a multiset of
+    /// (target, description); embeds are not links.
+    fn journal_link_delta(
+        &mut self,
+        rel: &str,
+        before: &str,
+        after: &str,
+        now: i64,
+    ) -> Result<(), WriteError> {
+        struct Rec {
+            target: String,
+            description: Option<String>,
+            line: usize,
+            target_block: Option<String>,
+        }
+        fn recs(text: &str) -> Vec<Rec> {
+            links::parse(text)
+                .into_iter()
+                .filter(|link| !link.embed)
+                .map(|link| Rec {
+                    target: link.target_text(text).to_owned(),
+                    description: link.alias_text(text).map(str::to_owned),
+                    line: blocks::line_of(text, link.span.start),
+                    target_block: link.block_id(text).map(str::to_owned),
+                })
+                .collect()
+        }
+        let mut removed = recs(before);
+        let mut added = Vec::new();
+        for rec in recs(after) {
+            match removed
+                .iter()
+                .position(|old| old.target == rec.target && old.description == rec.description)
+            {
+                Some(at) => {
+                    removed.remove(at);
+                }
+                None => added.push(rec),
+            }
+        }
+        for rec in removed {
+            self.append_event(
+                now,
+                Event::LinkRemoved {
+                    path: rel.to_owned(),
+                    line: rec.line,
+                    target: rec.target,
+                    description: rec.description,
+                },
+            )?;
+        }
+        for rec in added {
+            self.append_event(
+                now,
+                Event::LinkAdded {
+                    path: rel.to_owned(),
+                    line: rec.line,
+                    block: None,
+                    target: rec.target,
+                    target_block: rec.target_block,
+                    description: rec.description.unwrap_or_default(),
+                },
+            )?;
+        }
+        Ok(())
     }
 
     fn create_note(&mut self, rel: String, body: String) -> Result<Outcome, WriteError> {
