@@ -13,6 +13,7 @@ mod notes;
 mod server;
 mod shell;
 mod shell_input;
+mod space;
 mod swarm;
 mod sync;
 mod tabnote;
