@@ -3643,6 +3643,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tapestry-research"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tapestry-embed",
+ "tapestry-source-meta",
+ "tapestry-vault",
+]
+
+[[package]]
 name = "tapestry-server"
 version = "0.1.0"
 dependencies = [
