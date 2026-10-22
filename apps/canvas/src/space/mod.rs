@@ -13,7 +13,7 @@ pub mod pick;
 #[cfg(test)]
 pub mod test_support;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -74,9 +74,13 @@ pub enum ViewInput {
     PinchAt { pos: egui::Pos2, factor: f32 },
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct SpaceOutput {
     /// The canvas rect, kept clear of marks by the caller.
     pub canvas: egui::Rect,
+    /// A card a click selected: the explorer selects its row too, without
+    /// a navigation (the camera stays put).
+    pub select_in_explorer: Option<String>,
 }
 
 /// The graph destination: the camera, the frames of the snapshot it last
@@ -103,6 +107,15 @@ pub struct Space {
     in_flight: BTreeMap<u64, WriteRequest>,
     /// A created note to select once a snapshot holds it.
     pending_select: Option<String>,
+    /// The first computed placement of each unpositioned note this
+    /// session, so placing one card never makes the others jump.
+    memo: HashMap<String, layout::Rect>,
+    /// The overlay was non-empty at the last frames build.
+    overlaid: bool,
+    /// A card selection for the explorer, until `show` returns it.
+    explorer_sync: Option<String>,
+    /// The time of the last auto-pan step while a card drag is live.
+    last_tick: Option<f64>,
 }
 
 impl Default for Space {
@@ -121,13 +134,40 @@ impl Default for Space {
             outbox: Vec::new(),
             in_flight: BTreeMap::new(),
             pending_select: None,
+            memo: HashMap::new(),
+            overlaid: false,
+            explorer_sync: None,
+            last_tick: None,
         }
     }
 }
 
-/// Each note's folder-local rect (03-05 adds the placement memo and overlay).
-fn rect_of(note: &NoteMeta) -> layout::Rect {
-    note.placed
+/// A note's folder-local rect from the snapshot: its own x/y, else the
+/// placement it was first given this session.
+fn placed_rect(memo: &HashMap<String, layout::Rect>, note: &NoteMeta) -> layout::Rect {
+    if note.rect.is_some() {
+        note.placed
+    } else {
+        memo.get(&note.rel).copied().unwrap_or(note.placed)
+    }
+}
+
+/// Where a note's card is drawn: a live or in-flight overlay wins.
+fn drawn_rect(
+    overlay: &HashMap<String, layout::Rect>,
+    memo: &HashMap<String, layout::Rect>,
+    note: &NoteMeta,
+) -> layout::Rect {
+    overlay
+        .get(&note.rel)
+        .copied()
+        .unwrap_or_else(|| placed_rect(memo, note))
+}
+
+fn same_rect(a: layout::Rect, b: layout::Rect) -> bool {
+    [(a.x, b.x), (a.y, b.y), (a.w, b.w), (a.h, b.h)]
+        .iter()
+        .all(|(p, q)| (p - q).abs() <= 1e-6)
 }
 
 fn resolve(index: &VaultIndex, target: &NavigationTarget) -> Option<Resolved> {
@@ -165,6 +205,10 @@ impl Space {
             self.outbox.clear();
             self.in_flight.clear();
             self.pending_select = None;
+            self.memo.clear();
+            self.overlaid = false;
+            self.explorer_sync = None;
+            self.last_tick = None;
             self.root = Some(snapshot.root.clone());
             self.index = None;
         }
@@ -174,7 +218,27 @@ impl Space {
             .is_some_and(|seen| Arc::ptr_eq(seen, &snapshot.index));
         if !same {
             let index = &snapshot.index;
-            self.frames = Frames::build(index, &rect_of);
+            // Computed rects keep their first placement; an entry goes once
+            // its note is positioned or gone.
+            self.memo
+                .retain(|rel, _| index.notes.get(rel).is_some_and(|n| n.rect.is_none()));
+            for note in index.notes.values() {
+                if note.rect.is_none() {
+                    self.memo.entry(note.rel.clone()).or_insert(note.placed);
+                }
+            }
+            // An overlay clears once the snapshot shows its rect (or the
+            // note is gone); a live drag keeps its own.
+            let live = self.interaction.dragged().map(str::to_owned);
+            let memo = &self.memo;
+            self.interaction.overlay.retain(|rel, r| {
+                live.as_deref() == Some(rel.as_str())
+                    || index
+                        .notes
+                        .get(rel)
+                        .is_some_and(|n| !same_rect(placed_rect(memo, n), *r))
+            });
+            self.frames = self.build_frames(index);
             let kept = match &self.selection {
                 Some(Selection::Card(rel)) => {
                     index.notes.contains_key(rel) && !frames::is_folder_note(rel)
@@ -190,11 +254,18 @@ impl Space {
                 && index.notes.contains_key(rel)
             {
                 self.selection = Some(Selection::Card(rel.clone()));
+                self.explorer_sync = Some(rel.clone());
                 self.pending_select = None;
             }
             self.index = Some(index.clone());
         }
         Some(snapshot.index.clone())
+    }
+
+    fn build_frames(&mut self, index: &VaultIndex) -> Frames {
+        self.overlaid = !self.interaction.overlay.is_empty();
+        let (overlay, memo) = (&self.interaction.overlay, &self.memo);
+        Frames::build(index, &|n| drawn_rect(overlay, memo, n))
     }
 
     /// The pure per-frame step: follow the snapshot, resolve a pending
@@ -209,6 +280,10 @@ impl Space {
         if !(canvas.is_finite() && canvas.width() > 0.0 && canvas.height() > 0.0) {
             self.items.clear();
             return;
+        }
+        // A moving card can grow its folder's frame.
+        if self.overlaid || !self.interaction.overlay.is_empty() {
+            self.frames = self.build_frames(&index);
         }
         if let Some((target, animate)) = self.pending.take()
             && let Some(resolved) = resolve(&index, &target)
@@ -235,10 +310,13 @@ impl Space {
         if self.fly.is_none() {
             self.camera.update_focus(&self.frames, canvas);
         }
-        let raised = match &self.selection {
+        // The dragged card, else the selected one, is drawn last in its folder.
+        let raised = self.interaction.dragged().or(match &self.selection {
             Some(Selection::Card(rel)) => Some(rel.as_str()),
             _ => None,
-        };
+        });
+        let (overlay, memo) = (&self.interaction.overlay, &self.memo);
+        let rect_of = |n: &NoteMeta| drawn_rect(overlay, memo, n);
         self.items = pick::visible(&index, &self.frames, &self.camera, canvas, &rect_of, raised);
     }
 
@@ -249,7 +327,7 @@ impl Space {
         match resolved {
             Resolved::Note(rel) => {
                 let note = &index.notes[rel];
-                let r = rect_of(note);
+                let r = drawn_rect(&self.interaction.overlay, &self.memo, note);
                 let center = DVec2::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
                 let ppl = self.camera.px_per_local(
                     self.frames.frame(&self.camera.focus),
@@ -290,9 +368,12 @@ impl Space {
         self.request(view, target, false)
     }
 
-    /// Esc on the graph: clears the selection.
+    /// Esc on the graph: a live card move or resize snaps back with no
+    /// write; otherwise the selection clears. The camera never moves.
     pub fn cancel(&mut self) {
-        self.selection = None;
+        if !self.interaction.cancel() {
+            self.selection = None;
+        }
     }
 
     #[cfg_attr(not(test), expect(dead_code, reason = "the inspector and in-card editing read it from 03-05 on"))]
@@ -348,6 +429,7 @@ impl Space {
             frames: &self.frames,
             camera: &self.camera,
             canvas: self.canvas,
+            memo: &self.memo,
         };
         let intents = match gesture {
             Gesture::Press { pos, button, .. } => {
@@ -371,10 +453,52 @@ impl Space {
         for intent in intents {
             match intent {
                 CanvasIntent::Write(request) => self.outbox.push(request),
-                CanvasIntent::Select(selection) => self.selection = selection,
+                CanvasIntent::Select(selection) => {
+                    if let Some(Selection::Card(rel)) = &selection {
+                        self.explorer_sync = Some(rel.clone());
+                    }
+                    self.selection = selection;
+                }
                 CanvasIntent::PanBy(delta) => self.apply_view_input(ViewInput::PanBy(delta)),
             }
         }
+    }
+
+    /// Re-reads the pointer after the camera moved under a card drag.
+    fn refresh_drag(&mut self) {
+        let Some(index) = self.index.clone() else {
+            return;
+        };
+        let place = SpacePlace {
+            index: &index,
+            frames: &self.frames,
+            camera: &self.camera,
+            canvas: self.canvas,
+            memo: &self.memo,
+        };
+        self.interaction.refresh(&place);
+    }
+
+    /// One auto-pan step at `now` while a card drag sits in the edge band.
+    fn auto_pan(&mut self, now: f64) -> bool {
+        let pos = match (self.interaction.dragged(), self.interaction.pointer()) {
+            (Some(_), Some(pos)) => pos,
+            _ => {
+                self.last_tick = None;
+                return false;
+            }
+        };
+        let v = interact::auto_pan_velocity(pos, self.canvas);
+        let dt = self.last_tick.map_or(0.0, |t| (now - t).clamp(0.0, 0.1)) as f32;
+        self.last_tick = Some(now);
+        if v == egui::Vec2::ZERO {
+            return false;
+        }
+        if dt > 0.0 {
+            self.apply_view_input(ViewInput::PanBy(v * dt));
+            self.refresh_drag();
+        }
+        true
     }
 
     /// Sends queued writes to the worker, then takes every report that has
@@ -512,16 +636,34 @@ impl Space {
             }
         }
 
+        let panning_edge = self.auto_pan(now);
+
         self.prepare(view, canvas, now);
-        if self.fly.is_some() || self.pending.is_some() || !self.in_flight.is_empty() {
+        if self.fly.is_some()
+            || self.pending.is_some()
+            || !self.in_flight.is_empty()
+            || panning_edge
+        {
             ui.ctx().request_repaint();
         }
 
         let hover = response.hover_pos().map(|p| self.pick(p));
-        if self.interaction.is_panning() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        } else if matches!(hover, Some(Hit::Card { .. })) {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        let cursor = if self.interaction.is_resizing() {
+            Some(egui::CursorIcon::ResizeNwSe)
+        } else if self.interaction.is_panning() || self.interaction.dragged().is_some() {
+            Some(egui::CursorIcon::Grabbing)
+        } else {
+            match &hover {
+                Some(Hit::Card {
+                    part: CardPart::Resize,
+                    ..
+                }) => Some(egui::CursorIcon::ResizeNwSe),
+                Some(Hit::Card { .. }) => Some(egui::CursorIcon::Grab),
+                _ => None,
+            }
+        };
+        if let Some(cursor) = cursor {
+            ui.ctx().set_cursor_icon(cursor);
         }
 
         // The title row holds one ellipsized line; its tooltip has the rest.
@@ -595,7 +737,10 @@ impl Space {
         {
             paint_empty_state(&painter, canvas);
         }
-        SpaceOutput { canvas }
+        SpaceOutput {
+            canvas,
+            select_in_explorer: self.explorer_sync.take(),
+        }
     }
 }
 
@@ -624,6 +769,7 @@ struct SpacePlace<'a> {
     frames: &'a Frames,
     camera: &'a Camera,
     canvas: egui::Rect,
+    memo: &'a HashMap<String, layout::Rect>,
 }
 
 impl Place for SpacePlace<'_> {
@@ -631,7 +777,7 @@ impl Place for SpacePlace<'_> {
         let note = self.index.notes.get(rel)?;
         Some(CardAt {
             folder: note.folder.clone(),
-            rect: rect_of(note),
+            rect: placed_rect(self.memo, note),
             computed: note.rect.is_none(),
         })
     }
@@ -648,11 +794,12 @@ mod tests {
     use crate::shell::{
         ExplorerRow, PaletteAction, explorer_navigation_target, explorer_rows, palette_entries,
     };
-    use crate::vault_host::{VaultHost, VaultSnapshot};
+    use crate::vault_host::{VaultHost, VaultSnapshot, WriteFailure, WriteFailureKind};
+    use interact::PointerButton;
     use tapestry_vault::frontmatter;
     use test_support::{
-        canvas, index_of, nested_view, paint, pump_until_report, temp_nested_vault, view_of,
-        wait_snapshot,
+        Headless, canvas, index_of, nested_view, nested_view_with, paint, pump_until_report,
+        temp_nested_vault, view_of, wait_snapshot,
     };
 
     fn assert_near(actual: egui::Pos2, expected: egui::Pos2, tolerance: f32) {
@@ -754,6 +901,253 @@ mod tests {
             }
         }
         panic!("no empty point in {folder}'s frame")
+    }
+
+    /// Folder A at one px per local unit, centred on `center` (A-local).
+    fn at_a(space: &mut Space, view: &VaultView, center: DVec2) {
+        space.prepare(view, canvas(), 0.0);
+        space.camera = Camera {
+            focus: "A".into(),
+            center,
+            zoom: 1.0,
+        };
+        space.prepare(view, canvas(), 0.0);
+        assert!((space.ppl("A") - 1.0).abs() < 1e-9);
+    }
+
+    /// Press at `from`, ten moves to `from + by`, release; no write before
+    /// the release.
+    fn drag(space: &mut Space, view: &VaultView, from: egui::Pos2, by: egui::Vec2) {
+        let press = Gesture::Press {
+            pos: from,
+            button: PointerButton::Primary,
+            time: 0.0,
+        };
+        space.apply_gesture(view, press, 0.0);
+        for step in 1..=10 {
+            let t = step as f64 * 0.016;
+            let pos = from + by * (step as f32 / 10.0);
+            space.apply_gesture(view, Gesture::Move { pos, time: t }, t);
+            assert!(space.outbox.is_empty(), "a write during the drag");
+        }
+        space.apply_gesture(view, Gesture::Release { pos: from + by, time: 0.2 }, 0.2);
+    }
+
+    /// Moves the outbox to in-flight under made-up tickets.
+    fn send_fake(space: &mut Space) -> Vec<u64> {
+        let mut tickets = Vec::new();
+        for request in std::mem::take(&mut space.outbox) {
+            let ticket = 1000 + space.in_flight.len() as u64 + tickets.len() as u64;
+            space.in_flight.insert(ticket, request);
+            tickets.push(ticket);
+        }
+        tickets
+    }
+
+    fn failed(ticket: u64, kind: WriteFailureKind) -> WriteReport {
+        WriteReport {
+            ticket,
+            outcomes: Vec::new(),
+            failure: Some(WriteFailure {
+                index: 0,
+                kind,
+                message: String::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn placement_memo_keeps_unpositioned_cards_still() {
+        let unplaced = [("A/U1.md", "U1\n"), ("A/U2.md", "U2\n"), ("A/U3.md", "U3\n")];
+        let before = nested_view_with(&unplaced);
+        let mut space = Space::default();
+        assert!(space.navigate_now(&before, NavigationTarget::new(NavigationKind::Folder, "A")));
+        space.prepare(&before, canvas(), 0.0);
+        let still = ["A/Alpha.md", "A/U2.md", "A/U3.md"];
+        let seen: Vec<_> = still.iter().map(|r| space.card_screen_rect(r).unwrap()).collect();
+
+        let after = nested_view_with(&[
+            ("A/U1.md", "---\nx: 2000\ny: 2000\n---\nU1\n"),
+            ("A/U2.md", "U2\n"),
+            ("A/U3.md", "U3\n"),
+        ]);
+        // Without the memo U2 would take U1's old place.
+        assert_ne!(
+            index_of(&after).notes["A/U2.md"].placed,
+            index_of(&before).notes["A/U2.md"].placed
+        );
+        space.prepare(&after, canvas(), 0.1);
+        for (rel, r) in still.iter().zip(&seen) {
+            assert_eq!(space.card_screen_rect(rel), Some(*r), "{rel} moved");
+        }
+        // U1 now draws at its own x/y.
+        let u1 = space.card_screen_rect("A/U1.md");
+        assert!(u1.is_none_or(|r| r != seen[0]));
+    }
+
+    #[test]
+    fn overlay_holds_until_the_snapshot_or_snaps_back_on_failure() {
+        let view = ab_view(Some(0.0));
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        let old = space.card_screen_rect("A/Beta.md").unwrap();
+        drag(&mut space, &view, old.center(), egui::vec2(50.0, 20.0));
+        assert_eq!(space.outbox.len(), 1);
+        let tickets = send_fake(&mut space);
+        // In flight: the card stays where it was dropped.
+        space.prepare(&view, canvas(), 0.3);
+        let moved = old.translate(egui::vec2(50.0, 20.0));
+        assert_near(space.card_screen_rect("A/Beta.md").unwrap().min, moved.min, 1e-3);
+        space.prepare(&view, canvas(), 0.4);
+        assert_near(space.card_screen_rect("A/Beta.md").unwrap().min, moved.min, 1e-3);
+        // A failed write snaps it back to its last written rect.
+        space.on_report(&failed(tickets[0], WriteFailureKind::Conflict));
+        assert!(space.interaction.overlay.is_empty());
+        space.prepare(&view, canvas(), 0.5);
+        assert_eq!(space.card_screen_rect("A/Beta.md"), Some(old));
+
+        // A snapshot showing the written values clears the overlay.
+        drag(&mut space, &view, old.center(), egui::vec2(50.0, 20.0));
+        send_fake(&mut space);
+        let written = view_of(
+            &["A"],
+            vec![
+                ("A/Alpha.md", "---\nx: 0\ny: 0\n---\nAlpha\n"),
+                ("A/Beta.md", "---\nx: 350\ny: 20\n---\nBeta\n"),
+            ],
+        );
+        space.prepare(&written, canvas(), 0.6);
+        assert!(space.interaction.overlay.is_empty());
+        assert_near(space.card_screen_rect("A/Beta.md").unwrap().min, moved.min, 1e-3);
+    }
+
+    #[test]
+    fn esc_snaps_a_live_move_back_then_clears_the_selection() {
+        let view = ab_view(Some(0.0));
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        assert!(space.navigate_now(&view, note_target("A/Alpha.md")));
+        space.prepare(&view, canvas(), 0.0);
+        let camera = space.camera.clone();
+        let old = space.card_screen_rect("A/Beta.md").unwrap();
+        let press = Gesture::Press {
+            pos: old.center(),
+            button: PointerButton::Primary,
+            time: 0.0,
+        };
+        space.apply_gesture(&view, press, 0.0);
+        let pos = old.center() + egui::vec2(80.0, 0.0);
+        space.apply_gesture(&view, Gesture::Move { pos, time: 0.1 }, 0.1);
+        space.prepare(&view, canvas(), 0.1);
+        assert_ne!(space.card_screen_rect("A/Beta.md"), Some(old));
+        space.cancel();
+        space.apply_gesture(&view, Gesture::Release { pos, time: 0.2 }, 0.2);
+        space.prepare(&view, canvas(), 0.2);
+        assert_eq!(space.card_screen_rect("A/Beta.md"), Some(old));
+        assert!(space.outbox.is_empty());
+        assert_eq!(space.selection(), Some(&Selection::Card("A/Alpha.md".into())));
+        space.cancel();
+        assert_eq!(space.selection(), None);
+        assert_eq!(space.camera, camera);
+    }
+
+    #[test]
+    fn clicking_a_card_selects_it_and_syncs_the_explorer_without_navigating() {
+        let view = nested_view();
+        let mut space = Space::default();
+        assert!(space.navigate_now(&view, NavigationTarget::new(NavigationKind::Folder, "A")));
+        let mut h = Headless::new();
+        h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        h.frame(&mut space, &view, canvas(), 0.5, Vec::new());
+        // Select Alpha first, so Beta is not already last.
+        space.selection = Some(Selection::Card("A/Alpha.md".into()));
+        h.frame(&mut space, &view, canvas(), 0.6, Vec::new());
+        let camera = space.camera.clone();
+        let click = |pos: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        };
+        let beta = space.card_screen_rect("A/Beta.md").unwrap().center();
+        let (_, out) = h.run(&mut space, &view, canvas(), 1.0, click(beta));
+        assert_eq!(out.select_in_explorer.as_deref(), Some("A/Beta.md"));
+        assert_eq!(space.selection(), Some(&Selection::Card("A/Beta.md".into())));
+        assert_eq!(space.camera, camera);
+        assert!(space.fly.is_none() && space.pending.is_none());
+        let index = index_of(&view);
+        let in_a: Vec<&str> = space
+            .items
+            .iter()
+            .filter_map(|d| match &d.item {
+                Item::Card { rel } if index.notes[rel].folder == "A" => Some(rel.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(in_a.last(), Some(&"A/Beta.md"), "{in_a:?}");
+        // The next frame reports nothing new.
+        let (_, out) = h.run(&mut space, &view, canvas(), 1.5, Vec::new());
+        assert_eq!(out.select_in_explorer, None);
+
+        // A click on empty canvas clears the selection.
+        let empty = empty_point_in(&space, "A");
+        let (_, out) = h.run(&mut space, &view, canvas(), 2.0, click(empty));
+        assert_eq!(space.selection(), None);
+        assert_eq!(out.select_in_explorer, None);
+        assert_eq!(space.camera, camera);
+
+        // The same through a Click gesture.
+        space.apply_gesture(&view, Gesture::Click { pos: beta }, 3.0);
+        assert_eq!(space.selection(), Some(&Selection::Card("A/Beta.md".into())));
+        let (_, out) = h.run(&mut space, &view, canvas(), 3.0, Vec::new());
+        assert_eq!(out.select_in_explorer.as_deref(), Some("A/Beta.md"));
+        space.apply_gesture(&view, Gesture::Click { pos: empty }, 3.1);
+        assert_eq!(space.selection(), None);
+        assert_eq!(space.camera, camera);
+    }
+
+    #[test]
+    fn move_card_end_to_end_writes_layout_once_on_release() {
+        let (root, host, view) = host_on_copy("space-move");
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        let beta = space.card_screen_rect("A/Beta.md").unwrap();
+        drag(&mut space, &view, beta.center(), egui::vec2(100.0, 40.0));
+        assert_eq!(space.outbox.len(), 1);
+        let report = pump_until_report(&mut space, &host);
+        assert_eq!(report.failure, None, "{report:?}");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].files.len(), 1, "a single file change");
+        let text = std::fs::read_to_string(root.join("A/Beta.md")).unwrap();
+        let layout = frontmatter::read_layout(&frontmatter::split(&text));
+        assert_eq!((layout.x, layout.y), (Some(400.0), Some(40.0)), "{text}");
+        assert_eq!((layout.w, layout.h), (None, None), "{text}");
+        assert_eq!(report.outcomes[0].files[0].after.as_deref(), Some(text.as_str()));
+        // The journal holds at most Beta's one creation estimate.
+        let journal = tapestry_vault::journal::read(&root).unwrap_or_default();
+        let about_beta = journal
+            .iter()
+            .filter(|e| format!("{:?}", e.event).contains("A/Beta.md"))
+            .count();
+        assert!(about_beta <= 1, "{journal:?}");
+        // No second write follows.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(space.pump(&host).is_empty());
+        assert!(space.in_flight.is_empty());
+        // The next snapshot shows the card where it was dropped; the overlay is gone.
+        let view = wait_snapshot(&host, |v| {
+            v.snapshot
+                .as_ref()
+                .is_some_and(|s| s.index.notes["A/Beta.md"].rect.is_some_and(|r| r.x == 400.0))
+        });
+        space.prepare(&view, canvas(), 1.0);
+        assert!(space.interaction.overlay.is_empty());
+        let now = space.card_screen_rect("A/Beta.md").unwrap();
+        assert_near(now.min, beta.min + egui::vec2(100.0, 40.0), 1e-2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

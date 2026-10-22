@@ -1678,6 +1678,10 @@ impl eframe::App for App {
             let out = self.space.show(ui, &view);
             // The space only queues writes; the worker's Store makes them.
             self.space.pump(&self.vault_host);
+            // A clicked card selects its explorer row; the camera stays put.
+            if let Some(rel) = out.select_in_explorer {
+                self.explorer.selected = Some(rel);
+            }
             self.marks.keep_clear(out.canvas);
         }
         let explorer_shows = !self.destination.is_hosted();

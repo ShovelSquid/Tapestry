@@ -23,9 +23,7 @@ pub const MIN_CARD_H: f64 = 80.0;
 /// Pointer travel before a press becomes a drag (egui's `max_click_dist`).
 pub const DRAG_START_PX: f32 = 6.0;
 /// The auto-pan band inside the canvas edge, and the speed at the edge.
-#[cfg_attr(not(test), expect(dead_code, reason = "auto-pan is wired by 03-05 Task 2"))]
 pub const AUTO_PAN_BAND: f32 = 32.0;
-#[cfg_attr(not(test), expect(dead_code, reason = "auto-pan is wired by 03-05 Task 2"))]
 pub const AUTO_PAN_MAX: f32 = 800.0;
 
 /// What a write does, named as the undo notice names it.
@@ -380,7 +378,6 @@ impl Interaction {
 
     /// Drops a live card move or resize and its overlay; true when one was
     /// cancelled. A pending press or a pan just ends.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Esc is wired by 03-05 Task 2"))]
     pub fn cancel(&mut self) -> bool {
         match std::mem::take(&mut self.drag) {
             Drag::MoveCard { rel, .. } | Drag::Resize { rel, .. } => {
@@ -392,7 +389,6 @@ impl Interaction {
     }
 
     /// Reapplies the last pointer position (after the camera auto-pans).
-    #[expect(dead_code, reason = "auto-pan is wired by 03-05 Task 2")]
     pub fn refresh(&mut self, place: &dyn Place) {
         if let Some(pos) = self.pointer {
             self.on_move(pos, place);
@@ -408,13 +404,11 @@ impl Interaction {
         matches!(self.drag, Drag::Pan { .. })
     }
 
-    #[expect(dead_code, reason = "cursors are wired by 03-05 Task 2")]
     pub fn is_resizing(&self) -> bool {
         matches!(self.drag, Drag::Resize { .. })
     }
 
     /// The card being moved or resized.
-    #[expect(dead_code, reason = "drag z-order is wired by 03-05 Task 2")]
     pub fn dragged(&self) -> Option<&str> {
         match &self.drag {
             Drag::MoveCard { rel, .. } | Drag::Resize { rel, .. } => Some(rel),
@@ -485,7 +479,6 @@ pub fn create_note_request(index: &VaultIndex, folder: &str, center: DVec2) -> W
 /// The camera's pan velocity (screen px/s, pointing into the canvas) while
 /// a card drag sits in the edge band: linear from 0 at AUTO_PAN_BAND in to
 /// AUTO_PAN_MAX at the edge.
-#[cfg_attr(not(test), expect(dead_code, reason = "auto-pan is wired by 03-05 Task 2"))]
 pub fn auto_pan_velocity(pos: Pos2, canvas: egui::Rect) -> egui::Vec2 {
     fn axis(p: f32, lo: f32, hi: f32) -> f32 {
         let ramp = |d: f32| AUTO_PAN_MAX * (1.0 - d.max(0.0) / AUTO_PAN_BAND).max(0.0);

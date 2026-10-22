@@ -209,6 +209,22 @@ pub fn paint_card(
             Stroke::new(1.0, crate::INK),
         );
         paint_body(&painter, r, y + RULE_GAP as f32 * ppl, pad, note, index, ppl);
+        if state != CardState::Idle {
+            paint_grip(&painter, r);
+        }
+    }
+}
+
+/// The resize grip on a hovered or selected full card: two diagonal MUTED
+/// 1 px hairlines, 8 and 4 px long, in the bottom-right corner.
+fn paint_grip(painter: &egui::Painter, r: egui::Rect) {
+    let corner = r.max - vec2(4.0, 4.0);
+    for len in [8.0_f32, 4.0] {
+        let a = len / std::f32::consts::SQRT_2;
+        painter.line_segment(
+            [pos2(corner.x - a, corner.y), pos2(corner.x, corner.y - a)],
+            Stroke::new(1.0, crate::MUTED),
+        );
     }
 }
 
@@ -283,6 +299,32 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn resize_grip_shows_on_the_selected_card_only() {
+        // Navigating to Alpha selects it; Beta stays idle.
+        let (mut space, view) = alpha_at(1.0);
+        let shapes = Headless::new().frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        let grips: Vec<_> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::LineSegment { points, stroke }
+                    if stroke.color == crate::MUTED && stroke.width == 1.0 =>
+                {
+                    Some(*points)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(grips.len(), 2, "{grips:?}");
+        let alpha = space.card_screen_rect("A/Alpha.md").unwrap();
+        let lengths: Vec<f32> = grips.iter().map(|[a, b]| (*b - *a).length()).collect();
+        assert!((lengths[0] - 8.0).abs() < 1e-3 && (lengths[1] - 4.0).abs() < 1e-3);
+        for [a, b] in &grips {
+            assert!(alpha.contains(*a) && alpha.contains(*b));
+            assert!(alpha.max.x - a.x < 16.0 && alpha.max.y - b.y < 16.0);
+        }
     }
 
     #[test]
