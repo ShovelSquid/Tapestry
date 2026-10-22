@@ -313,8 +313,11 @@ impl GraphCamera {
     /// The one stub-camera transform:
     /// `screen = canvas.center() + (world - center) * zoom`.
     pub fn world_to_screen(&self, canvas: egui::Rect, world: [f64; 2]) -> egui::Pos2 {
-        // RED stub: ignores the focus, as workspace() did before 02-05.
-        canvas.center() + egui::vec2(world[0] as f32, world[1] as f32)
+        let center = self.center();
+        let zoom = self.zoom();
+        let x = canvas.center().x as f64 + (world[0] - center[0]) * zoom;
+        let y = canvas.center().y as f64 + (world[1] - center[1]) * zoom;
+        egui::pos2(x as f32, y as f32)
     }
 }
 
@@ -343,9 +346,35 @@ pub fn workspace_markers(
     camera: &GraphCamera,
     canvas: egui::Rect,
 ) -> Vec<WorkspaceMarker> {
-    // RED stub.
-    let _ = (view, camera, canvas);
-    Vec::new()
+    let Some(snapshot) = view.snapshot.as_ref() else {
+        return Vec::new();
+    };
+    let focus = camera.focus.as_ref().map(|focus| &focus.target);
+    let mut markers: Vec<WorkspaceMarker> = snapshot
+        .index
+        .notes
+        .values()
+        .filter_map(|note| {
+            let key = tapestry_vault::index::key(&note.rel);
+            let at = camera.world_to_screen(canvas, note_world_center(note));
+            if !(at.x.is_finite() && at.y.is_finite()) {
+                return None;
+            }
+            let focused =
+                focus.is_some_and(|target| target.kind == NavigationKind::Note && target.key == key);
+            Some(WorkspaceMarker {
+                kind: NavigationKind::Note,
+                key,
+                at,
+                focused,
+            })
+        })
+        .collect();
+    if let Some(index) = markers.iter().position(|marker| marker.focused) {
+        let focused = markers.remove(index);
+        markers.push(focused);
+    }
+    markers
 }
 
 pub fn navigation_target(
@@ -388,10 +417,7 @@ pub fn resolve_navigation(
             Some(ResolvedNavigation {
                 target: target.clone(),
                 title: note.title.clone(),
-                center: [
-                    note.placed.x + note.placed.w / 2.0,
-                    note.placed.y + note.placed.h / 2.0,
-                ],
+                center: note_world_center(note),
                 scale: 1.0,
             })
         }
@@ -2289,11 +2315,20 @@ pub fn workspace(ui: &mut egui::Ui, view: &VaultView, camera: &GraphCamera) {
             let canvas = ui.max_rect();
             ui.painter().rect_filled(canvas, 0, PAPER);
             let partial = matches!(view.status, VaultStatus::Error(_)) && view.snapshot.is_some();
+            for marker in workspace_markers(view, camera, canvas) {
+                match (marker.kind, marker.focused) {
+                    (NavigationKind::Note, true) => {
+                        ui.painter().circle_filled(marker.at, 5.0, crate::INK);
+                    }
+                    (NavigationKind::Note, false) => {
+                        ui.painter().circle_filled(marker.at, 3.0, FAINT);
+                    }
+                    (NavigationKind::Folder, _) => {}
+                }
+            }
             let (error_rect, title_rect) =
                 workspace_overlay_rects(canvas, partial, camera.focus.is_some());
             if let (Some(focus), Some(title_rect)) = (&camera.focus, title_rect) {
-                let center = canvas.center();
-                ui.painter().circle_filled(center, 4.0, crate::DOT);
                 ui.put(
                     title_rect,
                     egui::Label::new(focus.title.clone()).truncate(),
