@@ -100,6 +100,10 @@ pub struct NoteMeta {
     pub birth_ms: Option<i64>,
     pub hash: u64,
     pub blocks: Vec<BlockInfo>,
+    /// The whole file as scanned; empty for a skipped note.
+    pub text: std::sync::Arc<str>,
+    /// The first body byte of `text`, after the frontmatter (0 without one).
+    pub body_start: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +127,7 @@ impl VaultIndex {
                 .get(..file.len().saturating_sub(3))
                 .unwrap_or(file)
                 .to_owned();
+            let mut body = (std::sync::Arc::<str>::from(""), 0);
             let (status, layout_values, blocks_info) = match (&note.text, note.status) {
                 (Some(text), NoteStatus::Ok) => {
                     let fm = frontmatter::split(text);
@@ -145,6 +150,7 @@ impl VaultIndex {
                         })
                         .collect::<Vec<_>>();
                     texts.insert(note.rel.clone(), text.clone());
+                    body = (std::sync::Arc::from(text.as_str()), frontmatter::body_start(text));
                     (status, layout_values, blocks_info)
                 }
                 _ => (FmStatus::Skipped, Layout::default(), Vec::new()),
@@ -198,6 +204,8 @@ impl VaultIndex {
                     birth_ms: note.birth_ms,
                     hash: note.hash,
                     blocks: blocks_info,
+                    text: body.0,
+                    body_start: body.1,
                 },
             );
         }

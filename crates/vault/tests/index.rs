@@ -243,3 +243,36 @@ fn link_records_expose_blocks_descriptions_backlinks_and_short_paths() {
         "[[Blocks#^blk-1|why]]"
     );
 }
+
+#[test]
+fn note_meta_carries_text_and_body_start() {
+    use tapestry_vault::scan::{NoteStatus, Scan, ScannedNote};
+    let note = |rel: &str, text: Option<&str>, status: NoteStatus| ScannedNote {
+        rel: rel.into(),
+        text: text.map(str::to_owned),
+        status,
+        len: text.map_or(0, |t| t.len() as u64),
+        mtime_ms: None,
+        birth_ms: None,
+        hash: 0,
+    };
+    let text = "---\nx: 1\n---\nBody\n";
+    let index = VaultIndex::build(&Scan {
+        root: "/vault".into(),
+        folders: vec![String::new()],
+        notes: vec![
+            note("a.md", Some(text), NoteStatus::Ok),
+            note("plain.md", Some("Just text\n"), NoteStatus::Ok),
+            note("big.md", None, NoteStatus::TooLarge),
+        ],
+        skipped: Vec::new(),
+        truncated: false,
+    });
+    let a = &index.notes["a.md"];
+    assert_eq!(&*a.text, text);
+    assert_eq!(&a.text[a.body_start..], "Body\n");
+    let plain = &index.notes["plain.md"];
+    assert_eq!((&*plain.text, plain.body_start), ("Just text\n", 0));
+    let big = &index.notes["big.md"];
+    assert_eq!((&*big.text, big.body_start), ("", 0));
+}

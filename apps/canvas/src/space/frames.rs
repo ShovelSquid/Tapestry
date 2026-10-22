@@ -186,6 +186,7 @@ impl Frames {
     }
 
     /// The folder's bounds in its parent's local units.
+    #[cfg_attr(not(test), expect(dead_code, reason = "folder frames are drawn and dragged from 03-05 on"))]
     pub fn rect_in_parent(&self, rel: &str) -> Option<Rect> {
         let ff = self.get(rel)?;
         let parent = self.get(ff.parent.as_deref()?)?;

@@ -53,6 +53,7 @@ pub enum CardPart {
         line: Option<usize>,
     },
     Resize,
+    #[expect(dead_code, reason = "ports arrive with edges in 03-07")]
     Port {
         line: usize,
     },
@@ -65,9 +66,11 @@ pub enum Hit {
         part: CardPart,
     },
     /// Index into `VaultIndex::links`; produced by 03-07.
+    #[expect(dead_code, reason = "edges arrive in 03-07")]
     Edge {
         link: usize,
     },
+    #[expect(dead_code, reason = "edges arrive in 03-07")]
     EdgeLabel {
         link: usize,
     },
@@ -95,7 +98,9 @@ pub struct Drawn {
     pub rect: egui::Rect,
     pub item: Item,
     /// The folder the item belongs to (its own folder for frames and headers).
+    #[expect(dead_code, reason = "frame painting reads these from 03-05 on")]
     pub folder: String,
+    #[expect(dead_code, reason = "frame painting reads these from 03-05 on")]
     pub depth: usize,
     pub lod: Lod,
     pub px_per_local: f32,

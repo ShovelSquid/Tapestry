@@ -4,10 +4,12 @@
 //! to 12 steps per octave and drawn at exactly that size, so it stays crisp
 //! at every zoom without churning the font atlas.
 
+use std::ops::Range;
+
 use eframe::egui;
-use egui::text::{LayoutJob, TextFormat, TextWrapping};
-use egui::{Stroke, StrokeKind, pos2, vec2};
-use tapestry_vault::index::NoteMeta;
+use egui::text::{CCursor, LayoutJob, TextFormat, TextWrapping};
+use egui::{FontId, Stroke, StrokeKind, pos2, vec2};
+use tapestry_vault::index::{NoteMeta, VaultIndex};
 
 use super::pick::{CARD_PAD, Drawn, Lod, TITLE_ROW};
 
@@ -16,12 +18,15 @@ pub const BODY_PT: f32 = 14.0;
 pub const TITLE_PT: f32 = 20.0;
 #[expect(dead_code, reason = "edge labels arrive in 03-07")]
 pub const LABEL_PT: f32 = 12.0;
+#[cfg_attr(not(test), expect(dead_code, reason = "the breadcrumb and folder headers arrive in 03-08"))]
 pub const DISPLAY_PT: f32 = 26.0;
 /// Text quantized below this is not drawn.
 pub const TEXT_FLOOR_PT: f32 = 6.0;
 /// Raised from research's 128 so MAX_ZOOM 8 never shrinks Display 26 text.
 pub const TEXT_CEIL_PT: f32 = 208.0;
 pub const STEPS_PER_OCTAVE: f32 = 12.0;
+/// Bodies are laid out up to this many characters; a FAINT … marks the cut.
+pub const BODY_CHAR_CAP: usize = 4000;
 
 /// The gap between the title row and the rule, and the rule and the body,
 /// in local units.
@@ -34,6 +39,13 @@ pub enum CardState {
     Selected,
 }
 
+/// How a link span in a body is tinted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkTint {
+    Resolved,
+    Faint,
+}
+
 /// `2^(round(12·log2 s)/12)`, clamped to TEXT_CEIL_PT; `None` below
 /// TEXT_FLOOR_PT or for a non-finite size.
 pub fn quantize_pt(size: f32) -> Option<f32> {
@@ -42,6 +54,104 @@ pub fn quantize_pt(size: f32) -> Option<f32> {
     }
     let steps = (STEPS_PER_OCTAVE * size.log2()).round();
     Some(2f32.powf(steps / STEPS_PER_OCTAVE).min(TEXT_CEIL_PT))
+}
+
+/// The byte where the displayed body ends: `BODY_CHAR_CAP` characters past
+/// `body_start`, on a char boundary.
+fn body_end(text: &str, body_start: usize) -> usize {
+    text[body_start..].char_indices().nth(BODY_CHAR_CAP).map_or(text.len(), |(i, _)| body_start + i)
+}
+
+/// The body `text[body_start..]`, cut at BODY_CHAR_CAP characters, at size
+/// `q` with line height 1.5 × q. The wrap width is `wrap_local × q / BODY_PT`,
+/// so line breaks are the same at every zoom. `links` are byte ranges of
+/// `text`; overlapping or out-of-body ranges are skipped.
+pub fn body_job(
+    text: &str,
+    body_start: usize,
+    links: &[(Range<usize>, LinkTint)],
+    q: f32,
+    wrap_local: f32,
+    color: egui::Color32,
+) -> LayoutJob {
+    let end = body_end(text, body_start);
+    let format = |color| TextFormat {
+        font_id: FontId::proportional(q),
+        line_height: Some(1.5 * q),
+        color,
+        ..Default::default()
+    };
+    let mut spans: Vec<_> = links
+        .iter()
+        .filter(|(r, _)| body_start <= r.start && r.start < r.end && r.end <= end)
+        .filter(|(r, _)| text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
+        .cloned()
+        .collect();
+    spans.sort_by_key(|(r, _)| r.start);
+    let mut job = LayoutJob::default();
+    let mut at = body_start;
+    for (r, tint) in spans {
+        if r.start < at {
+            continue;
+        }
+        job.append(&text[at..r.start], 0.0, format(color));
+        let tint = match tint {
+            LinkTint::Resolved => super::LINK,
+            LinkTint::Faint => crate::FAINT,
+        };
+        job.append(&text[r.clone()], 0.0, format(tint));
+        at = r.end;
+    }
+    job.append(&text[at..end], 0.0, format(color));
+    job.wrap.max_width = wrap_local * q / BODY_PT;
+    job
+}
+
+/// The screen y of file line `line` in a body galley drawn at `galley_pos`:
+/// the centre of the row holding the line's first character. `None` for a
+/// line in the frontmatter or past the laid-out body.
+#[cfg_attr(not(test), expect(dead_code, reason = "line-anchored edges and ports arrive in 03-06 and 03-07"))]
+pub fn line_y(
+    text: &str,
+    body_start: usize,
+    line: usize,
+    galley: &egui::Galley,
+    galley_pos: egui::Pos2,
+) -> Option<f32> {
+    let start = *tapestry_vault::blocks::line_starts(text).get(line)?;
+    if start < body_start || start > body_end(text, body_start) {
+        return None;
+    }
+    let chars = text[body_start..start].chars().count();
+    Some(galley_pos.y + galley.pos_from_cursor(CCursor::new(chars)).center().y)
+}
+
+/// Link spans of `note` for `body_job`: resolved records in LINK, the rest
+/// and `^id` anchors FAINT.
+fn link_spans(index: &VaultIndex, note: &NoteMeta) -> Vec<(Range<usize>, LinkTint)> {
+    let mut spans: Vec<_> = index
+        .outlinks(&note.rel)
+        .into_iter()
+        .map(|link| {
+            let tint = match link.target.target() {
+                Some(_) => LinkTint::Resolved,
+                None => LinkTint::Faint,
+            };
+            (link.span.clone(), tint)
+        })
+        .collect();
+    let starts = tapestry_vault::blocks::line_starts(&note.text);
+    for block in &note.blocks {
+        let Some(&start) = starts.get(block.line) else {
+            continue;
+        };
+        let end = starts.get(block.line + 1).copied().unwrap_or(note.text.len());
+        let anchor = format!("^{}", block.id);
+        if let Some(i) = note.text[start..end].rfind(&anchor) {
+            spans.push((start + i..start + i + anchor.len(), LinkTint::Faint));
+        }
+    }
+    spans
 }
 
 fn stroke(state: CardState) -> Stroke {
@@ -53,8 +163,15 @@ fn stroke(state: CardState) -> Stroke {
 }
 
 /// One card by its level of detail: a FAINT block under 8 px; a SHEET card
-/// with the stroke ladder and the title from 8 px; the rule from 40 px.
-pub fn paint_card(painter: &egui::Painter, d: &Drawn, note: &NoteMeta, state: CardState) {
+/// with the stroke ladder and the title from 8 px; the rule and the body
+/// from 40 px.
+pub fn paint_card(
+    painter: &egui::Painter,
+    d: &Drawn,
+    note: &NoteMeta,
+    index: &VaultIndex,
+    state: CardState,
+) {
     let r = d.rect;
     if d.lod == Lod::Block {
         let size = r.size().max(vec2(2.0, 2.0));
@@ -91,13 +208,237 @@ pub fn paint_card(painter: &egui::Painter, d: &Drawn, note: &NoteMeta, state: Ca
             [pos2(r.min.x + pad, y), pos2(r.max.x - pad, y)],
             Stroke::new(1.0, crate::INK),
         );
+        paint_body(&painter, r, y + RULE_GAP as f32 * ppl, pad, note, index, ppl);
+    }
+}
+
+/// The body below the rule, clipped to the card; a FAINT … at the bottom
+/// right when it is cut or taller than the card.
+fn paint_body(
+    painter: &egui::Painter,
+    r: egui::Rect,
+    top: f32,
+    pad: f32,
+    note: &NoteMeta,
+    index: &VaultIndex,
+    ppl: f32,
+) {
+    let text = &*note.text;
+    if text[note.body_start..].trim().is_empty() {
+        return;
+    }
+    let Some(q) = quantize_pt(BODY_PT * ppl) else {
+        return;
+    };
+    let area = egui::Rect::from_min_max(pos2(r.min.x + pad, top), r.max - vec2(pad, pad));
+    if area.height() <= 0.0 || area.width() <= 0.0 {
+        return;
+    }
+    let links = link_spans(index, note);
+    let job = body_job(text, note.body_start, &links, q, area.width() / ppl, crate::MUTED);
+    let galley = painter.layout_job(job);
+    let cut = body_end(text, note.body_start) < text.len();
+    let clipped = galley.size().y > area.height();
+    painter.with_clip_rect(area.intersect(painter.clip_rect())).galley(area.min, galley, crate::MUTED);
+    if cut || clipped {
+        painter.text(
+            r.max - vec2(pad, pad) * 0.5,
+            egui::Align2::RIGHT_BOTTOM,
+            "…",
+            FontId::proportional(q),
+            crate::FAINT,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::space::Space;
     use crate::space::camera::MAX_ZOOM;
+    use crate::space::test_support::{Headless, canvas, index_of, nested_view};
+    use crate::shell::{NavigationKind, NavigationTarget};
+
+    /// A space centred on Alpha in folder A at `zoom` px per A-local unit.
+    fn alpha_at(zoom: f64) -> (Space, crate::vault_host::VaultView) {
+        let view = nested_view();
+        let mut space = Space::default();
+        space.prepare(&view, canvas(), 0.0);
+        let target = NavigationTarget::new(NavigationKind::Note, "A/Alpha.md");
+        assert!(space.navigate_now(&view, target));
+        space.prepare(&view, canvas(), 0.0);
+        let a = space.frames.frame("A");
+        let f = space.frames.frame(&space.camera.focus);
+        let ppl = space.camera.px_per_local(f, a);
+        space.camera.zoom *= zoom / ppl;
+        space.prepare(&view, canvas(), 0.0);
+        (space, view)
+    }
+
+    fn texts(shapes: &[egui::epaint::Shape]) -> Vec<&egui::epaint::TextShape> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn card_text_is_laid_out_at_the_quantized_size() {
+        let (mut space, view) = alpha_at(3.0);
+        let shapes = Headless::new().frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        let body = quantize_pt(BODY_PT * 3.0).unwrap();
+        let title = quantize_pt(TITLE_PT * 3.0).unwrap();
+        let texts = texts(&shapes);
+        assert!(!texts.is_empty());
+        let mut saw_body = false;
+        for t in &texts {
+            for section in &t.galley.job.sections {
+                let size = section.format.font_id.size;
+                assert!(size == body || size == title, "{size} not in {{{body}, {title}}}");
+            }
+            if t.galley.text().starts_with("Alpha opens") {
+                saw_body = true;
+                let first = &t.galley.job.sections[0].format;
+                assert_eq!(first.line_height, Some(1.5 * body));
+            }
+        }
+        assert!(saw_body, "Alpha's body is painted");
+    }
+
+    #[test]
+    fn quantized_sizes_stay_in_a_bounded_set() {
+        let (lo, hi) = (0.1f64, 8.0f64);
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..1000 {
+            let z = lo * (hi / lo).powf(i as f64 / 999.0);
+            let size = (BODY_PT as f64 * z) as f32;
+            let Some(q) = quantize_pt(size) else {
+                continue;
+            };
+            assert!(q <= TEXT_CEIL_PT);
+            if size >= TEXT_FLOOR_PT {
+                assert!((q - size).abs() / size < 0.03, "{size} -> {q}");
+            }
+            seen.insert(q.to_bits());
+        }
+        let bound = 12 * (80f64.log2().ceil() as usize) + 1;
+        assert!(seen.len() <= bound, "{} sizes > {bound}", seen.len());
+    }
+
+    /// Rows per file line of `job` once laid out.
+    fn rows_per_line(ctx: &egui::Context, job: LayoutJob) -> Vec<usize> {
+        let galley = ctx.fonts_mut(|f| f.layout_job(job));
+        let mut counts = vec![0];
+        for row in &galley.rows {
+            *counts.last_mut().unwrap() += 1;
+            if row.ends_with_newline {
+                counts.push(0);
+            }
+        }
+        counts
+    }
+
+    #[test]
+    fn wrapping_is_identical_at_every_zoom() {
+        let ctx = Headless::new().ctx;
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let words = "wrap these words evenly ".repeat(13);
+        let text = format!("---\nx: 1\n---\n{}\nshort line\n{}\n", &words[..300], &words[..120]);
+        let start = tapestry_vault::frontmatter::body_start(&text);
+        let at = |z: f32| {
+            let q = quantize_pt(BODY_PT * z).unwrap();
+            rows_per_line(&ctx, body_job(&text, start, &[], q, 240.0, crate::MUTED))
+        };
+        let one = at(1.0);
+        assert!(one[0] > 1, "the long line wraps: {one:?}");
+        assert_eq!(at(2.3), one);
+        assert_eq!(at(7.0), one);
+    }
+
+    #[test]
+    fn line_y_matches_the_galley_row_of_each_file_line() {
+        let ctx = Headless::new().ctx;
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let view = nested_view();
+        let index = index_of(&view);
+        let alpha = &index.notes["A/Alpha.md"];
+        let text = &*alpha.text;
+        let q = quantize_pt(BODY_PT * 2.0).unwrap();
+        let job = body_job(text, alpha.body_start, &[], q, 60.0, crate::MUTED);
+        let galley = ctx.fonts_mut(|f| f.layout_job(job));
+        let pos = egui::pos2(10.0, 50.0);
+
+        let line = text.lines().position(|l| l == "- second list item").unwrap();
+        let first = text[alpha.body_start..].find("- second list item").unwrap();
+        let chars = text[alpha.body_start..alpha.body_start + first].chars().count();
+        // The row whose first character is that line's first character.
+        let mut at = 0;
+        let row = galley
+            .rows
+            .iter()
+            .find(|r| {
+                let hit = at == chars;
+                at += r.char_count_including_newline().0;
+                hit
+            })
+            .expect("a row starts at the line");
+        let want = pos.y + (row.min_y() + row.max_y()) / 2.0;
+        let got = line_y(text, alpha.body_start, line, &galley, pos).unwrap();
+        assert!((got - want).abs() < 1e-3, "{got} vs {want}");
+        // A later, wrapped line sits lower.
+        let last = text.lines().count() - 1;
+        assert!(line_y(text, alpha.body_start, last, &galley, pos).unwrap() > got);
+        assert_eq!(line_y(text, alpha.body_start, 999, &galley, pos), None);
+
+        // A line inside the frontmatter has no row.
+        let fm = "---\nx: 1\n---\nBody\n";
+        let start = tapestry_vault::frontmatter::body_start(fm);
+        let galley = ctx.fonts_mut(|f| f.layout_job(body_job(fm, start, &[], q, 60.0, crate::MUTED)));
+        assert_eq!(line_y(fm, start, 1, &galley, pos), None);
+        assert!(line_y(fm, start, 3, &galley, pos).is_some());
+    }
+
+    #[test]
+    fn ime_rect_of_a_text_edit_over_a_card_is_in_screen_space() {
+        let (space, _view) = alpha_at(2.0);
+        let card = space.card_screen_rect("A/Alpha.md").unwrap();
+        let body = card.shrink(24.0);
+        let ctx = Headless::new().ctx;
+        let id = egui::Id::new("card-edit");
+        let mut text = String::from("Alpha opens the A folder.");
+        let mut ime = None;
+        for frame in 0..2 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(canvas()),
+                    time: Some(frame as f64 * 0.02),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.memory_mut(|m| m.request_focus(id));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                        ui.set_clip_rect(body);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .id(id)
+                                .frame(egui::Frame::NONE)
+                                .desired_width(body.width()),
+                        );
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            ime = output.platform_output.ime;
+        }
+        let ime = ime.expect("a focused TextEdit reports IME output");
+        assert!(body.contains_rect(ime.rect), "{:?} in {body:?}", ime.rect);
+        // egui pads the cursor rect a little past its row, so test its centre.
+        let cursor = ime.cursor_rect.center();
+        assert!(body.contains(cursor), "{cursor:?} in {body:?}");
+    }
 
     #[test]
     fn quantize_floor_ceiling_and_steps() {

@@ -26,7 +26,7 @@ use crate::shell::{NavigationKind, NavigationTarget, workspace_overlay_rects};
 use crate::vault_host::{VaultStatus, VaultView};
 use camera::{Camera, Fly, WHEEL_ZOOM_RATE};
 use frames::Frames;
-use pick::{Drawn, Hit, Item};
+use pick::{CardPart, Drawn, Hit, Item};
 
 /// Connection elements only (UI-SPEC accent).
 pub const LINK: Color32 = Color32::from_rgb(0x4a, 0x7f, 0xc1);
@@ -269,11 +269,13 @@ impl Space {
         self.selection = None;
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "the inspector and in-card editing read it from 03-05 on"))]
     pub fn selection(&self) -> Option<&Selection> {
         self.selection.as_ref()
     }
 
     /// The card's rect in the last prepared visible list.
+    #[cfg_attr(not(test), expect(dead_code, reason = "in-card editing places its TextEdit here from 03-05 on"))]
     pub fn card_screen_rect(&self, rel: &str) -> Option<egui::Rect> {
         self.items.iter().find_map(|d| match &d.item {
             Item::Card { rel: r } if r == rel => Some(d.rect),
@@ -387,6 +389,13 @@ impl Space {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
 
+        // The title row holds one ellipsized line; its tooltip has the rest.
+        if let Some(Hit::Card { rel, part: CardPart::Title }) = &hover
+            && let Some(note) = self.index.as_ref().and_then(|i| i.notes.get(rel))
+        {
+            response.clone().on_hover_text_at_pointer(&note.title);
+        }
+
         let painter = ui.painter_at(canvas);
         if let Some(index) = &self.index
             && view.snapshot.is_some()
@@ -409,7 +418,7 @@ impl Space {
                 } else {
                     cards::CardState::Idle
                 };
-                cards::paint_card(&painter, d, note, state);
+                cards::paint_card(&painter, d, note, index, state);
             }
         }
 
