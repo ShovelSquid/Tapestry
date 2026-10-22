@@ -1645,6 +1645,8 @@ impl eframe::App for App {
                     }
                 }
             }
+            // Follow the focus through vault refreshes; drop it once it's gone.
+            self.graph_camera.refresh(&view);
             shell::workspace(ui, &view, &self.graph_camera);
         }
         let explorer_shows = !self.destination.is_hosted();

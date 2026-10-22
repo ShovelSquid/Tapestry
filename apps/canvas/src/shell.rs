@@ -280,6 +280,9 @@ pub fn explorer_navigation_target(view: &VaultView, row: &ExplorerRow) -> Option
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedNavigation {
     pub target: NavigationTarget,
+    /// The vault root the target was resolved in. A focus never carries over
+    /// to another vault, even when a key there matches.
+    pub root: PathBuf,
     pub title: String,
     pub center: [f64; 2],
     pub scale: f64,
@@ -297,6 +300,32 @@ impl GraphCamera {
         };
         self.focus = Some(resolved);
         true
+    }
+
+    /// Re-resolve the focus against `view`, so the centre, zoom and title
+    /// follow the snapshot being drawn rather than the one from selection
+    /// time. The focus clears when the target is gone from the snapshot, or
+    /// when the snapshot belongs to another vault.
+    pub fn refresh(&mut self, view: &VaultView) {
+        let Some(focus) = self.focus.as_ref() else {
+            return;
+        };
+        let same_vault = view
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.root == focus.root);
+        self.focus = if same_vault {
+            resolve_navigation(view, &focus.target)
+        } else {
+            None
+        };
+    }
+
+    /// This camera refreshed against `view`, leaving `self` untouched.
+    pub fn live(&self, view: &VaultView) -> GraphCamera {
+        let mut camera = self.clone();
+        camera.refresh(view);
+        camera
     }
 
     /// The world point the camera centres on: the focus centre, else the
@@ -407,11 +436,14 @@ pub struct WorkspaceMarker {
 }
 
 /// Every mark the workspace paints for `view` under `camera`, focused last.
+/// The camera is re-resolved against `view` first, so the focused marker
+/// and the camera centre come from the same snapshot.
 pub fn workspace_markers(
     view: &VaultView,
     camera: &GraphCamera,
     canvas: egui::Rect,
 ) -> Vec<WorkspaceMarker> {
+    let camera = &camera.live(view);
     let Some(snapshot) = view.snapshot.as_ref() else {
         return Vec::new();
     };
@@ -490,6 +522,7 @@ pub fn resolve_navigation(
                 .find(|note| tapestry_vault::index::key(&note.rel) == target.key)?;
             Some(ResolvedNavigation {
                 target: target.clone(),
+                root: snapshot.root.clone(),
                 title: note.title.clone(),
                 center: note_world_center(note),
                 scale: 1.0,
@@ -507,6 +540,7 @@ pub fn resolve_navigation(
                 .unwrap_or(([0.0, 0.0], 1.0));
             Some(ResolvedNavigation {
                 target: target.clone(),
+                root: snapshot.root.clone(),
                 title: if folder.rel.is_empty() {
                     "Vault".into()
                 } else {
@@ -1931,6 +1965,7 @@ mod tests {
         let focused = |center: [f64; 2], scale: f64| GraphCamera {
             focus: Some(ResolvedNavigation {
                 target: NavigationTarget::new(NavigationKind::Folder, "Mapped"),
+                root: "/vault".into(),
                 title: "Mapped".into(),
                 center,
                 scale,
@@ -2031,6 +2066,109 @@ mod tests {
         assert!(has_circle(&circles, center, 5.0, crate::INK), "no ink focus mark at the centre in {circles:?}");
         let alpha_at = center + egui::vec2((alpha[0] - beta[0]) as f32, (alpha[1] - beta[1]) as f32);
         assert!(has_circle(&circles, alpha_at, 3.0, FAINT), "no faint Alpha mark at {alpha_at:?} in {circles:?}");
+    }
+
+    #[test]
+    fn camera_focus_follows_a_note_moved_in_a_new_snapshot() {
+        let before = two_note_view();
+        let after = view_of(
+            &["", "Research"],
+            vec![
+                scanned_text("Research/Alpha.md", "---\nx: 900\ny: -400\n---\n"),
+                scanned("Research/Beta.md"),
+            ],
+        );
+        let moved = world_of(&after, "Research/Alpha.md");
+        assert_ne!(moved, world_of(&before, "Research/Alpha.md"), "frontmatter must move Alpha");
+        let canvas = camera_canvas();
+
+        let mut camera = GraphCamera::default();
+        assert!(camera.navigate(&before, NavigationTarget::new(NavigationKind::Note, "Research/Alpha.md")));
+        // Drawn against the new snapshot without a refresh: still centred.
+        let markers = workspace_markers(&after, &camera, canvas);
+        let alpha = marker(&markers, NavigationKind::Note, "Research/Alpha.md");
+        assert!(alpha.focused);
+        assert_near(alpha.at, canvas.center(), 1e-3);
+        assert_eq!(markers.iter().filter(|marker| marker.focused).count(), 1);
+        let circles = painted_circles(&after, &camera);
+        assert!(has_circle(&circles, canvas.center(), 5.0, crate::INK), "no ink focus mark at the centre in {circles:?}");
+
+        camera.refresh(&after);
+        assert_eq!(camera.center(), moved);
+        assert_eq!(camera.world_to_screen(canvas, moved), canvas.center());
+    }
+
+    #[test]
+    fn camera_focus_follows_a_folder_centroid_that_shifts() {
+        let before = two_note_view();
+        let after = view_of(
+            &["", "Research"],
+            vec![
+                scanned("Research/Alpha.md"),
+                scanned("Research/Beta.md"),
+                scanned_text("Research/Gamma.md", "---\nx: 3000\ny: 2000\n---\n"),
+            ],
+        );
+        let canvas = camera_canvas();
+        let mut camera = GraphCamera::default();
+        assert!(camera.navigate(&before, NavigationTarget::new(NavigationKind::Folder, "Research")));
+        let stale = camera.center();
+
+        let markers = workspace_markers(&after, &camera, canvas);
+        let research = marker(&markers, NavigationKind::Folder, "Research");
+        assert!(research.focused);
+        assert_near(research.at, canvas.center(), 1e-3);
+
+        camera.refresh(&after);
+        assert_ne!(camera.center(), stale, "the centroid must move with Gamma");
+        assert_eq!(camera.center(), folder_world_centers(&after.snapshot.as_ref().unwrap().index)["Research"].0);
+    }
+
+    #[test]
+    fn camera_focus_clears_when_the_target_is_deleted() {
+        let before = two_note_view();
+        let after = view_of(&["", "Research"], vec![scanned("Research/Beta.md")]);
+        let canvas = camera_canvas();
+        let mut camera = GraphCamera::default();
+        assert!(camera.navigate(&before, NavigationTarget::new(NavigationKind::Note, "Research/Alpha.md")));
+
+        let markers = workspace_markers(&after, &camera, canvas);
+        assert!(markers.iter().all(|marker| !marker.focused), "{markers:?}");
+        let circles = painted_circles(&after, &camera);
+        assert!(circles.iter().all(|circle| circle.fill != crate::INK), "ink focus mark left in {circles:?}");
+        assert_eq!(camera.live(&after), GraphCamera::default());
+
+        camera.refresh(&after);
+        assert_eq!(camera.focus, None);
+        // A cleared focus stays cleared when the note comes back.
+        camera.refresh(&before);
+        assert_eq!(camera.focus, None);
+
+        // No snapshot at all resolves nothing either.
+        assert!(camera.navigate(&before, NavigationTarget::new(NavigationKind::Note, "Research/Alpha.md")));
+        camera.refresh(&VaultView {
+            status: VaultStatus::Loading,
+            snapshot: None,
+        });
+        assert_eq!(camera.focus, None);
+    }
+
+    #[test]
+    fn camera_focus_does_not_carry_into_another_vault_with_the_same_key() {
+        let before = two_note_view();
+        let mut other = two_note_view();
+        other.snapshot.as_mut().unwrap().root = "/other-vault".into();
+        let canvas = camera_canvas();
+        let mut camera = GraphCamera::default();
+        assert!(camera.navigate(&before, NavigationTarget::new(NavigationKind::Note, "Research/Alpha.md")));
+        assert_eq!(camera.focus.as_ref().unwrap().root, PathBuf::from("/vault"));
+
+        let markers = workspace_markers(&other, &camera, canvas);
+        assert!(markers.iter().all(|marker| !marker.focused), "{markers:?}");
+        camera.refresh(&other);
+        assert_eq!(camera, GraphCamera::default());
+        assert_eq!(camera.zoom(), 1.0);
+        assert_eq!(camera.center(), [0.0, 0.0]);
     }
 
     fn tool_actions() -> Vec<(PaletteAction, Destination)> {
@@ -2507,6 +2645,8 @@ pub fn workspace_overlay_rects(
 }
 
 pub fn workspace(ui: &mut egui::Ui, view: &VaultView, camera: &GraphCamera) {
+    // Markers, centre and title all read the focus as it resolves in `view`.
+    let camera = &camera.live(view);
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(PAPER))
         .show(ui, |ui| {
