@@ -44,7 +44,7 @@ Defaults chosen for open questions: `.context/HUMAN-QUESTIONS.md`.
 - [ ] **CANV-06**: Connections are drawn as curves from the source line to the target card, with the description shown as a label; user can edit a description and remove a connection (link syntax removed, text kept)
 - [ ] **CANV-07**: Each top-level folder occupies its own region of the world, placed deterministically from a stable hash of its vault-relative path; user can move a folder region (stored as `world-x/world-y` in `Folder/Folder.md`)
 - [ ] **CANV-08**: Subfolders render inside their parent as smaller graphs in an empty spot; zooming into one fills the screen with it as a full canvas, with no visible float jitter at any nesting depth
-- [x] **CANV-09**: User can undo and redo canvas edits (create, move, resize, connect, edit description, remove)
+- [ ] **CANV-09**: User can undo and redo canvas edits (create, move, resize, connect, edit description, remove)
 
 ### Research (RSRCH)
 
@@ -117,7 +117,7 @@ Filled by roadmap creation (2026-10-21). Each requirement maps to exactly one ph
 | CANV-06 | Phase 3 | Pending |
 | CANV-07 | Phase 3 | Pending |
 | CANV-08 | Phase 3 | Pending |
-| CANV-09 | Phase 3 | Complete |
+| CANV-09 | Phase 3 | Pending |
 | RSRCH-01 | Phase 4 | Pending |
 | RSRCH-02 | Phase 4 | Pending |
 | RSRCH-03 | Phase 4 | Pending |
