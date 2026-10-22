@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 current_phase: 3
 current_phase_name: Canvas & graph editing
-current_plan: 2
+current_plan: 3
 status: executing
-stopped_at: Completed 03-01-PLAN.md
-last_updated: "2026-10-22T22:05:18.414Z"
+stopped_at: Completed 03-02-PLAN.md
+last_updated: "2026-10-22T22:20:01.670Z"
 last_activity: 2026-10-22
-last_activity_desc: 03-01 complete (per-folder f64 frames, world-scale precision, nested fixture); next is 03-02
-state_head: 26ac5c0ee41806be6ea04a770cdc90b2d3fb975c
+last_activity_desc: 03-02 complete (space module: f64 camera, re-parent hysteresis, fly-to, one visible list and pick); next is 03-03
+state_head: 19764269aacbbc306703a323d5a212bdc7cd7b59
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 18
-  completed_plans: 11
-  percent: 0
+  completed_plans: 12
+  percent: 67
 ---
 
 # Project State
@@ -29,12 +29,12 @@ See: .planning/PROJECT.md (updated 2026-10-21)
 ## Current Position
 
 Phase: 3 (Canvas & graph editing) — EXECUTING
-Current Plan: 2
+Current Plan: 3
 Total Plans in Phase: 8
 Status: Ready to execute
-Last activity: 2026-10-22 — 03-01 complete (per-folder f64 frames, world-scale precision, nested fixture); next is 03-02
+Last activity: 2026-10-22 — 03-02 complete (space module: f64 camera, re-parent hysteresis, fly-to, one visible list and pick); next is 03-03
 
-Progress: [██████░░░░] 61% of planned plans (11/18); Phase 3: 1/8
+Progress: [███████░░░] 67% of planned plans (12/18); Phase 3: 2/8
 
 ## Performance Metrics
 
@@ -71,6 +71,7 @@ Progress: [██████░░░░] 61% of planned plans (11/18); Phase 3
 | Phase 02 P04 | 8min | 2 tasks | 4 files |
 | Phase 02 P05 | 5min | 2 tasks | 1 files |
 | Phase 03 P01 | 6min | 2 tasks | 16 files |
+| Phase 03 P02 | 12min | 3 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -108,6 +109,8 @@ Recent decisions affecting current work:
 - [Phase 3]: 03-01: Folder.md world-x/world-y are the folder origin in parent-local units; world-scale is scale relative to parent (default 1 top-level, 0.25 per level); one-way door, HUMAN-QUESTIONS #23
 - [Phase 3]: 03-01: world-scale is written with up to 6 decimals (format_key_num); other layout keys keep 1
 - [Phase 3]: 03-01: unpositioned top-level folders take a 16x16 lattice cell of 6000 units by salted FNV-1a path hash (centre cell reserved); subfolders take an 8x4 slot band starting 2000 below the parent origin; stored level scales clamp to [0.01, 4]
+- [Phase 3]: 03-02: REACH_FILL 0.7 enters a child at MAX_ZOOM that cannot reach ENTER_FILL 0.85 (kept above EXIT_FILL 0.55); HUMAN-QUESTIONS #24
+- [Phase 3]: 03-02: camera round trip is asserted at 1e-9 on the f64 screen_delta/from_delta path; f32 Pos2 loss is the final cast only (<= 5.1e-4 px)
 
 ### Pending Todos
 
@@ -136,6 +139,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-22T22:05:18.395Z
-Stopped at: Completed 03-01-PLAN.md
+Last session: 2026-10-22T22:20:01.653Z
+Stopped at: Completed 03-02-PLAN.md
 Resume file: None
