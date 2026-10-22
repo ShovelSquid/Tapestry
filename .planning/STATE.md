@@ -124,6 +124,12 @@ Items acknowledged and deferred at milestone close, most recent first:
 |----------|------|--------|-------------|-----------|
 | *(none)* | | | | |
 
+## Deferred Verification
+
+| Phase | State | Resume |
+|-------|-------|--------|
+| 2 | verification_deferred_human | /gsd-verify-work 2 (human checks: .context/HUMAN-QUESTIONS.md #13-#21) |
+
 ## Session Continuity
 
 Last session: 2026-10-22T17:03:40.915Z

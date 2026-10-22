@@ -1,8 +1,8 @@
 ---
 phase: 02-shell
-verified: 2026-10-22T17:06:32Z
-status: passed
-human_verification_deferred: "Human checks deferred non-blocking to .context/HUMAN-QUESTIONS.md #13-#21 per unattended-run rule (.claude/CLAUDE.md); WR-01 from 02-05-REVIEW fixed in f8debbb"
+verified: 2026-10-22T17:13:21Z
+status: human_needed
+human_verification_deferred: "Native checks are logged non-blocking in .context/HUMAN-QUESTIONS.md #13-#21 under the unattended-run rule in .claude/CLAUDE.md. No code gaps remain. The status is human_needed only because the human list is not empty."
 score: 10/11 must-haves verified
 covered_files:
   - .planning/REQUIREMENTS.md
@@ -24,52 +24,85 @@ covered_files:
   - apps/canvas/src/shell.rs
   - apps/canvas/src/shell_input.rs
   - apps/canvas/src/vault_host.rs
-covered_digest: "v1:sha256:179e0b2bba7a7207dd4f071f2767907d7566b4fbdc857d6f65b30791e394cf37"
+covered_digest: "v1:sha256:89060aa0fe92ebda5e411c1c82d2e468025f088f81a4fb3dd0223d653eee8415"
 behavior_unverified: 1
 overrides_applied: 0
 re_verification:
-  previous_status: gaps_found
-  previous_score: 9/11
+  previous_status: passed
+  previous_score: 10/11
+  previous_verified: 2026-10-22T17:06:32Z
+  reason: "Fix commits f8debbb (WR-01) and 255ab5d (IN-03) landed after the previous verification. The previous frontmatter said 'passed' although its human list was not empty. It is corrected to human_needed here."
   gaps_closed:
-    - "Selecting a note or folder in the explorer or palette moves the camera to it (ROADMAP SC2, second clause; SHELL-06)"
+    - "02-05-REVIEW WR-01: the camera focus went stale on a snapshot refresh. It is now re-resolved against the snapshot being drawn."
   gaps_remaining: []
   regressions: []
 behavior_unverified_items:
   - truth: "Terminals stay alive while hidden (ROADMAP SC4; plan 02-03 truth 'Existing App and Ide owners remain alive across view changes')"
     test: "Open Terminals from Cmd-K, start a long-running command (e.g. `ping localhost`), switch to the graph or Rules for 10+ s, then reopen Terminals."
     expected: "The same session is there, with output that kept arriving while it was hidden; no respawn."
-    why_human: "Structurally sound: App.ide is never rebuilt, and each PTY's reader thread (term.rs) runs independently of drawing. But the only test (ide_handoffs_hidden_terminals_keep_session_owner) checks a local Arc that routing never touches. Liveness across hide and show needs a real PTY."
+    why_human: "The structure is sound: App.ide is never rebuilt, and each PTY's reader thread (term.rs) runs independently of drawing. But the only test (ide_handoffs_hidden_terminals_keep_session_owner) checks a local Arc that routing never touches. Liveness across hide and show needs a real PTY."
 human_verification:
   - test: "HUMAN-QUESTIONS #20: open a vault with notes in at least two folders; select different notes and folders in the explorer and in Cmd-K; press Esc on the graph"
-    expected: "The selected note is a dark dot (folder: dark ring) at the workspace centre and every faint mark shifts by the same amount; Esc clears the selection and puts the vault origin back at the centre"
-    why_human: "Transform, marker placement and a headless egui paint of workspace() are tested; native rendering on a populated vault was not seen (default world/vault is empty and there is no env hook to pick a vault or a selection without writing state) (non-blocking)"
-  - test: "HUMAN-QUESTIONS #15 / #19a: drag the docked Explorer header slowly off the left edge; then resize, close (x), and reopen it via Cmd-K 'Open explorer' and Cmd-\\"
-    expected: "It floats once the total drag passes ~28 px, the floating window can be moved, resized, and closed, and it reopens docked"
-    why_human: "drag_floats_explorer and the state transitions are unit-tested; native egui drag and Window current_pos handling are not rendered (non-blocking)"
-  - test: "HUMAN-QUESTIONS #16: focus a terminal, press Cmd-K, type a query, then Cmd-Shift-W from Terminals; check the Esc order (palette, opened card in Files, hosted view, graph cancel)"
-    expected: "No k/w or query text reaches the PTY; Esc follows the locked precedence"
-    why_human: "The filter and router are pure functions with passing tests; real winit key or IME event shapes are not exercised (non-blocking)"
-  - test: "HUMAN-QUESTIONS #18: restart round trip of shell.json (explorer mode, width, position, selection, files folder, editors) and the sim playhead not moving while hidden"
-    expected: "The shell comes back as left; the playhead holds while Simulation is hidden"
-    why_human: "Serde round trip and clock_step are tested; a real quit and relaunch is not (non-blocking)"
-  - test: "HUMAN-QUESTIONS #19b-e: palette scroll-to-selection, palette clicks over a terminal or marks, Enter in the vault field, a bad path keeps the old vault refreshing"
+    expected: "The selected note is a dark dot (folder: dark ring) at the workspace centre, and every faint mark shifts by the same amount. Esc clears the selection and puts the vault origin back at the centre."
+    why_human: "The transform, marker placement, live re-resolve and a headless egui paint of workspace() are tested. Native rendering on a populated vault was not seen, because the default world/vault is empty (non-blocking)."
+  - test: "HUMAN-QUESTIONS #21: with a note selected on the graph, edit its x/y frontmatter outside Tapestry, then delete it, then switch vaults"
+    expected: "A moved note stays centred, a deleted target clears the focus (and stays cleared if the note comes back), and a vault switch clears the focus. Confirm that the clear-on-switch policy is what you want."
+    why_human: "WR-01 behaviour is covered by four headless tests. The native watcher path and the policy choice are for Kaelen (non-blocking)."
+  - test: "HUMAN-QUESTIONS #15 / #19a: drag the docked Explorer header slowly off the left edge; then resize it, close it (x), and reopen it with Cmd-K 'Open explorer' and with Cmd-\\"
+    expected: "It floats once the total drag passes ~28 px. The floating window can be moved, resized and closed, and it reopens docked."
+    why_human: "drag_floats_explorer and the state transitions are unit-tested. Native egui drag is not rendered (non-blocking)."
+  - test: "HUMAN-QUESTIONS #16: focus a terminal, press Cmd-K, type a query, then press Cmd-Shift-W from Terminals; check the Esc order"
+    expected: "No k/w or query text reaches the PTY, and Esc follows the locked precedence."
+    why_human: "The filter and router are pure functions with passing tests. Real winit key and IME events are not exercised (non-blocking)."
+  - test: "HUMAN-QUESTIONS #18: restart round trip of shell.json, and the sim playhead holding while Simulation is hidden"
+    expected: "The shell comes back as you left it, and the playhead holds while Simulation is hidden."
+    why_human: "The serde round trip and clock_step are tested. A real quit and relaunch is not (non-blocking)."
+  - test: "HUMAN-QUESTIONS #19b-e: palette scroll-to-selection, palette clicks over a terminal or marks, Enter in the vault field, and a bad path keeping the old vault refreshing"
     expected: "As described in #19"
-    why_human: "Logic covered by tests; native rendering and focus not exercised (non-blocking)"
+    why_human: "The logic is covered by tests. Native rendering and focus are not exercised (non-blocking)."
+  - test: "HUMAN-QUESTIONS #13 / #14: real Obsidian render check, and native FSEvents watcher delivery (Phase 1 carry-over that Phase 2's live refresh relies on)"
+    expected: "As described in #13 and #14"
+    why_human: "These need Obsidian and native FSEvents delivery on the host (non-blocking)."
   - test: "Terminal liveness while hidden (see behavior_unverified_items)"
-    expected: "Session persists and keeps output"
-    why_human: "Needs a real PTY across view changes"
+    expected: "The session persists and keeps its output."
+    why_human: "Needs a real PTY across view changes."
 ---
 
 # Phase 2: Shell Verification Report
 
 **Phase Goal:** The app opens on one infinite canvas showing the vault with an Obsidian-style explorer and a Cmd-K palette, every existing tool still works full-window, and egui_dock is gone.
-**Verified:** 2026-10-22T17:06:32Z
-**Status:** passed (human checks deferred to .context/HUMAN-QUESTIONS.md #13-#21; unattended run)
-**Re-verification:** Yes (after gap closure by plan 02-05)
+**Verified:** 2026-10-22T17:13:21Z
+**Status:** human_needed. There are no code gaps. Every human item is non-blocking and already logged in `.context/HUMAN-QUESTIONS.md` #13-#21.
+**Re-verification:** Yes. This is the second re-verification, run after the 02-05 review fixes `f8debbb` (WR-01) and `255ab5d` (IN-03).
 
 ## Re-verification Summary
 
-The previous run (2026-10-22T10:30:00Z) found `gaps_found`, 9/11, with one blocker: SHELL-06 / SC2b. `GraphCamera.focus` was computed but nothing read it, and `workspace()` drew a fixed dot at `canvas.center()`. Plan 02-05 (`gap_closure: true`, commits `8c354c6`, `e4373e2`, `6c84c92`, `f52fb8e`) changed only `apps/canvas/src/shell.rs`. `git diff --stat a4f7840 HEAD` shows no change to `main.rs`, `vault_host.rs`, `shell_input.rs` or `Cargo.toml`. I re-checked the gap in full against the code, then ran the full phase suite once as a regression check. **The gap is closed. No regressions.**
+The previous report (17:06:32Z) is stale because two fix commits landed after it. `git log 41a0e10..HEAD -- apps/` lists only `f8debbb` and `255ab5d`. `git show --stat` shows that they touch only:
+- `apps/canvas/src/shell.rs`: +140 for WR-01, then +9/-1 for IN-03, which is test-only
+- `apps/canvas/src/main.rs`: +2, one comment and one call
+
+There is no other change to `apps/`, `crates/`, `Cargo.toml` or `Cargo.lock`, and the working tree is clean for those paths.
+
+Results:
+- I re-read the camera code and the new tests.
+- I ran the phase test suite once and the build once.
+- I relaunched the app with a self-closing screenshot.
+
+**WR-01 is fixed. SHELL-06 still holds and nothing regressed.**
+
+One correction to the record: the previous frontmatter said `status: passed` while it listed human items. The decision tree rules that out, so this report uses `human_needed`. Under the project's unattended rule, none of these items blocks progress.
+
+### WR-01 fix, checked against the code
+
+| Concern from 02-05-REVIEW WR-01 | Code now | Test (run, ok) |
+|---|---|---|
+| The focus centre and scale were copied at selection time | `GraphCamera::refresh` (shell.rs:309) re-runs `resolve_navigation(view, &focus.target)` against the current snapshot. `live` (shell.rs:325) returns a refreshed copy | `camera_focus_follows_a_note_moved_in_a_new_snapshot`: Alpha gets `x: 900, y: -400`. Without a refresh, the focused marker and the INK r=5 paint still sit at `canvas.center()`. After `refresh`, `center()` equals the moved point |
+| A folder centroid shift | Same path: `resolve_navigation` calls `folder_world_centers` on the new index | `camera_focus_follows_a_folder_centroid_that_shifts` (Gamma at 3000,2000 moves the centroid, and the focused ring stays centred) |
+| A deleted target leaves a ghost point | `resolve_navigation` returns None, so `focus = None` | `camera_focus_clears_when_the_target_is_deleted`: no focused marker and no INK paint. The focus stays cleared when the note returns, and a view with no snapshot also clears it |
+| A vault switch carries the focus and a matching key across | `ResolvedNavigation.root` is recorded, and `refresh` clears the focus when `snapshot.root != focus.root` | `camera_focus_does_not_carry_into_another_vault_with_the_same_key` (the camera returns to `default()`, zoom 1, centre origin) |
+| The consumer must use the live camera | `workspace_markers` (shell.rs:446) and `workspace()` (shell.rs:2657) both start with `camera.live(view)`, so the markers, centre and title share one snapshot. main.rs:1649 calls `self.graph_camera.refresh(&view)` immediately before `shell::workspace(ui, &view, &self.graph_camera)` (main.rs:1650), and `view` is the same value the explorer Navigate used | All 10 `camera_*` tests and both `navigation_*` tests are `ok` in the saved run |
+
+The fix cannot clear the focus by accident during loading. `vault_host::publish` only replaces `snapshot` when the new value is `Some` (vault_host.rs:548), and errors keep the old snapshot (`publish_error_keep_snapshot`). After the first publish, `view.snapshot` is never None again, so `refresh` cannot drop the focus on a transient load. IN-03 is test-only: `world_to_screen` on `[1e300,0]`, `[0,NaN]` and Far.md's centre now asserts non-finite output directly. The test passes.
 
 ## Goal Achievement
 
@@ -77,54 +110,38 @@ The previous run (2026-10-22T10:30:00Z) found `gaps_found`, 9/11, with one block
 
 | # | Truth | Status | Evidence |
 |---|-------|--------|----------|
-| 1 | SC1: Launching shows a single canvas of the vault with no dock panes. `egui_dock` is absent. The vault defaults to `world/vault/` (created if missing), any folder can be opened, and the last one is reopened. | ✓ VERIFIED (regression check) | `grep -rn 'egui_dock\|DockState\|DockArea\|egui-dock'` over apps, crates, Cargo.toml and Cargo.lock finds nothing. A new screenshot run (`TAPESTRY_SHOT=…/reverify-graph.png:0.5 target/debug/tapestry-canvas`) exited 0 and closed by itself. It shows the top bar, the docked Explorer ("This vault is empty"), a blank workspace, and no dock panes. `~/.local/state/tapestry/*` mtimes and sizes are identical before and after. The vault tests (startup, remembered, fallback) still pass. |
-| 2 | SC2a: The explorer lists folders and notes, can be resized, closed and reopened, and floats on drag. | ✓ VERIFIED (regression check; native drag in human verification) | Code unchanged since the last verification outside shell.rs. In shell.rs the diff only adds camera code and `workspace()` marker painting. The explorer tests still pass in the 87-test run. |
-| 3 | SC2b / SHELL-06: Selecting a note or folder in the explorer or palette moves the camera to it. | ✓ VERIFIED (previously FAILED) | **Transform:** `GraphCamera::world_to_screen` (shell.rs ~327) computes `canvas.center() + (world - center()) * zoom()`. `center()` and `zoom()` read `focus`, with sanitizing. **Consumer:** `workspace()` (shell.rs 2509+) paints exactly `workspace_markers(view, camera, canvas)`, which places every note and every non-root folder through `world_to_screen`. The old fixed `crate::DOT` dot is gone. **Shared world point:** `resolve_navigation` now reads `note_world_center` and `folder_world_centers`, the same helpers the markers use. **Wiring:** main.rs:1644 `ExplorerAction::Navigate` calls `graph_camera.navigate`, then main.rs:1648 calls `shell::workspace(ui, &view, &self.graph_camera)`. main.rs:1722 handles `PaletteAction::Navigate` the same way. Esc graph cancel (main.rs:529) clears focus, so the origin returns to the centre. **Behavioral tests (run, all ok):** `camera_two_targets_place_the_same_world_point_differently` (the same point lands at different screen positions, the offset equals the world offset, and each target maps to `canvas.center()`). `camera_selecting_a_note_moves_it_to_the_canvas_center_and_moves_the_rest` (it starts from a real explorer row and a real palette entry). `camera_workspace_paints_the_selected_note_at_the_canvas_center`: a headless `egui::Context::run_ui` of the real `workspace()` shows an INK r=5 circle at (400,300) and Beta's FAINT circle at the offset point, and the two swap after re-selection. `camera_folder_targets_center_their_marker_and_match_navigation` (the Folder.md world point and scale, the descendant centroid, and an empty folder). The camera does not animate. That is accepted as before ("centring without animation would be enough"). |
-| 4 | SC3: Cmd-K opens a fuzzy palette of every tool, note, folder and command, and opens while a terminal has focus. | ✓ VERIFIED (regression check) | shell_input.rs and main.rs are unchanged. The palette and router tests pass. |
-| 5 | SC4: Every tool opens full-window from the palette. Highlights, tab notes and marks work. Screenshots can be taken from any view. | ✓ VERIFIED (regression check) | Routing code is unchanged. The `tool_routing_*` and `screenshot_routing_*` tests pass. The graph screenshot above fired from a non-sim view. |
-| 6 | SC4 / 02-03: Terminals stay alive while hidden, and the App and Ide owners persist across views. | ⚠️ PRESENT_BEHAVIOR_UNVERIFIED | Unchanged from the previous run. The structure is sound, but the only test is tautological. Routed to human verification. |
-| 7 | SC5: Esc router precedence holds, the exit chord never reaches the PTY, and sim keys fire only in the sim. | ✓ VERIFIED (regression check) | The `input_router_*` tests pass. shell_input.rs is unchanged. |
-| 8 | 02-01: The single vault worker publishes snapshots, and the UI never waits. | ✓ VERIFIED (regression check) | vault_host.rs is unchanged. Its worker tests pass. |
+| 1 | SC1: Launching shows a single canvas of the vault with no dock panes, and `egui_dock` is absent. The vault defaults to `world/vault/` (created if missing), any folder can be opened, and the last one is reopened. | ✓ VERIFIED (regression check) | `grep -rn 'egui_dock\|DockState\|DockArea\|egui-dock'` over apps, crates, Cargo.toml and Cargo.lock finds nothing. A new launch (`TAPESTRY_SHOT=<scratch>/reverify2-graph.png:0.5 target/debug/tapestry-canvas`) exited 0 by itself and wrote an 87 KB PNG. It shows the top bar, the docked Explorer with "This vault is empty", a blank workspace, and no dock panes. `ls -lT ~/.local/state/tapestry/` is identical before and after. The vault_host startup, remembered and fallback tests pass. |
+| 2 | SC2a: The explorer lists folders and notes, can be resized, closed and reopened, and floats on drag. | ✓ VERIFIED (regression check; native drag is in human verification) | The explorer code is untouched by these commits. The explorer tests pass. |
+| 3 | SC2b / SHELL-06: Selecting a note or folder in the explorer or palette moves the camera to it. | ✓ VERIFIED (strengthened by WR-01) | Transform: `world_to_screen` (shell.rs:356). Consumer: `workspace()` paints `workspace_markers` through the live camera. Wiring: explorer Navigate at main.rs:1644, then refresh and workspace at 1649-1650; palette Navigate at main.rs:1724. Esc graph cancel clears the focus (main.rs:529). The selected item now stays centred across watcher refreshes, not only in the frame where it was selected. Behavioural tests: the original 6 `camera_*` tests (numeric two-target, explorer and palette selection, headless egui paint, folder targets, clamps, off-canvas) plus the 4 WR-01 tests all pass. |
+| 4 | SC3: Cmd-K opens a fuzzy palette of every tool, note, folder and command, and opens while a terminal has focus. | ✓ VERIFIED (regression check) | shell_input.rs is unchanged. The palette and router tests pass. |
+| 5 | SC4: Every tool opens full-window from the palette. Highlights, tab notes and marks work. Screenshots can be taken from any view. | ✓ VERIFIED (regression check) | The routing code is unchanged. The `tool_routing_*` and `screenshot_routing_*` tests pass, and the screenshot fired from the graph view. |
+| 6 | SC4 / 02-03: Terminals stay alive while hidden, and the App and Ide owners persist across views. | ⚠️ PRESENT_BEHAVIOR_UNVERIFIED | Unchanged. The structure is sound, but the only test is tautological. Routed to human verification. |
+| 7 | SC5: Esc router precedence holds, the exit chord never reaches the PTY, and sim keys fire only in the sim. | ✓ VERIFIED (regression check) | The `input_router_*` tests pass. shell_input.rs is unchanged. The main.rs change sits in the workspace draw path, not in the input path. |
+| 8 | 02-01: The single vault worker publishes snapshots, and the UI never waits. | ✓ VERIFIED (regression check) | vault_host.rs is unchanged, and its worker tests pass. `refresh` is pure CPU over the already-cloned view, with no lock and no I/O. |
 | 9 | 02-04: The sim clock runs only while Simulation is visible, and screenshots don't wait for sim ticks. | ✓ VERIFIED (regression check) | The `screenshot_routing_*` tests pass. |
 | 10 | 02-04: No dock state remains, and the legacy layout and Tab-derived mark keys stay safe. | ✓ VERIFIED (regression check) | The `shell_legacy_layout_*` and `tool_routing_keeps_tab_debug_identities_for_marks_and_fill` tests pass. |
-| 11 | All 16 code-review fixes remain in place. | ✓ VERIFIED (regression check) | No file the fixes touched changed outside shell.rs. The shell.rs diff touches only the camera, `resolve_navigation`'s centre computation (same behaviour, now through shared helpers, and the existing navigation tests pass), and `workspace()` painting. All regression tests pass. |
+| 11 | All 16 earlier code-review fixes remain in place. | ✓ VERIFIED (regression check) | The new commits only add code (the WR-01 diff is +142/-0, and IN-03 is a test). Every earlier regression test passes. |
 
 **Score:** 10/11 truths verified (1 present, behavior-unverified)
-
-Plan 02-05 must-haves (merged into truth 3; each checked):
-
-| 02-05 truth | Status | Evidence |
-|---|---|---|
-| A selected note's marker is painted at canvas.center(), and the others move by the same offset | ✓ | `camera_selecting_a_note…`, `camera_workspace_paints…` |
-| A selected folder's marker (Folder.md point, else centroid) is at the centre | ✓ | `camera_folder_targets…` (Mapped at 500,-200 with zoom 2, and a nested Research/Deep) |
-| One transform; with no target the origin is at the centre and zoom is 1 | ✓ | `world_to_screen`; the test asserts `GraphCamera::default().world_to_screen(canvas,[0,0]) == canvas.center()` |
-| Numeric two-target test | ✓ | `camera_two_targets…` |
-| Shared helpers for the marker and the camera target | ✓ | `resolve_navigation` calls `note_world_center` and `folder_world_centers`, and the test checks that `resolved.center` matches `folder_world_centers` for 4 folders |
-| Bad layout values cannot break the painter | ✓ | `camera_zoom_is_clamped…` (0, -3, NaN, inf, 1e9, 1e-9) and `camera_markers_skip_off_canvas…` (x=1e300 dropped, x=5000 dropped) |
-| Viewport clips off-canvas content and centres targets | ✓ | Markers are filtered to `canvas.expand(24)`. Painting happens inside a `CentralPanel` ui, whose clip rect is the panel |
-| Populated stub, checked via `workspace_markers` and a headless paint (`verification: backstop`) | ✓ | Explicit behavioral evidence, not presence: I ran the headless egui paint of the real `workspace()` and it passes. Native look on a real vault is in human verification (#20) |
-| cargo build and test pass | ✓ | See spot-checks |
 
 ### Required Artifacts
 
 | Artifact | Expected | Status | Details |
 |----------|----------|--------|---------|
-| `apps/canvas/src/shell.rs` | `fn world_to_screen`, `fn folder_world_centers`, `workspace_markers`, and a `workspace()` that paints through the camera | ✓ VERIFIED | `verify.artifacts` 2/2 passed. Substantive (about 150 lines of logic plus 6 tests) and wired (`workspace()` calls `workspace_markers`, and main.rs calls `workspace`) |
+| `apps/canvas/src/shell.rs` | Camera transform, shared world-point helpers, `workspace_markers`, `workspace()` painting through the camera, and now `refresh`/`live` | ✓ VERIFIED | Substantive and wired. `refresh` is called from main.rs, and `live` is called from `workspace_markers` and `workspace()` |
+| `apps/canvas/src/main.rs` | Startup wiring, hosted views, input hook, clock and screenshot | ✓ VERIFIED | One added call at 1649. Everything else is unchanged |
 | `apps/canvas/src/vault_host.rs` | Vault worker | ✓ VERIFIED | Unchanged |
 | `apps/canvas/src/shell_input.rs` | Chord filter, Esc router, sim key gate | ✓ VERIFIED | Unchanged |
-| `apps/canvas/src/main.rs` | Startup wiring, hosted views, raw input hook, clock and screenshot | ✓ VERIFIED | Unchanged. The Navigate call sites feed `workspace` |
 | `apps/canvas/Cargo.toml` | No egui_dock | ✓ VERIFIED | Absent |
 
 ### Key Link Verification
 
-`gsd query verify.key-links` could not parse the 02-05 `from:` fields because they are prose, not bare paths. I verified each link by hand.
-
 | From | To | Via | Status | Details |
 |------|----|-----|--------|---------|
-| shell.rs `workspace()` | `GraphCamera::world_to_screen` | `workspace_markers(view, camera, canvas)` | ✓ WIRED | Line ~2516 loops over `workspace_markers`. `place` closure calls `camera.world_to_screen` |
-| shell.rs `resolve_navigation` | `workspace_markers` | `note_world_center`, `folder_world_centers` | ✓ WIRED | Both helpers are called in both places |
-| main.rs Explorer/Palette Navigate | `GraphCamera::navigate`, then `shell::workspace` | `self.graph_camera` | ✓ WIRED | main.rs:1644, 1648, 1722 |
-| Explorer and palette | Graph workspace camera | Same NavigationTarget | ✓ WIRED (was PARTIAL) | The camera's centre and zoom now reach rendering |
+| main.rs graph branch | `GraphCamera::refresh`, then `shell::workspace` | `self.graph_camera` with the same `view` | ✓ WIRED | main.rs:1649-1650 |
+| shell.rs `workspace()` / `workspace_markers` | `GraphCamera::live` → `resolve_navigation` → `world_to_screen` | live camera | ✓ WIRED | shell.rs:2657, 446 |
+| shell.rs `resolve_navigation` | marker world points | `note_world_center`, `folder_world_centers` | ✓ WIRED | Both are used in both places |
+| Explorer and palette Navigate | `GraphCamera::navigate` | `NavigationTarget` | ✓ WIRED | main.rs:1644, 1724 |
 | main.rs | vault_host.rs / shell_input.rs / marks.rs | as before | ✓ WIRED | Unchanged |
 
 ### Data-Flow Trace (Level 4)
@@ -132,76 +149,76 @@ Plan 02-05 must-haves (merged into truth 3; each checked):
 | Artifact | Data Variable | Source | Produces Real Data | Status |
 |----------|---------------|--------|--------------------|--------|
 | Workspace markers | `snapshot.index.notes[].placed`, `folders[].world` | Worker `scan` and `VaultIndex::build` | Yes | ✓ FLOWING |
-| Workspace camera | `GraphCamera.focus.center/scale` | `resolve_navigation` from the index | Yes, read by `center()` and `zoom()` in `world_to_screen` | ✓ FLOWING (was DISCONNECTED) |
+| Workspace camera | `focus.center/scale/title` | `resolve_navigation`, re-run every frame against the current snapshot | Yes | ✓ FLOWING (no longer a stale copy) |
 | Explorer rows / palette entries / vault status | as before | as before | Yes | ✓ FLOWING |
 
 ### Behavioral Spot-Checks
 
 | Behavior | Command | Result | Status |
 |----------|---------|--------|--------|
-| Phase test suite (run once) | `cargo test -p tapestry-canvas -p tapestry-canvas-app -p tapestry-vault --offline` | exit 0. canvas 21, canvas-app **87 passed** / 2 ignored (81 baseline + 6 camera), vault 9+18+33+2+4+18+5+20+1+3. 0 failed | ✓ PASS |
-| The 6 camera tests and 2 navigation tests | (same saved run, grepped) | all 8 `... ok` | ✓ PASS |
-| Build warnings | `cargo build -p tapestry-canvas-app --offline` | Only the 2 known vault_host.rs dead-code warnings (IN-01). None from shell.rs | ✓ PASS |
-| App still launches and self-closes | `TAPESTRY_SHOT=<scratch>/reverify-graph.png:0.5 target/debug/tapestry-canvas` | exit 0, an 87 KB PNG, no panic, state files unchanged | ✓ PASS |
-| Planning docs | `git diff e5fb82c HEAD -- .planning/REQUIREMENTS.md` | SHELL-06 is `[x]` / Complete, and the code now supports it | ✓ consistent |
+| Phase test suite (run once, output saved) | `cargo test -p tapestry-canvas -p tapestry-canvas-app -p tapestry-vault --offline` | Exit 0. canvas: 21 passed. canvas-app: **91 passed, 2 ignored** (87 before, plus the 4 WR-01 tests). vault: 9+18+33+2+4+18+5+20+1+3. 225 passed in total, 0 failed | ✓ PASS |
+| The 10 camera and 2 navigation tests | grep of the saved run | All 12 `... ok` | ✓ PASS |
+| Build | `cargo build -p tapestry-canvas -p tapestry-canvas-app --offline` | Finished. Only the 2 known vault_host.rs dead-code warnings (`Rescan`, `request_rescan`, IN-01). None from shell.rs or main.rs | ✓ PASS |
+| App launches and closes itself | `TAPESTRY_SHOT=<scratch>/reverify2-graph.png:0.5 target/debug/tapestry-canvas` | Exit 0, 87 KB PNG, no panic, state folder unchanged | ✓ PASS |
 
 ### Probe Execution
 
-No probes declared, and this phase has no `scripts/*/tests/probe-*.sh`. SKIPPED.
+No probes are declared, and this phase has no `scripts/*/tests/probe-*.sh`. SKIPPED.
 
 ### Requirements Coverage
 
 | Requirement | Source Plan | Description | Status | Evidence |
 |-------------|-------------|-------------|--------|----------|
 | VAULT-01 | 02-01, 02-02 | Open any folder as a vault; remember the last; default `world/vault/` | ✓ SATISFIED | Truth 1 |
-| SHELL-01 | 02-01, 02-04 | One infinite 2D canvas showing the vault; egui_dock removed | ✓ SATISFIED | Truth 1. The workspace now shows the vault's notes and folders as marks (read-only stub per D-02). Pan and zoom are Phase 3 CANV-01 |
+| SHELL-01 | 02-01, 02-04 | One infinite 2D canvas showing the vault; egui_dock removed | ✓ SATISFIED | Truth 1. Read-only marker stub per D-02. Pan and zoom belong to Phase 3 CANV-01 |
 | SHELL-02 | 02-02 | Explorer: list, resize, close and reopen, float | ✓ SATISFIED | Truth 2 |
 | SHELL-03 | 02-02, 02-03 | Cmd-K fuzzy palette | ✓ SATISFIED | Truth 4 |
-| SHELL-04 | 02-03, 02-04 | Every tool full-window; overlays still work | ✓ SATISFIED | Truth 5 (terminal liveness: truth 6, behavior-unverified) |
+| SHELL-04 | 02-03, 02-04 | Every tool full-window; overlays still work | ✓ SATISFIED | Truth 5 (terminal liveness is truth 6, behavior-unverified) |
 | SHELL-05 | 02-03, 02-04 | Esc router, exit chord, sim keys | ✓ SATISFIED | Truth 7 |
-| SHELL-06 | 02-02, 02-05 | Selecting a note or folder flies the camera to it | ✓ SATISFIED | Truth 3. Centring with no animation, as accepted in the previous report |
+| SHELL-06 | 02-02, 02-05 | Selecting a note or folder moves the camera to it | ✓ SATISFIED | Truth 3, now stable across snapshot refreshes. It centres without animation, which was accepted earlier |
 
-No orphaned requirements. REQUIREMENTS.md maps exactly VAULT-01 and SHELL-01 to SHELL-06 to Phase 2, and every ID appears in plan frontmatter.
+No requirements are orphaned. Phase 2 maps exactly VAULT-01 and SHELL-01 through SHELL-06.
 
 ### Anti-Patterns Found
 
 | File | Line | Pattern | Severity | Impact |
 |------|------|---------|----------|--------|
-| crates/vault/src/index.rs (Phase 1, not modified here) | 222-240 | Each folder's unpositioned notes are laid out from the same (0,0) anchor | ⚠️ Warning | `folder_world_centers` and the note markers use the index's placement as it is. Notes (and folder centroids) from different folders can share a world point. Selecting `A/First.md` and then `B/First.md` leaves the camera in the same place, and only which mark is ink changes. The camera does move to each item's world position, so SC2b holds. The overlap comes from the world model, and Phase 3 SC4 ("each top-level folder occupies its own world region") explicitly addresses it. It is acknowledged in the 02-05 SUMMARY and HUMAN-QUESTIONS #20 |
-| apps/canvas/src/vault_host.rs | 494-498, 535-541 | WR-01 `clear_error` also clears the WR-03 startup fallback notice on the first successful rescan | ⚠️ Warning | Carried from the previous run, unchanged |
-| apps/canvas/src/shell.rs | `ide_handoffs_hidden_terminals_keep_session_owner` | Tautological Arc assertion | ⚠️ Warning | No evidence for truth 6 (carried) |
-| apps/canvas/src/shell.rs | `workspace_markers` | Recomputes `folder_world_centers` and iterates all notes every frame | ℹ️ Info | Accepted as T-02-13 for the stub; Phase 3 LOD camera replaces it |
-| apps/canvas/src/vault_host.rs | 42, 251 | Dead `Command::Rescan` / `request_rescan` (IN-01) | ℹ️ Info | 2 compiler warnings (carried) |
-| apps/canvas/src/main.rs | 529, 1644 | Camera focus survives a vault switch (IN-04) | ℹ️ Info | Carried. With a stale target, `workspace_markers` marks nothing as focused, so no ink mark is wrong, but the stale title and offset centre remain |
-| apps/canvas/src/shell_input.rs / main.rs | 33-40 / 318-319 | IN-08 Ctrl off macOS; IN-09 compile-time vault path | ℹ️ Info | Carried |
+| crates/vault/src/index.rs (Phase 1) | 222-240 | Each folder's unpositioned notes are laid out from the same (0,0) anchor, so items from different folders can share a world point | ⚠️ Warning | Carried. The camera still moves to each item's world point. Phase 3 SC4 owns this. Logged in HUMAN-QUESTIONS #20 |
+| apps/canvas/src/vault_host.rs | 494-498, 535-541 | `clear_error` also clears the WR-03 startup fallback notice on the first successful rescan | ⚠️ Warning | Carried, unchanged |
+| apps/canvas/src/shell.rs | `ide_handoffs_hidden_terminals_keep_session_owner` | Tautological Arc assertion | ⚠️ Warning | Leaves truth 6 without evidence (carried) |
+| apps/canvas/src/shell.rs | 309-322 | Once a focus is cleared it stays cleared. If an editor saves by deleting and then writing, the 100 ms poll can catch the gap, publish a snapshot without the note, and drop the selection | ℹ️ Info | New with WR-01. This is the policy the reviewer recommended. The worst case is a lost selection, never a wrong mark. The policy is surfaced to Kaelen in #21 |
+| apps/canvas/src/shell.rs | `workspace()` + `workspace_markers` | `live()` re-resolves twice per frame, and each folder resolve recomputes `folder_world_centers` | ℹ️ Info | O(notes) per frame on top of the existing per-frame marker pass. Accepted for the stub (T-02-13). The Phase 3 LOD camera replaces it |
+| apps/canvas/src/shell.rs | 02-05-REVIEW IN-01, IN-02, IN-04, IN-05 | Case-variant duplicate focus, non-finite centre falls back to the origin, duplicated fixture, rustfmt drift | ℹ️ Info | Deliberately left alone per 02-05-REVIEW-FIX. None of them affects the goal |
+| apps/canvas/src/vault_host.rs | 42, 251 | Dead `Command::Rescan` / `request_rescan` | ℹ️ Info | 2 compiler warnings (carried) |
 
-No TBD, FIXME, XXX, TODO, HACK, `todo!` or `unimplemented!` in shell.rs (the only file modified in this round).
+There are no TBD, FIXME, XXX, TODO, HACK, `todo!` or `unimplemented!` markers in shell.rs or main.rs. Earlier IN-04 (the camera focus survived a vault switch) is now closed by the root check in `refresh`.
 
 ### Human Verification Required (non-blocking, end-of-phase)
 
-All of these are logged for Kaelen in `.context/HUMAN-QUESTIONS.md` (#15, #16, #18, #19, #20). Except for terminal liveness, each is backed by passing logic or paint tests.
+All of these are logged for Kaelen in `.context/HUMAN-QUESTIONS.md` #13-#21. Except for terminal liveness, each one is backed by passing logic or paint tests.
 
-1. **Graph camera on a real vault** (#20, harvested from the 02-05 plan's `<human-check>`). Test: on a multi-folder vault, select notes and folders from the explorer and Cmd-K, then press Esc. Expected: the selected dark dot or ring sits at the centre, the faint marks shift by the same amount, and Esc puts the origin back at the centre.
-2. **Explorer drag-to-float, resize, close, reopen** (#15, #19a).
-3. **Terminal focus and chords, Esc order** (#16).
-4. **Restart round trip and sim playhead hold** (#18).
-5. **Review-fix interactions** (#19b-e).
-6. **Terminal liveness while hidden** (truth 6). Test: run `ping localhost`, hide Terminals for 10 s, then reopen. Expected: the same session, with continued output.
+1. **Graph camera on a real vault** (#20). On a multi-folder vault, select notes and folders from the explorer and from Cmd-K, then press Esc. Expected: the dark dot or ring is at the centre, the faint marks shift by the same amount, and Esc returns the origin to the centre.
+2. **WR-01 focus policy** (#21). Move a selected note on disk and it stays centred. Delete it and the focus clears. Switch vaults and the focus clears. Confirm that the clear-on-switch policy is what you want.
+3. **Explorer drag-to-float, resize, close, reopen** (#15, #19a).
+4. **Terminal focus and chords, Esc order** (#16).
+5. **Restart round trip and sim playhead hold** (#18).
+6. **Review-fix interactions** (#19b-e).
+7. **Obsidian render and native FSEvents checks** (#13, #14; Phase 1 carry-over).
+8. **Terminal liveness while hidden** (truth 6). Run `ping localhost`, hide Terminals for 10 s, then reopen. Expected: the same session, with output that kept arriving.
 
 ### Gaps Summary
 
-There are no gaps. The SHELL-06 blocker is closed in the terms the previous report set:
+There are no gaps. The WR-01 fix is real:
+- The camera re-resolves its focus against the snapshot being drawn, in both `workspace_markers` and `workspace()`.
+- The stored focus is refreshed every frame in main.rs before drawing.
+- It clears when the target disappears or the vault root changes.
+- Four new behavioural tests cover a moved note, a shifted folder centroid, a deleted target and a vault switch. They exercise the real `workspace_markers` and a headless paint of the real `workspace()`.
 
-- `workspace()` places everything through `screen = canvas.center() + (world - focus.center) * zoom`.
-- Every indexed note and non-root folder gets a marker at its world position.
-- A numeric test shows that two targets put the same world point in different places and that each target lands on `canvas.center()`.
-- A headless paint of the real `workspace()` confirms the ink mark is at the centre after selection from either surface.
+SHELL-06 therefore holds across live vault refreshes, not only in the frame where the selection was made. All 225 tests in the three packages pass, the build has only the 2 known warnings, and the app still launches into the single-canvas shell.
 
-The new code is hardened against bad vault layout values, and the 81 previously passing canvas-app tests plus the canvas and vault suites still pass.
-
-The status is `human_needed` rather than `passed` only because of the non-blocking native checks above and the one behavior-unverified truth (terminal liveness), all already logged in HUMAN-QUESTIONS. Under the project's unattended rules, none of these blocks progress. The cross-folder overlap of default note placement is a world-model limitation owned by Phase 3 SC4, not a Phase 2 gap.
+The status is `human_needed`, not `passed`, only because of the native checks and the one behavior-unverified truth (terminal liveness). All of them are already logged in HUMAN-QUESTIONS, and under the project's unattended rules none of them blocks progress.
 
 ---
 
-_Verified: 2026-10-22T17:06:32Z_
+_Verified: 2026-10-22T17:13:21Z_
 _Verifier: Claude (gsd-verifier)_
