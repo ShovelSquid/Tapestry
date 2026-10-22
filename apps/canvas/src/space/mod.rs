@@ -42,13 +42,14 @@ use undo::{UndoEntry, UndoStack};
 
 /// Connection elements only (UI-SPEC accent).
 pub const LINK: Color32 = Color32::from_rgb(0x4a, 0x7f, 0xc1);
-/// Odd-depth folder frame fill; painted from 03-08.
-#[expect(dead_code, reason = "folder frames are painted from 03-08")]
+/// Odd-depth folder frame fill (frames from 03-08) and the conflict strip.
 pub const FRAME_FILL: Color32 = Color32::from_rgb(0xf6, 0xf4, 0xee);
-/// The armed second click of a conflict action; used from 03-06.
-#[expect(dead_code, reason = "the conflict strip arrives in 03-06")]
+/// The armed second click of a conflict action.
 pub const DESTRUCTIVE: Color32 = Color32::from_rgb(0xb4, 0x23, 0x18);
 
+/// Editing starts only when the body is laid out at least this size;
+/// smaller, the camera flies the card readable first.
+pub const READABLE_EDIT_PT: f32 = 9.0;
 /// A note target whose card would be shorter than this on screen also
 /// zooms its folder to one px per local unit.
 pub const READABLE_CARD_PX: f64 = 120.0;
@@ -158,6 +159,8 @@ pub struct Space {
     now: f64,
     /// The card being written in, if any.
     editor: Option<CardEditor>,
+    /// A card to open for editing once the readable-first fly lands.
+    pending_edit: Option<(String, EditCursor)>,
     /// Editors closed while their save was in flight, until it settles
     /// (a later edit is flushed then).
     parked: Vec<CardEditor>,
@@ -189,6 +192,7 @@ impl Default for Space {
             notice: None,
             now: 0.0,
             editor: None,
+            pending_edit: None,
             parked: Vec::new(),
             bodies: HashMap::new(),
         }
@@ -265,6 +269,7 @@ impl Space {
             self.undo.clear();
             self.notice = None;
             self.editor = None;
+            self.pending_edit = None;
             self.parked.clear();
             self.bodies.clear();
             self.root = Some(snapshot.root.clone());
@@ -315,13 +320,15 @@ impl Space {
                     None => self.editor = None,
                 }
             }
-            // A created note is selected as soon as its file is indexed.
-            if let Some(rel) = &self.pending_select
-                && index.notes.contains_key(rel)
+            // A created note is selected as soon as its file is indexed,
+            // and opens for writing in its empty body.
+            if let Some(rel) = self.pending_select.clone()
+                && index.notes.contains_key(&rel)
             {
                 self.selection = Some(Selection::Card(rel.clone()));
                 self.explorer_sync = Some(rel.clone());
                 self.pending_select = None;
+                self.request_edit(index, &rel, EditCursor::Char(0));
             }
             self.index = Some(index.clone());
         }
@@ -367,12 +374,23 @@ impl Space {
                 self.camera = to;
             }
         }
+        let mut landed = false;
         if let Some(fly) = &self.fly {
             let (camera, done) = fly.sample(now);
             self.camera = camera;
             if done {
                 self.fly = None;
+                landed = true;
             }
+        }
+        // A readable-first fly that landed opens its card's editor; one that
+        // input stopped drops the request.
+        if self.fly.is_none()
+            && let Some((rel, cursor)) = self.pending_edit.take()
+            && landed
+            && let Some(note) = index.notes.get(&rel)
+        {
+            self.open_editor(note, cursor);
         }
         if self.fly.is_none() {
             self.camera.update_focus(&self.frames, canvas);
@@ -442,9 +460,16 @@ impl Space {
     /// Esc on the graph: a live card move or resize snaps back with no
     /// write; otherwise the selection clears. The camera never moves.
     pub fn cancel(&mut self) {
-        if !self.interaction.cancel() {
-            self.selection = None;
+        // Esc precedence (UI-SPEC): a live move or resize, then edit mode
+        // (the save is flushed), then the selection.
+        if self.interaction.cancel() {
+            return;
         }
+        if self.editor.is_some() {
+            self.exit_edit();
+            return;
+        }
+        self.selection = None;
     }
 
     #[cfg_attr(not(test), expect(dead_code, reason = "the inspector and in-card editing read it from 03-05 on"))]
@@ -573,7 +598,9 @@ impl Space {
     }
 
     /// Opens `rel`'s card for writing, with the cursor at `cursor`, and
-    /// selects it. Another card's editor closes first.
+    /// selects it. When its body would be quantized under READABLE_EDIT_PT,
+    /// the camera first flies its folder to one px per local unit with the
+    /// card centred, and the editor opens when the fly lands.
     fn request_edit(&mut self, index: &VaultIndex, rel: &str, cursor: EditCursor) {
         let Some(note) = index.notes.get(rel) else {
             return;
@@ -582,31 +609,70 @@ impl Space {
             return;
         }
         self.selection = Some(Selection::Card(rel.to_owned()));
+        let ppl = self.camera.px_per_local(
+            self.frames.frame(&self.camera.focus),
+            self.frames.frame(&note.folder),
+        );
+        let readable = cards::quantize_pt(cards::BODY_PT * ppl as f32)
+            .is_some_and(|q| q >= READABLE_EDIT_PT);
+        if readable {
+            self.pending_edit = None;
+            self.open_editor(note, cursor);
+            return;
+        }
+        let r = drawn_rect(&self.interaction.overlay, &self.memo, note);
+        let center = DVec2::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let to = Camera::centered_on(&self.frames, &note.folder, center, 1.0);
+        self.fly = Some(Fly::new(&self.frames, &self.camera, to, self.now));
+        self.pending_edit = Some((rel.to_owned(), cursor));
+    }
+
+    /// The editor of `note`, now: the same card keeps its buffer and moves
+    /// its cursor; a buffer parked for this card comes back; another card's
+    /// editor closes first.
+    fn open_editor(&mut self, note: &NoteMeta, cursor: EditCursor) {
         let char_index = match cursor {
             EditCursor::End => None,
             EditCursor::Char(c) => Some(c),
         };
-        if let Some(editor) = &mut self.editor
-            && editor.rel == rel
-        {
+        let place = |editor: &mut CardEditor| {
             let end = editor.text.chars().count();
             editor.cursor = Some(char_index.map_or(end, |c| c.min(end)));
+        };
+        self.selection = Some(Selection::Card(note.rel.clone()));
+        if let Some(editor) = &mut self.editor
+            && editor.rel == note.rel
+        {
+            place(editor);
             return;
         }
         self.exit_edit();
-        self.editor = Some(CardEditor::open(note, char_index));
+        let editor = match self.parked.iter().position(|e| e.rel == note.rel) {
+            Some(i) => {
+                let mut editor = self.parked.remove(i);
+                editor.on_snapshot(note);
+                place(&mut editor);
+                editor
+            }
+            None => CardEditor::open(note, char_index),
+        };
+        self.editor = Some(editor);
     }
 
     /// Leaves edit mode: the pending save is flushed. An editor whose save
-    /// is still in flight waits in `parked` for its report.
+    /// is still in flight waits in `parked` for its report; one with an open
+    /// conflict keeps its buffer there until its card is opened again.
     fn exit_edit(&mut self) {
         let Some(mut editor) = self.editor.take() else {
             return;
         };
-        if let Some(request) = editor.flush() {
+        if let Some(request) = editor.exit() {
             self.outbox.push(Sent::new(request));
         }
-        if editor.saving {
+        if editor.conflict.is_some() {
+            self.notice = Some(Notice::error(edit::COPY_CONFLICT_STRIP, self.now));
+            self.parked.push(editor);
+        } else if editor.saving {
             self.parked.push(editor);
         }
     }
@@ -636,19 +702,23 @@ impl Space {
         };
         match (failure, sent) {
             (None, Some(sent)) => editor.on_saved(sent, after),
+            // The file changed: the strip opens with the disk text.
+            (Some(WriteFailureKind::Conflict), _) => {
+                let note = self.index.as_ref().and_then(|i| i.notes.get(rel));
+                editor.on_save_conflict(note);
+            }
             _ => {
                 editor.on_save_failed();
                 self.notice = Some(Notice::error(notice::COPY_WRITE_FAILED, self.now));
             }
         }
-        // A parked editor flushes what was typed after its last save.
+        // A parked editor flushes what was typed after its last save; a
+        // buffer that could not be saved waits for its card to open again.
         if let Some(i) = parked {
-            let request = self.parked[i].flush();
-            match request {
-                Some(request) => self.outbox.push(Sent::new(request)),
-                None => {
-                    self.parked.remove(i);
-                }
+            if let Some(request) = self.parked[i].flush() {
+                self.outbox.push(Sent::new(request));
+            } else if !self.parked[i].is_dirty() {
+                self.parked.remove(i);
             }
         }
     }
@@ -878,6 +948,29 @@ impl Space {
             self.fly = None;
         }
 
+        // Esc while writing in a card: the space's own precedence. (In the
+        // app the shell routes it here through `cancel` when egui has
+        // already dropped the editor's focus.)
+        if self.editor.is_some()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.cancel();
+        }
+        // Enter with the keyboard free edits the selected card.
+        if self.editor.is_none()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && let Some(index) = self.index.clone()
+        {
+            let intents = interact::on_enter(self.selection.as_ref());
+            if !intents.is_empty()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                for intent in intents {
+                    self.apply_intent(&index, intent);
+                }
+            }
+        }
+
         // Pointer gestures in event order. A press counts only where the
         // canvas is the top layer (not under a popup, notice or window).
         let layer = ui.layer_id();
@@ -1100,8 +1193,17 @@ impl Space {
             return;
         };
         let wrap_local = area.width() / d.px_per_local;
+        // The conflict strip takes the top of the body while it shows.
+        let (strip, write) = edit::show_conflict_strip(ui, editor, area, d.px_per_local, now);
+        if let Some(write) = write {
+            self.outbox.push(Sent::new(write));
+        }
+        let text_area = egui::Rect::from_min_max(egui::pos2(area.min.x, area.min.y + strip), area.max);
+        if text_area.height() <= 0.0 {
+            return;
+        }
         let mut layouter = cards::body_layouter(note, &index, q, wrap_local, crate::MUTED);
-        edit::show_editor(ui, editor, area, q, &mut layouter, now);
+        edit::show_editor(ui, editor, text_area, q, &mut layouter, now);
     }
 }
 
@@ -1202,6 +1304,26 @@ mod tests {
             notes.push(("A/Alpha.md", text.as_str()));
         }
         view_of(&["A"], notes)
+    }
+
+    /// `ab_view(Some(0.0))` with Beta's body replaced.
+    fn ab_view_with_beta(body: &str) -> VaultView {
+        let beta = format!("---\nx: 300\ny: 0\n---\n{body}");
+        let view = view_of(
+            &["A"],
+            vec![("A/Beta.md", beta.as_str()), ("A/Alpha.md", "---\nx: 0\ny: 0\n---\nAlpha\n")],
+        );
+        // Synthetic scans carry hash 0; this one is a real change.
+        let snapshot = view.snapshot.unwrap();
+        let mut index = (*snapshot.index).clone();
+        index.notes.get_mut("A/Beta.md").unwrap().hash = layout::fnv1a64(beta.as_bytes());
+        VaultView {
+            status: VaultStatus::Ready,
+            snapshot: Some(VaultSnapshot {
+                root: snapshot.root,
+                index: Arc::new(index),
+            }),
+        }
     }
 
     fn note_target(rel: &str) -> NavigationTarget {
@@ -1455,6 +1577,246 @@ mod tests {
             "the card paints the new body"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn readable_before_edit_flies_first() {
+        let view = nested_view();
+        let index = index_of(&view);
+        let mut space = Space::default();
+        space.prepare(&view, canvas(), 0.0);
+        space.camera = Camera {
+            focus: String::new(),
+            center: DVec2::ZERO,
+            zoom: 0.05,
+        };
+        space.prepare(&view, canvas(), 0.0);
+        space.now = 0.0;
+        space.request_edit(&index, "A/B/C/Gamma.md", EditCursor::End);
+        assert_eq!(space.editor, None, "not readable yet");
+        let fly = space.fly.clone().expect("a fly first");
+        let gamma = center_of(placed_rect(&space.memo, &index.notes["A/B/C/Gamma.md"]));
+        assert_eq!(fly.to.focus, "A/B/C");
+        assert_eq!(fly.to.center, gamma);
+        let f = space.frames.frame(&fly.to.focus);
+        assert!((fly.to.px_per_local(f, space.frames.frame("A/B/C")) - 1.0).abs() < 1e-9);
+        assert_eq!(space.selection(), Some(&Selection::Card("A/B/C/Gamma.md".into())));
+
+        space.prepare(&view, canvas(), 0.15);
+        assert_eq!(space.editor, None, "mid-flight");
+        space.prepare(&view, canvas(), 0.31);
+        assert_eq!(space.editing(), Some("A/B/C/Gamma.md"));
+        assert!((space.ppl("A/B/C") - 1.0).abs() < 1e-9);
+        let card = space.card_screen_rect("A/B/C/Gamma.md").unwrap();
+        assert_near(card.center(), canvas().center(), 1e-3);
+
+        // At a readable zoom the editor opens at once.
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        space.request_edit(&index, "A/Beta.md", EditCursor::End);
+        assert_eq!(space.editing(), Some("A/Beta.md"));
+        assert!(space.fly.is_none());
+
+        // Input that stops the fly drops the request.
+        let mut space = Space::default();
+        space.prepare(&view, canvas(), 0.0);
+        space.camera.zoom = 0.05;
+        space.prepare(&view, canvas(), 0.0);
+        space.request_edit(&index, "A/B/C/Gamma.md", EditCursor::End);
+        space.apply_view_input(ViewInput::PanBy(egui::vec2(5.0, 0.0)));
+        space.prepare(&view, canvas(), 1.0);
+        assert_eq!(space.editor, None);
+        assert_eq!(space.pending_edit, None);
+    }
+
+    #[test]
+    fn new_note_opens_in_edit_mode() {
+        let (root, host, view) = host_on_copy("space-new-edit");
+        let mut space = Space::default();
+        assert!(space.navigate_now(&view, NavigationTarget::new(NavigationKind::Folder, "A/B")));
+        space.prepare(&view, canvas(), 0.0);
+        let pos = empty_point_in(&space, "A/B");
+        space.apply_gesture(&view, Gesture::DoubleClick { pos }, 0.0);
+        pump_ok(&mut space, &host);
+        let view = wait_snapshot(&host, has_note("A/B/Untitled.md"));
+        space.prepare(&view, canvas(), 0.1);
+        // The folder fit leaves the text small: the camera flies it readable.
+        assert!(space.ppl("A/B") < 0.6, "{}", space.ppl("A/B"));
+        assert!(space.fly.is_some() && space.editor.is_none());
+        space.prepare(&view, canvas(), 0.5);
+        let editor = space.editor.as_ref().expect("the new note opens for writing");
+        assert_eq!(editor.rel, "A/B/Untitled.md");
+        assert_eq!(editor.text, "");
+        assert_eq!(editor.cursor, Some(0));
+        assert_eq!(space.selection(), Some(&Selection::Card("A/B/Untitled.md".into())));
+        // The empty body shows the placeholder in FAINT.
+        let shapes = Headless::new().frame(&mut space, &view, canvas(), 0.2, Vec::new());
+        let body = body_of(&space, "A/B/Untitled.md");
+        let placeholder = text_shapes(&shapes)
+            .into_iter()
+            .find(|(t, _)| t.galley.text() == edit::COPY_PLACEHOLDER)
+            .expect("Start writing… is painted");
+        assert_eq!(placeholder.0.galley.job.sections[0].format.color, crate::FAINT);
+        assert!(body.contains(placeholder.1.min), "{:?} in {body:?}", placeholder.1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enter_edits_the_selected_card() {
+        let view = nested_view();
+        let mut space = Space::default();
+        assert!(space.navigate_now(&view, note_target("A/Beta.md")));
+        let mut h = Headless::new();
+        h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        assert_eq!(space.selection(), Some(&Selection::Card("A/Beta.md".into())));
+        assert_eq!(space.editor, None);
+        h.frame(&mut space, &view, canvas(), 0.1, vec![key(egui::Key::Enter)]);
+        let body = {
+            let index = index_of(&view);
+            let beta = &index.notes["A/Beta.md"];
+            beta.text[beta.body_start..].to_owned()
+        };
+        let editor = space.editor.as_ref().expect("Enter opens Beta's editor");
+        assert_eq!(editor.rel, "A/Beta.md");
+        assert_eq!(editor.text, body, "the Enter is not typed");
+        h.frame(&mut space, &view, canvas(), 0.2, Vec::new());
+        let id = edit::editor_id("A/Beta.md");
+        assert!(h.ctx.memory(|m| m.has_focus(id)), "the editor has the keyboard");
+        let state = egui::TextEdit::load_state(&h.ctx, id).expect("editor state");
+        let end = body.chars().count();
+        assert_eq!(state.cursor.char_range().map(|r| r.primary.index.0), Some(end));
+        // Typing goes into the card.
+        h.frame(&mut space, &view, canvas(), 0.3, vec![egui::Event::Text("Hi".into())]);
+        assert_eq!(space.editor.as_ref().unwrap().text, format!("{body}Hi"));
+    }
+
+    #[test]
+    fn conflict_strip_paints_and_its_buttons_act_on_the_second_click() {
+        let view = ab_view(Some(0.0));
+        let index = index_of(&view);
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        space.request_edit(&index, "A/Beta.md", EditCursor::End);
+        let editor = space.editor.as_mut().unwrap();
+        editor.text = "Mine.\n".into();
+        editor.edited(0.0);
+        // Obsidian rewrote Beta meanwhile.
+        let outside = ab_view_with_beta("Rewritten.\n");
+        space.prepare(&outside, canvas(), 0.1);
+        assert!(space.editor.as_ref().unwrap().conflict.is_some());
+
+        let mut h = Headless::new();
+        let find = |shapes: &[egui::epaint::Shape], copy: &str| {
+            text_shapes(shapes)
+                .into_iter()
+                .find(|(t, _)| t.galley.text() == copy)
+                .map(|(t, r)| (t.galley.job.sections[0].format.color, r))
+        };
+        let shapes = h.frame(&mut space, &outside, canvas(), 1.0, Vec::new());
+        let body = body_of(&space, "A/Beta.md");
+        let (color, strip) = find(&shapes, edit::COPY_CONFLICT_STRIP).expect("the strip copy");
+        assert_eq!(color, crate::MUTED);
+        assert!(body.contains(strip.min), "{strip:?} in {body:?}");
+        assert!(
+            rects(&shapes).iter().any(|r| r.fill == FRAME_FILL && body.contains(r.rect.center())),
+            "a FRAME_FILL band in the body"
+        );
+        let (color, load) = find(&shapes, edit::COPY_LOAD_FILE).expect("Load the file");
+        assert_eq!(color, crate::INK);
+        let click = |pos: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        };
+        h.frame(&mut space, &outside, canvas(), 1.1, click(load.center()));
+        let shapes = h.frame(&mut space, &outside, canvas(), 1.2, Vec::new());
+        let (color, armed) = find(&shapes, edit::COPY_LOAD_ARMED).expect("armed copy");
+        assert_eq!(color, DESTRUCTIVE);
+        assert_eq!(space.editor.as_ref().unwrap().text, "Mine.\n");
+        h.frame(&mut space, &outside, canvas(), 1.5, click(armed.center()));
+        let editor = space.editor.as_ref().expect("still editing");
+        assert_eq!(editor.text, "Rewritten.\n");
+        assert_eq!(editor.conflict, None);
+        assert!(space.outbox.is_empty(), "loading the file writes nothing");
+    }
+
+    #[test]
+    fn click_outside_or_esc_exits_edit_mode() {
+        let view = ab_view(Some(0.0));
+        let index = index_of(&view);
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        let dirty = |space: &mut Space| {
+            space.request_edit(&index, "A/Beta.md", EditCursor::End);
+            let editor = space.editor.as_mut().unwrap();
+            editor.text.push_str("More.");
+            editor.edited(space.now);
+        };
+        let saves = |space: &Space| {
+            space
+                .outbox
+                .iter()
+                .filter(|s| matches!(&s.request.kind, WriteKind::SaveBody { rel } if rel == "A/Beta.md"))
+                .count()
+        };
+
+        // A press inside the card is the editor's.
+        dirty(&mut space);
+        let beta = space.card_screen_rect("A/Beta.md").unwrap();
+        let press = |pos| Gesture::Press {
+            pos,
+            button: PointerButton::Primary,
+            time: 0.0,
+        };
+        space.apply_gesture(&view, press(beta.center()), 0.0);
+        assert_eq!(space.editing(), Some("A/Beta.md"));
+        assert!(!space.interaction.is_armed());
+        // A press outside ends edit mode and flushes the save at once.
+        let alpha = space.card_screen_rect("A/Alpha.md").unwrap();
+        space.apply_gesture(&view, press(alpha.center()), 0.0);
+        assert_eq!(space.editor, None);
+        assert_eq!(saves(&space), 1);
+        space.apply_gesture(&view, Gesture::Release { pos: alpha.center(), time: 0.1 }, 0.1);
+        assert_eq!(space.selection(), Some(&Selection::Card("A/Alpha.md".into())));
+        // No worker here: drop the save and the editor parked for its report.
+        assert_eq!(space.parked.len(), 1);
+        space.outbox.clear();
+        space.parked.clear();
+
+        // Esc while the editor has focus, through the real view.
+        let mut h = Headless::new();
+        dirty(&mut space);
+        h.frame(&mut space, &view, canvas(), 1.0, Vec::new());
+        assert!(h.ctx.memory(|m| m.has_focus(edit::editor_id("A/Beta.md"))));
+        h.frame(&mut space, &view, canvas(), 1.1, vec![key(egui::Key::Escape)]);
+        assert_eq!(space.editor, None);
+        assert_eq!(saves(&space), 1);
+        assert_eq!(space.selection(), Some(&Selection::Card("A/Beta.md".into())));
+        space.outbox.clear();
+        space.parked.clear();
+
+        // Esc precedence: edit mode first, then the selection.
+        dirty(&mut space);
+        space.cancel();
+        assert_eq!(space.editor, None);
+        assert_eq!(saves(&space), 1);
+        assert_eq!(space.selection(), Some(&Selection::Card("A/Beta.md".into())));
+        space.cancel();
+        assert_eq!(space.selection(), None);
     }
 
     #[test]

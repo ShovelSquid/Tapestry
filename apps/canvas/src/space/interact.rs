@@ -91,6 +91,18 @@ pub enum EditCursor {
     Char(usize),
 }
 
+/// Enter with the keyboard free: a selected card opens for editing with
+/// the cursor at the end of its body.
+pub fn on_enter(selection: Option<&Selection>) -> Vec<CanvasIntent> {
+    match selection {
+        Some(Selection::Card(rel)) => vec![CanvasIntent::Edit {
+            rel: rel.clone(),
+            cursor: EditCursor::End,
+        }],
+        _ => Vec::new(),
+    }
+}
+
 /// A press while `edited` (a screen rect) is the card being edited: outside
 /// it, edit mode ends before the press is handled; inside, the editor has
 /// the pointer and the canvas does nothing (`None`).
@@ -876,6 +888,25 @@ mod tests {
         let out = it.on_release(beta + egui::vec2(12.0, 1.0), &place);
         assert_eq!(out, vec![CanvasIntent::PanBy(egui::vec2(2.0, 1.0))]);
         assert!(it.overlay.is_empty());
+    }
+
+    #[test]
+    fn enter_edits_a_selected_card_and_a_press_outside_exits() {
+        assert_eq!(
+            on_enter(Some(&Selection::Card("A/Beta.md".into()))),
+            vec![CanvasIntent::Edit {
+                rel: "A/Beta.md".into(),
+                cursor: EditCursor::End
+            }]
+        );
+        assert!(on_enter(Some(&Selection::Folder("A".into()))).is_empty());
+        assert!(on_enter(None).is_empty());
+        let card = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(100.0, 80.0));
+        assert_eq!(press_while_editing(egui::pos2(50.0, 50.0), card), None);
+        assert_eq!(
+            press_while_editing(egui::pos2(200.0, 50.0), card),
+            Some(CanvasIntent::ExitEdit)
+        );
     }
 
     #[test]
