@@ -35,9 +35,9 @@
     }
   ],
   "next": {
-    "command": "/gsd:progress --next",
-    "label": "Advance to the next step (verify)",
-    "reason": "Phase 2 of 6 · 0% · ready to verify"
+    "command": "/gsd-plan-phase 2 --gaps",
+    "label": "Close Phase 2 verification gaps",
+    "reason": "Phase 2 verification gaps_found (9/11): SHELL-06 camera"
   },
-  "updated_at": "2026-10-22T09:56:09.027Z"
+  "updated_at": "2026-10-22T12:00:00.000Z"
 }

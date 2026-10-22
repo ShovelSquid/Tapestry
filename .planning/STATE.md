@@ -3,11 +3,11 @@ gsd_state_version: "1.0"
 current_phase: 2
 current_phase_name: Shell
 current_plan: 4
-status: verifying
-stopped_at: Completed 02-04-PLAN.md
-last_updated: "2026-10-22T09:56:09.822Z"
+status: gaps_found
+stopped_at: Phase 2 verification found SHELL-06 camera gap; next is gap closure
+last_updated: "2026-10-22T12:00:00.000Z"
 last_activity: 2026-10-22
-last_activity_desc: Phase 2 plans 4/4 executed, awaiting phase verification
+last_activity_desc: Phase 2 verified gaps_found (9/11); SHELL-06 camera gap needs closure
 state_head: b3b14f05d69e289cc05e17d12cb92ebf439eca71
 progress:
   total_phases: 6
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-10-21)
 Phase: 2 — Shell
 Current Plan: 4
 Total Plans in Phase: 4
-Status: All 4 plans executed — awaiting Phase 2 verification (phase not yet marked complete)
+Status: Verification gaps_found (9/11) — next: `/gsd-plan-phase 2 --gaps`, execute, re-verify (see 02-VERIFICATION.md)
 Last activity: 2026-10-22 — 02-04 complete (screenshots on wall clock, hidden sim paused, egui_dock removed)
 
 Progress: [██████████] 100% of planned plans (9/9)
@@ -108,7 +108,7 @@ None yet.
 ### Blockers/Concerns
 
 - [Phase 3]: Camera/coordinate spike must come first (f32 precision at nesting depth, egui text/IME/hit-test under transforms, galley line y for line-anchored edges)
-- [Phase 2]: vault_host tests write the real ~/.local/state/tapestry/vault.json (see 02-shell/deferred-items.md, HUMAN-QUESTIONS #17)
+- [Phase 2]: SHELL-06 gap: explorer/palette selection resolves GraphCamera center/scale but nothing draws through it; close via `/gsd-plan-phase 2 --gaps` (02-VERIFICATION.md)
 - [Phase 4]: Re-verify free-provider limits at phase start (OpenAlex keyless ~100 searches/day, DDG challenge behavior)
 - Shared worktree: commit only own paths; `cargo build`/`cargo test` for `tapestry-canvas` and `tapestry-canvas-app` must pass after every plan
 
@@ -123,5 +123,5 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-10-22T09:56:09.805Z
-Stopped at: Completed 02-04-PLAN.md
-Resume file: None
+Stopped at: Phase 2 verification gaps_found (SHELL-06)
+Resume file: .planning/phases/02-shell/02-VERIFICATION.md
