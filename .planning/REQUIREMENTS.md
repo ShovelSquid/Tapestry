@@ -36,7 +36,7 @@ Defaults chosen for open questions: `.context/HUMAN-QUESTIONS.md`.
 
 ### Canvas & graph editing (CANV)
 
-- [ ] **CANV-01**: User can pan and zoom the infinite canvas smoothly with text that stays crisp at every zoom level
+- [x] **CANV-01**: User can pan and zoom the infinite canvas smoothly with text that stays crisp at every zoom level
 - [ ] **CANV-02**: User can create a note card by double-clicking empty canvas (creates a `.md` in that folder)
 - [ ] **CANV-03**: User can move and resize note cards; the new layout is written to frontmatter on release, never per frame
 - [ ] **CANV-04**: User can edit a note's text inside its card
@@ -109,7 +109,7 @@ Filled by roadmap creation (2026-10-21). Each requirement maps to exactly one ph
 | SHELL-04 | Phase 2 | Complete |
 | SHELL-05 | Phase 2 | Complete |
 | SHELL-06 | Phase 2 | Complete |
-| CANV-01 | Phase 3 | Pending |
+| CANV-01 | Phase 3 | Complete |
 | CANV-02 | Phase 3 | Pending |
 | CANV-03 | Phase 3 | Pending |
 | CANV-04 | Phase 3 | Pending |

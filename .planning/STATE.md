@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 current_phase: 3
 current_phase_name: Canvas & graph editing
-current_plan: 4
+current_plan: 5
 status: executing
-stopped_at: Completed 03-03-PLAN.md
-last_updated: "2026-10-22T22:30:23.530Z"
+stopped_at: Completed 03-04-PLAN.md
+last_updated: "2026-10-22T23:05:05.774Z"
 last_activity: 2026-10-22
-last_activity_desc: "03-03 complete (host write queue with ticketed reports and post-write snapshots, Outcome.files, WriteBody, SetLinkDescription, trash-based Restore); next is 03-04"
-state_head: 545b93566db7d00a2c2a461f6bcd8be4899467f8
+last_activity_desc: "03-04 complete (painter cards on the space camera, fly-to navigation, quantized crisp card text with body, link tints and galley line_y; stub removed); next is 03-05"
+state_head: a62cb04330c762bf024d4c6e048cf46e1fcb4dd6
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 18
-  completed_plans: 13
-  percent: 72
+  completed_plans: 14
+  percent: 78
 ---
 
 # Project State
@@ -29,12 +29,12 @@ See: .planning/PROJECT.md (updated 2026-10-21)
 ## Current Position
 
 Phase: 3 (Canvas & graph editing) — EXECUTING
-Current Plan: 4
+Current Plan: 5
 Total Plans in Phase: 8
 Status: Ready to execute
-Last activity: 2026-10-22 — 03-03 complete (host write queue with ticketed reports and post-write snapshots, Outcome.files, WriteBody, SetLinkDescription, trash-based Restore); next is 03-04
+Last activity: 2026-10-22 — 03-04 complete (painter cards on the space camera, fly-to navigation, quantized crisp card text with body, link tints and galley line_y; stub removed); next is 03-05
 
-Progress: [███████░░░] 72% of planned plans (13/18); Phase 3: 3/8
+Progress: [████████░░] 78% of planned plans (14/18); Phase 3: 4/8
 
 ## Performance Metrics
 
@@ -73,6 +73,7 @@ Progress: [███████░░░] 72% of planned plans (13/18); Phase 3
 | Phase 03 P01 | 6min | 2 tasks | 16 files |
 | Phase 03 P02 | 12min | 3 tasks | 6 files |
 | Phase 03 P03 | 7min | 3 tasks | 5 files |
+| Phase 03 P04 | 35min | 3 tasks | 10 files |
 
 ## Accumulated Context
 
@@ -114,6 +115,7 @@ Recent decisions affecting current work:
 - [Phase 3]: 03-02: camera round trip is asserted at 1e-9 on the f64 screen_delta/from_delta path; f32 Pos2 loss is the final cast only (<= 5.1e-4 px)
 - [Phase 3]: 03-03: writes go on an unbounded ticketed queue; the worker publishes a new-generation snapshot before each WriteReport; write-to-report latency 110-126 ms (100 ms poll)
 - [Phase 3]: 03-03: undo/redo is whole-file VaultCmd::Restore from Outcome.files; all hashes checked first; removed notes go to .tapestry/trash/<ms>-<n>-<rel %2F-escaped>, never unlinked
+- [Phase 3]: 03-04: card text is laid out at 2^(round(12·log2 s)/12) pt (6-208 pt, TEXT_CEIL_PT 208 not 128); body wrap width is wrap_local × q / 14 so breaks never change with zoom; bodies cut at 4000 chars
 
 ### Pending Todos
 
@@ -121,7 +123,8 @@ None yet.
 
 ### Blockers/Concerns
 
-- [Phase 3]: Camera/coordinate spike must come first (f32 precision at nesting depth, egui text/IME/hit-test under transforms, galley line y for line-anchored edges)
+- [Phase 3]: Camera/coordinate spike done (03-02 numeric, 03-04 text/IME/galley line y)
+- [Phase 3]: 17 files under apps/canvas/src (outside space/) carry uncommitted formatting-only diffs from a stray `cargo fmt` (HUMAN-QUESTIONS #27); revert was refused by the permission classifier. Plans touching main.rs/shell.rs/vault_host.rs must not commit those hunks.
 - [Phase 2]: SHELL-06 gap closed by 02-05 (workspace draws through GraphCamera::world_to_screen; six camera_* tests); awaiting phase re-verification
 - [Phase 4]: Re-verify free-provider limits at phase start (OpenAlex keyless ~100 searches/day, DDG challenge behavior)
 - Shared worktree: commit only own paths; `cargo build`/`cargo test` for `tapestry-canvas` and `tapestry-canvas-app` must pass after every plan
@@ -142,6 +145,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-22T22:30:23.510Z
-Stopped at: Completed 03-03-PLAN.md
+Last session: 2026-10-22T23:05:05.755Z
+Stopped at: Completed 03-04-PLAN.md
 Resume file: None

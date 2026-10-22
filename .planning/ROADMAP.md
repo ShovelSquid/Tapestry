@@ -105,7 +105,7 @@ Plans:
   4. Each top-level folder occupies its own world region derived from a stable hash of its vault-relative path (same path gives the same place across runs and machines), and moving a folder region stores `world-x/world-y` in `Folder/Folder.md`
   5. Subfolders appear inside their parent as smaller graphs in an empty spot, and zooming into one fills the screen with it as a full canvas with no visible float jitter at any nesting depth (numeric re-parenting tests plus screenshots at depths 1, 2 and 3)
 
-**Plans**: 3/8 plans executed
+**Plans**: 4/8 plans executed
 Plans:
 **Wave 1**
 
@@ -118,7 +118,7 @@ Plans:
 
 **Wave 3** *(blocked on Wave 2 completion)*
 
-- [ ] 03-04-PLAN.md — Painter cards replace the stub: pan/zoom, LOD, crisp quantized text, SHELL-06 on the new camera, TAPESTRY_VAULT/GOTO (CANV-01)
+- [x] 03-04-PLAN.md — Painter cards replace the stub: pan/zoom, LOD, crisp quantized text, SHELL-06 on the new camera, TAPESTRY_VAULT/GOTO (CANV-01)
 
 **Wave 4** *(blocked on Wave 3 completion)*
 
@@ -195,7 +195,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6
 |-------|----------------|--------|-----------|
 | 1. Vault model | 5/5 | Complete    | 2026-10-22 |
 | 2. Shell | 5/5 | In Progress|  |
-| 3. Canvas & graph editing | 3/8 | In Progress|  |
+| 3. Canvas & graph editing | 4/8 | In Progress|  |
 | 4. Silent research | 0/TBD | Not started | - |
 | 5. Proposed connections | 0/TBD | Not started | - |
 | 6. Knowledge tree | 0/TBD | Not started | - |
@@ -209,4 +209,5 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6
 **Plans:** 0 plans
 
 Plans:
+
 - [ ] TBD (promote with /gsd-review-backlog when ready)
