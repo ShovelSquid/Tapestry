@@ -50,6 +50,16 @@ pub enum Event {
     CardDismissed {
         path: String,
     },
+    /// The note was moved to `<vault>/.tapestry/trash/<trashed_as>`; it was
+    /// not deleted.
+    NoteDeleted {
+        path: String,
+        trashed_as: String,
+    },
+    /// A note that was absent was written back with earlier bytes.
+    NoteRestored {
+        path: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

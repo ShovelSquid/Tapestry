@@ -71,6 +71,22 @@ pub enum VaultCmd {
         description: String,
         base_hash: u64,
     },
+    /// Put whole files back, for undo and redo. Every file must match its
+    /// `expect` before any is written.
+    Restore { files: Vec<RestoreFile> },
+}
+
+/// Inside the journal's `.tapestry` folder; never scanned.
+pub const TRASH_DIR: &str = "trash";
+
+/// One file for `VaultCmd::Restore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreFile {
+    pub rel: String,
+    /// The file's current hash, or `None` when it must be absent.
+    pub expect: Option<u64>,
+    /// The text to put back, or `None` to move the file to the trash.
+    pub text: Option<String>,
 }
 
 /// One file a command changed: its exact text before and after, `None`
@@ -370,7 +386,129 @@ impl Store {
                 description,
                 base_hash,
             } => self.set_link_description(rel, span, description, base_hash),
+            VaultCmd::Restore { files } => self.restore(files),
         }
+    }
+
+    /// Check every file against its expectation first, then write them in
+    /// order. A note is never unlinked: one restored to "absent" is moved
+    /// into the vault trash.
+    fn restore(&mut self, files: Vec<RestoreFile>) -> Result<Outcome, WriteError> {
+        let mut current = Vec::with_capacity(files.len());
+        let mut seen = HashSet::new();
+        for file in &files {
+            check_rel(&file.rel)?;
+            // A case-insensitive file system makes these the same file.
+            if !seen.insert(file.rel.to_lowercase()) {
+                return Err(WriteError::BadPath(file.rel.clone()));
+            }
+            let path = self.root.join(&file.rel);
+            let parent = path.parent().unwrap_or(&self.root).to_path_buf();
+            self.check_existing_parent(&parent, &file.rel)?;
+            let text = match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(WriteError::Symlink(file.rel.clone()));
+                }
+                Ok(meta) if !meta.is_file() => return Err(WriteError::NotFound(file.rel.clone())),
+                Ok(_) => {
+                    self.check_parent_canonical(&parent, &file.rel)?;
+                    let text = read_text(&path, &file.rel)?;
+                    if file.expect != Some(fnv1a64(text.as_bytes())) {
+                        return Err(WriteError::Conflict {
+                            rel: file.rel.clone(),
+                        });
+                    }
+                    Some(text)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if file.expect.is_some() {
+                        return Err(WriteError::Conflict {
+                            rel: file.rel.clone(),
+                        });
+                    }
+                    None
+                }
+                Err(e) => return Err(e.into()),
+            };
+            current.push(text);
+        }
+
+        let mut outcome = Outcome::default();
+        for (file, before) in files.into_iter().zip(current) {
+            let RestoreFile { rel, text: after, .. } = file;
+            if before == after {
+                continue;
+            }
+            let path = self.root.join(&rel);
+            let now = (self.clock)();
+            match (&before, &after) {
+                (Some(old), Some(new)) => {
+                    self.estimate_before_rewrite(&rel, old)?;
+                    self.write_atomic(&rel, &path, new.as_bytes())?;
+                }
+                (None, Some(new)) => {
+                    let parent = path.parent().unwrap_or(&self.root).to_path_buf();
+                    fs::create_dir_all(&parent)?;
+                    self.check_parent_canonical(&parent, &rel)?;
+                    self.write_atomic(&rel, &path, new.as_bytes())?;
+                    self.append_event(now, Event::NoteRestored { path: rel.clone() })?;
+                    self.stamped.insert(rel.clone());
+                }
+                (Some(_), None) => {
+                    let trashed_as = self.move_to_trash(&rel, &path, now)?;
+                    self.append_event(
+                        now,
+                        Event::NoteDeleted {
+                            path: rel.clone(),
+                            trashed_as,
+                        },
+                    )?;
+                }
+                (None, None) => unreachable!("equal states are skipped"),
+            }
+            self.journal_link_delta(
+                &rel,
+                before.as_deref().unwrap_or(""),
+                after.as_deref().unwrap_or(""),
+                now,
+            )?;
+            outcome.written.push(rel.clone());
+            outcome.files.push(FileChange { rel, before, after });
+        }
+        Ok(outcome)
+    }
+
+    /// Rename the note into `<vault>/.tapestry/trash/` and return its name
+    /// there: `<now_ms>-<n>-<rel>` with `%` and `/` escaped as `%25`, `%2F`.
+    fn move_to_trash(&mut self, rel: &str, path: &Path, now: i64) -> Result<String, WriteError> {
+        let dir = self.root.join(journal::DIR);
+        let trash = dir.join(TRASH_DIR);
+        for at in [&dir, &trash] {
+            match fs::symlink_metadata(at) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(WriteError::Symlink(rel.to_owned()));
+                }
+                Ok(meta) if !meta.is_dir() => return Err(WriteError::NotFound(rel.to_owned())),
+                _ => {}
+            }
+        }
+        fs::create_dir_all(&trash)?;
+        self.check_parent_canonical(&trash, rel)?;
+        let escaped = rel.replace('%', "%25").replace('/', "%2F");
+        let name = (0u64..)
+            .map(|n| format!("{now}-{n}-{escaped}"))
+            .find(|name| {
+                matches!(fs::symlink_metadata(trash.join(name)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            })
+            .expect("an unused trash name");
+        fs::rename(path, trash.join(&name))?;
+        File::open(&trash)?.sync_all()?;
+        File::open(path.parent().unwrap_or(&self.root))?.sync_all()?;
+        self.known.remove(rel);
+        self.own_writes.remove(rel);
+        self.stats.remove(rel);
+        Ok(name)
     }
 
     /// Read a note for a rewrite guarded by `base_hash`.

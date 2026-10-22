@@ -919,6 +919,44 @@ mod tests {
     }
 
     #[test]
+    fn write_restore_reports_files_for_undo() {
+        let (root, host, _) = host_with_note("write-restore", "hello\n");
+        host.write(vec![layout("note.md", 7.0, 9.0)]).unwrap();
+        let moved = wait_for_reports(&host, 1).remove(0);
+        let change = moved.outcomes[0].files[0].clone();
+
+        // Undo: put the before text back, guarded by the after text's hash.
+        let undo = VaultCmd::Restore {
+            files: vec![tapestry_vault::RestoreFile {
+                rel: change.rel.clone(),
+                expect: change
+                    .after
+                    .as_deref()
+                    .map(|text| tapestry_vault::layout::fnv1a64(text.as_bytes())),
+                text: change.before.clone(),
+            }],
+        };
+        let ticket = host.write(vec![undo]).unwrap();
+        let report = wait_for_reports(&host, 1).remove(0);
+        assert_eq!(report.ticket, ticket);
+        assert_eq!(report.failure, None);
+        assert_eq!(
+            report.outcomes[0].files,
+            vec![FileChange {
+                rel: "note.md".into(),
+                before: change.after.clone(),
+                after: change.before.clone(),
+            }]
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("note.md")).unwrap(),
+            "hello\n"
+        );
+        assert_eq!(host.view().snapshot.unwrap().index.notes["note.md"].rect, None);
+        finish(root, host);
+    }
+
+    #[test]
     fn failure_kinds_map_every_store_error() {
         use WriteFailureKind::*;
         let cases = [

@@ -1320,3 +1320,274 @@ fn link_description_journals_removed_then_added() {
         ]
     );
 }
+
+fn restore(rel: &str, expect: Option<&str>, text: Option<&str>) -> tapestry_vault::RestoreFile {
+    tapestry_vault::RestoreFile {
+        rel: rel.into(),
+        expect: expect.map(hash),
+        text: text.map(str::to_owned),
+    }
+}
+
+fn undo_of(files: &[tapestry_vault::FileChange]) -> VaultCmd {
+    VaultCmd::Restore {
+        files: files
+            .iter()
+            .map(|f| restore(&f.rel, f.after.as_deref(), f.before.as_deref()))
+            .collect(),
+    }
+}
+
+fn redo_of(files: &[tapestry_vault::FileChange]) -> VaultCmd {
+    VaultCmd::Restore {
+        files: files
+            .iter()
+            .map(|f| restore(&f.rel, f.before.as_deref(), f.after.as_deref()))
+            .collect(),
+    }
+}
+
+#[test]
+fn restore_checks_every_hash_before_writing_any() {
+    let root = note_vault("store-restore-hashes", &[("A.md", "a1\n"), ("B.md", "b1\n")]);
+    let mut store = store_at(&root);
+    let before = common::snapshot(&root);
+    let refused = store.apply(VaultCmd::Restore {
+        files: vec![
+            restore("A.md", Some("a1\n"), Some("a2\n")),
+            restore("B.md", Some("wrong"), Some("b2\n")),
+        ],
+    });
+    assert!(matches!(refused, Err(WriteError::Conflict { rel }) if rel == "B.md"));
+    // An absent file is expected absent, a present one by hash.
+    assert!(matches!(
+        store.apply(VaultCmd::Restore {
+            files: vec![
+                restore("A.md", Some("a1\n"), Some("a2\n")),
+                restore("C.md", Some("c1\n"), Some("c2\n")),
+            ],
+        }),
+        Err(WriteError::Conflict { rel }) if rel == "C.md"
+    ));
+    assert!(matches!(
+        store.apply(VaultCmd::Restore {
+            files: vec![
+                restore("A.md", Some("a1\n"), Some("a2\n")),
+                restore("B.md", None, Some("b2\n")),
+            ],
+        }),
+        Err(WriteError::Conflict { rel }) if rel == "B.md"
+    ));
+    assert_eq!(common::snapshot(&root), before);
+
+    let out = store
+        .apply(VaultCmd::Restore {
+            files: vec![
+                restore("A.md", Some("a1\n"), Some("a2\n")),
+                restore("B.md", Some("b1\n"), Some("b2\n")),
+            ],
+        })
+        .unwrap();
+    assert_eq!(read(&root, "A.md"), "a2\n");
+    assert_eq!(read(&root, "B.md"), "b2\n");
+    assert_eq!(
+        out.files,
+        vec![
+            change("A.md", Some("a1\n"), Some("a2\n")),
+            change("B.md", Some("b1\n"), Some("b2\n")),
+        ]
+    );
+    // Already as asked: nothing written, no files reported.
+    let again = store
+        .apply(VaultCmd::Restore {
+            files: vec![restore("A.md", Some("a2\n"), Some("a2\n"))],
+        })
+        .unwrap();
+    assert!(again.files.is_empty());
+}
+
+#[test]
+fn restore_moves_a_created_note_to_trash_and_back() {
+    let root = common::temp_vault("store-restore-trash");
+    let mut store = store_at(&root);
+    let created = store
+        .apply(VaultCmd::CreateNote {
+            rel: "Topic/New.md".into(),
+            body: "Hello [[Welcome|hi]]\n".into(),
+        })
+        .unwrap();
+    let text = read(&root, "Topic/New.md");
+
+    let undone = store.apply(undo_of(&created.files)).unwrap();
+    assert!(!root.join("Topic/New.md").exists());
+    assert_eq!(
+        undone.files,
+        vec![change("Topic/New.md", Some(&text), None)]
+    );
+    let trash = root.join(".tapestry").join(tapestry_vault::store::TRASH_DIR);
+    let trashed: Vec<_> = fs::read_dir(&trash).unwrap().map(|e| e.unwrap()).collect();
+    assert_eq!(trashed.len(), 1);
+    assert_eq!(fs::read_to_string(trashed[0].path()).unwrap(), text);
+    let trashed_as = trashed[0].file_name().into_string().unwrap();
+    assert!(trashed_as.ends_with("-Topic%2FNew.md"), "{trashed_as}");
+    let events: Vec<Event> = journal::read(&root)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.event)
+        .collect();
+    assert!(events.contains(&Event::NoteDeleted {
+        path: "Topic/New.md".into(),
+        trashed_as: trashed_as.clone(),
+    }));
+    assert!(events.contains(&Event::LinkRemoved {
+        path: "Topic/New.md".into(),
+        line: 3,
+        target: "Welcome".into(),
+        description: Some("hi".into()),
+    }));
+    let index = VaultIndex::build(&scan(&root).unwrap());
+    assert!(!index.notes.contains_key("Topic/New.md"));
+    assert!(index.notes.keys().all(|rel| !rel.starts_with(".tapestry")));
+
+    let redone = store.apply(redo_of(&created.files)).unwrap();
+    assert_eq!(fs::read_to_string(root.join("Topic/New.md")).unwrap(), text);
+    assert_eq!(redone.files, created.files);
+    let last = journal::read(&root).unwrap();
+    assert!(last.iter().any(|e| e.event
+        == Event::NoteRestored {
+            path: "Topic/New.md".into()
+        }));
+    // The trashed copy stays: restore never deletes.
+    assert_eq!(fs::read_dir(&trash).unwrap().count(), 1);
+    assert_eq!(store.classify("Topic/New.md"), Change::OwnEcho);
+}
+
+#[test]
+fn restore_removes_layout_keys_added_to_an_unpositioned_note() {
+    let root = note_vault("store-restore-layout", &[("plain.md", "plain text\n")]);
+    let mut store = store_at(&root);
+    let moved = store
+        .apply(VaultCmd::SetLayout {
+            rel: "plain.md".into(),
+            patch: LayoutPatch {
+                x: Some(5.0),
+                y: Some(6.0),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let index = VaultIndex::build(&scan(&root).unwrap());
+    assert!(index.notes["plain.md"].rect.is_some());
+    let undone = store.apply(undo_of(&moved.files)).unwrap();
+    assert_eq!(read(&root, "plain.md"), "plain text\n");
+    assert_eq!(undone.files.len(), 1);
+    let index = VaultIndex::build(&scan(&root).unwrap());
+    assert_eq!(index.notes["plain.md"].rect, None);
+}
+
+#[test]
+fn restore_journals_link_deltas() {
+    let root = common::temp_vault("store-restore-links");
+    let source = read(&root, "Welcome.md");
+    let target = read(&root, "Blocks.md");
+    let mut store = with_scripted(&root, &["id0001"]);
+    let linked = store
+        .apply(VaultCmd::AddLink {
+            source_rel: "Welcome.md".into(),
+            line: line_of(&source, "Start at"),
+            target_rel: "Blocks.md".into(),
+            target_line: Some(line_of(&target, "- item alpha")),
+            description: "why".into(),
+            link_path: "Blocks".into(),
+            base_hash: None,
+        })
+        .unwrap();
+    assert_eq!(linked.files.len(), 2);
+    let link_line = line_of(&source, "Start at");
+
+    let start = link_events(&root).len();
+    store.apply(undo_of(&linked.files)).unwrap();
+    assert_eq!(read(&root, "Welcome.md"), source);
+    assert_eq!(read(&root, "Blocks.md"), target);
+    assert_eq!(
+        link_events(&root)[start..],
+        [Event::LinkRemoved {
+            path: "Welcome.md".into(),
+            line: link_line,
+            target: "Blocks".into(),
+            description: Some("why".into()),
+        }]
+    );
+
+    let start = link_events(&root).len();
+    store.apply(redo_of(&linked.files)).unwrap();
+    assert_eq!(
+        link_events(&root)[start..],
+        [Event::LinkAdded {
+            path: "Welcome.md".into(),
+            line: link_line,
+            block: None,
+            target: "Blocks".into(),
+            target_block: Some("id0001".into()),
+            description: "why".into(),
+        }]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_refuses_bad_paths_and_symlinks() {
+    use std::os::unix::fs::symlink;
+    let root = note_vault("store-restore-refuse", &[("real.md", "real\n"), ("Sub/n.md", "n\n")]);
+    symlink("real.md", root.join("link.md")).unwrap();
+    symlink("Sub", root.join("Linked")).unwrap();
+    let mut store = store_at(&root);
+    let before = common::snapshot(&root);
+    for rel in ["../x.md", "Sub/../real.md", ".hidden/x.md", ".tapestry/journal.md", "a.txt"] {
+        assert!(
+            matches!(
+                store.apply(VaultCmd::Restore {
+                    files: vec![restore(rel, None, Some("x\n"))],
+                }),
+                Err(WriteError::BadPath(_))
+            ),
+            "{rel}"
+        );
+    }
+    assert!(matches!(
+        store.apply(VaultCmd::Restore {
+            files: vec![restore("link.md", Some("real\n"), Some("x\n"))],
+        }),
+        Err(WriteError::Symlink(_))
+    ));
+    assert!(matches!(
+        store.apply(VaultCmd::Restore {
+            files: vec![restore("link.md", Some("real\n"), None)],
+        }),
+        Err(WriteError::Symlink(_))
+    ));
+    assert!(matches!(
+        store.apply(VaultCmd::Restore {
+            files: vec![restore("Linked/n.md", Some("n\n"), Some("x\n"))],
+        }),
+        Err(WriteError::Symlink(_))
+    ));
+    assert!(matches!(
+        store.apply(VaultCmd::Restore {
+            files: vec![restore("Linked/new.md", None, Some("x\n"))],
+        }),
+        Err(WriteError::Symlink(_))
+    ));
+    // A symlink check fails the whole batch before the good file is written.
+    assert!(matches!(
+        store.apply(VaultCmd::Restore {
+            files: vec![
+                restore("real.md", Some("real\n"), Some("changed\n")),
+                restore("link.md", Some("real\n"), Some("x\n")),
+            ],
+        }),
+        Err(WriteError::Symlink(_))
+    ));
+    assert_eq!(common::snapshot(&root), before);
+    assert!(journal::read(&root).unwrap().is_empty());
+}
