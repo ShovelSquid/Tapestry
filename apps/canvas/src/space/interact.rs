@@ -1,0 +1,843 @@
+//! The canvas gesture state machine: pointer gestures in, intents out.
+//!
+//! Pure: no egui context and no files. A drag only changes the in-memory
+//! overlay; a release sends at most one write, and only when the rect
+//! changed after the one-decimal rounding a write uses (research Pattern 5).
+
+use std::collections::{HashMap, HashSet};
+
+use eframe::egui;
+use egui::Pos2;
+use glam::DVec2;
+use tapestry_vault::frontmatter::splice_layout;
+use tapestry_vault::index::key;
+use tapestry_vault::layout::{self, CARD_H, CARD_W};
+use tapestry_vault::{LayoutPatch, VaultCmd, VaultIndex};
+
+use super::Selection;
+use super::pick::{CardPart, Hit};
+
+/// The resize clamp, in local units (UI-SPEC: padding, title, rule, one line).
+pub const MIN_CARD_W: f64 = 120.0;
+pub const MIN_CARD_H: f64 = 80.0;
+/// Pointer travel before a press becomes a drag (egui's `max_click_dist`).
+pub const DRAG_START_PX: f32 = 6.0;
+/// The auto-pan band inside the canvas edge, and the speed at the edge.
+#[cfg_attr(not(test), expect(dead_code, reason = "auto-pan is wired by 03-05 Task 2"))]
+pub const AUTO_PAN_BAND: f32 = 32.0;
+#[cfg_attr(not(test), expect(dead_code, reason = "auto-pan is wired by 03-05 Task 2"))]
+pub const AUTO_PAN_MAX: f32 = 800.0;
+
+/// What a write does, named as the undo notice names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    CreateNote,
+    MoveCard,
+    ResizeCard,
+    #[cfg_attr(not(test), expect(dead_code, reason = "connections arrive in 03-07"))]
+    Connect,
+    #[cfg_attr(not(test), expect(dead_code, reason = "connections arrive in 03-07"))]
+    EditDescription,
+    #[cfg_attr(not(test), expect(dead_code, reason = "connections arrive in 03-07"))]
+    RemoveConnection,
+    #[cfg_attr(not(test), expect(dead_code, reason = "folder moves arrive in 03-08"))]
+    MoveFolder,
+}
+
+impl Op {
+    #[cfg_attr(not(test), expect(dead_code, reason = "undo notices arrive in 03-05 Task 3"))]
+    pub fn label(self) -> &'static str {
+        match self {
+            Op::CreateNote => "create note",
+            Op::MoveCard => "move card",
+            Op::ResizeCard => "resize card",
+            Op::Connect => "connect",
+            Op::EditDescription => "edit description",
+            Op::RemoveConnection => "remove connection",
+            Op::MoveFolder => "move folder",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WriteKind {
+    Edit(Op),
+    #[expect(dead_code, reason = "undo arrives in 03-05 Task 3")]
+    Undo(Op),
+    #[expect(dead_code, reason = "redo arrives in 03-05 Task 3")]
+    Redo(Op),
+    #[expect(dead_code, reason = "in-card editing saves bodies from 03-06")]
+    SaveBody { rel: String },
+}
+
+/// One batch for the worker's Store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteRequest {
+    pub kind: WriteKind,
+    pub cmds: Vec<VaultCmd>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CanvasIntent {
+    Write(WriteRequest),
+    Select(Option<Selection>),
+    /// Move the camera by a screen delta (a pan drag).
+    PanBy(egui::Vec2),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerButton {
+    Primary,
+    Middle,
+    Secondary,
+}
+
+impl PointerButton {
+    pub fn from_egui(button: egui::PointerButton) -> Option<Self> {
+        match button {
+            egui::PointerButton::Primary => Some(Self::Primary),
+            egui::PointerButton::Middle => Some(Self::Middle),
+            egui::PointerButton::Secondary => Some(Self::Secondary),
+            egui::PointerButton::Extra1 | egui::PointerButton::Extra2 => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Gesture {
+    Press {
+        pos: Pos2,
+        button: PointerButton,
+        time: f64,
+    },
+    Move {
+        pos: Pos2,
+        time: f64,
+    },
+    Release {
+        pos: Pos2,
+        time: f64,
+    },
+    DoubleClick {
+        pos: Pos2,
+    },
+    /// A press and release in place.
+    #[cfg_attr(not(test), expect(dead_code, reason = "Space::show sends presses and releases; tests click"))]
+    Click {
+        pos: Pos2,
+    },
+}
+
+/// A card as the gesture sees it at drag start.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardAt {
+    pub folder: String,
+    /// The folder-local rect it is drawn at (placement memo included).
+    pub rect: layout::Rect,
+    /// No x/y in its frontmatter: the rect is a computed placement.
+    pub computed: bool,
+}
+
+/// What the state machine needs to know about the canvas.
+pub trait Place {
+    fn card(&self, rel: &str) -> Option<CardAt>;
+    /// A screen point in `folder`'s local units.
+    fn local(&self, folder: &str, pos: Pos2) -> DVec2;
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+enum Drag {
+    #[default]
+    None,
+    /// Pressed, not yet moved DRAG_START_PX.
+    Pending {
+        hit: Hit,
+        start: Pos2,
+        button: PointerButton,
+    },
+    Pan {
+        last: Pos2,
+    },
+    MoveCard {
+        rel: String,
+        folder: String,
+        /// The pressed point minus the card's top-left, in local units.
+        grab: DVec2,
+        start: layout::Rect,
+    },
+    Resize {
+        rel: String,
+        folder: String,
+        press: DVec2,
+        start: layout::Rect,
+        computed: bool,
+    },
+}
+
+/// The pointer state of the canvas and the transient card overlay.
+#[derive(Debug, Default)]
+pub struct Interaction {
+    drag: Drag,
+    /// Live and in-flight card rects in folder-local units, by rel. Only
+    /// this changes while a card is dragged.
+    pub overlay: HashMap<String, layout::Rect>,
+    pointer: Option<Pos2>,
+}
+
+/// One decimal, as `frontmatter::format_num` writes it.
+fn round1(v: f64) -> f64 {
+    let r = (v * 10.0).round() / 10.0;
+    if r.is_finite() { r } else { v }
+}
+
+impl Interaction {
+    /// A button press over `hit`. A second button while one is held is ignored.
+    pub fn on_press(&mut self, hit: Hit, pos: Pos2, button: PointerButton) {
+        if self.drag != Drag::None || !pos.is_finite() {
+            return;
+        }
+        self.pointer = Some(pos);
+        self.drag = match button {
+            PointerButton::Primary | PointerButton::Middle => Drag::Pending {
+                hit,
+                start: pos,
+                button,
+            },
+            PointerButton::Secondary => Drag::None,
+        };
+    }
+
+    /// A pointer move: no write is ever sent from here.
+    pub fn on_move(&mut self, pos: Pos2, place: &dyn Place) -> Vec<CanvasIntent> {
+        if !pos.is_finite() {
+            return Vec::new();
+        }
+        self.pointer = Some(pos);
+        if let Drag::Pending { hit, start, button } = &self.drag {
+            if (pos - *start).length() < DRAG_START_PX {
+                return Vec::new();
+            }
+            let start = *start;
+            self.drag = match (button, hit) {
+                (PointerButton::Middle, _) => Drag::Pan { last: start },
+                (_, Hit::Card { rel, part: CardPart::Title | CardPart::Body { .. } }) => {
+                    match self.card(rel, place) {
+                        Some(card) => {
+                            let at = place.local(&card.folder, start);
+                            Drag::MoveCard {
+                                rel: rel.clone(),
+                                grab: at - DVec2::new(card.rect.x, card.rect.y),
+                                folder: card.folder,
+                                start: card.rect,
+                            }
+                        }
+                        None => Drag::None,
+                    }
+                }
+                (_, Hit::Card { rel, part: CardPart::Resize }) => match self.card(rel, place) {
+                    Some(card) => Drag::Resize {
+                        rel: rel.clone(),
+                        press: place.local(&card.folder, start),
+                        folder: card.folder,
+                        start: card.rect,
+                        computed: card.computed,
+                    },
+                    None => Drag::None,
+                },
+                (_, Hit::Empty { .. } | Hit::FolderHeader { .. }) => Drag::Pan { last: start },
+                // Ports and edges start link gestures from 03-07.
+                _ => Drag::None,
+            };
+        }
+        match &mut self.drag {
+            Drag::Pan { last } => {
+                let delta = pos - *last;
+                *last = pos;
+                if delta == egui::Vec2::ZERO {
+                    Vec::new()
+                } else {
+                    vec![CanvasIntent::PanBy(delta)]
+                }
+            }
+            Drag::MoveCard {
+                rel,
+                folder,
+                grab,
+                start,
+                ..
+            } => {
+                let p = place.local(folder, pos) - *grab;
+                if p.is_finite() {
+                    let r = layout::Rect {
+                        x: p.x,
+                        y: p.y,
+                        ..*start
+                    };
+                    self.overlay.insert(rel.clone(), r);
+                }
+                Vec::new()
+            }
+            Drag::Resize {
+                rel,
+                folder,
+                press,
+                start,
+                ..
+            } => {
+                let d = place.local(folder, pos) - *press;
+                if d.is_finite() {
+                    let r = layout::Rect {
+                        w: (start.w + d.x).max(MIN_CARD_W),
+                        h: (start.h + d.y).max(MIN_CARD_H),
+                        ..*start
+                    };
+                    self.overlay.insert(rel.clone(), r);
+                }
+                Vec::new()
+            }
+            Drag::None | Drag::Pending { .. } => Vec::new(),
+        }
+    }
+
+    /// The button went up: a click selects, a pan ends, a card move or
+    /// resize sends one SetLayout when its rounded rect changed.
+    pub fn on_release(&mut self, pos: Pos2, place: &dyn Place) -> Vec<CanvasIntent> {
+        let mut out = self.on_move(pos, place);
+        out.retain(|i| matches!(i, CanvasIntent::PanBy(_)));
+        match std::mem::take(&mut self.drag) {
+            Drag::None | Drag::Pan { .. } => {}
+            Drag::Pending { hit, button, .. } => {
+                if button == PointerButton::Primary {
+                    match hit {
+                        Hit::Card { rel, .. } => {
+                            out.push(CanvasIntent::Select(Some(Selection::Card(rel))))
+                        }
+                        Hit::Empty { .. } => out.push(CanvasIntent::Select(None)),
+                        _ => {}
+                    }
+                }
+            }
+            Drag::MoveCard { rel, start, .. } => {
+                let now = self.overlay.get(&rel).copied().unwrap_or(start);
+                let (x, y) = (round1(now.x), round1(now.y));
+                if x == round1(start.x) && y == round1(start.y) {
+                    self.overlay.remove(&rel);
+                } else {
+                    self.overlay.insert(rel.clone(), layout::Rect { x, y, ..start });
+                    let patch = LayoutPatch {
+                        x: Some(x),
+                        y: Some(y),
+                        ..Default::default()
+                    };
+                    out.push(layout_write(Op::MoveCard, &rel, patch));
+                }
+                out.push(CanvasIntent::Select(Some(Selection::Card(rel))));
+            }
+            Drag::Resize {
+                rel,
+                start,
+                computed,
+                ..
+            } => {
+                let now = self.overlay.get(&rel).copied().unwrap_or(start);
+                let (w, h) = (round1(now.w), round1(now.h));
+                if w == round1(start.w) && h == round1(start.h) {
+                    self.overlay.remove(&rel);
+                } else {
+                    // A computed card also gets its x/y, so it never jumps.
+                    let (x, y) = if computed {
+                        (round1(start.x), round1(start.y))
+                    } else {
+                        (start.x, start.y)
+                    };
+                    self.overlay.insert(rel.clone(), layout::Rect { x, y, w, h });
+                    let patch = LayoutPatch {
+                        x: computed.then_some(x),
+                        y: computed.then_some(y),
+                        w: Some(w),
+                        h: Some(h),
+                        ..Default::default()
+                    };
+                    out.push(layout_write(Op::ResizeCard, &rel, patch));
+                }
+                out.push(CanvasIntent::Select(Some(Selection::Card(rel))));
+            }
+        }
+        out
+    }
+
+    /// Empty canvas or a folder frame body, in any folder: one positioned
+    /// Untitled note there. Other hits do nothing here.
+    pub fn on_double_click(&mut self, hit: &Hit, index: &VaultIndex) -> Vec<CanvasIntent> {
+        match hit {
+            Hit::Empty { folder, local } if local.is_finite() => {
+                self.drag = Drag::None;
+                vec![CanvasIntent::Write(create_note_request(index, folder, *local))]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Drops a live card move or resize and its overlay; true when one was
+    /// cancelled. A pending press or a pan just ends.
+    #[cfg_attr(not(test), expect(dead_code, reason = "Esc is wired by 03-05 Task 2"))]
+    pub fn cancel(&mut self) -> bool {
+        match std::mem::take(&mut self.drag) {
+            Drag::MoveCard { rel, .. } | Drag::Resize { rel, .. } => {
+                self.overlay.remove(&rel);
+                true
+            }
+            Drag::None | Drag::Pending { .. } | Drag::Pan { .. } => false,
+        }
+    }
+
+    /// Reapplies the last pointer position (after the camera auto-pans).
+    #[expect(dead_code, reason = "auto-pan is wired by 03-05 Task 2")]
+    pub fn refresh(&mut self, place: &dyn Place) {
+        if let Some(pos) = self.pointer {
+            self.on_move(pos, place);
+        }
+    }
+
+    /// A button is down on the canvas.
+    pub fn is_armed(&self) -> bool {
+        self.drag != Drag::None
+    }
+
+    pub fn is_panning(&self) -> bool {
+        matches!(self.drag, Drag::Pan { .. })
+    }
+
+    #[expect(dead_code, reason = "cursors are wired by 03-05 Task 2")]
+    pub fn is_resizing(&self) -> bool {
+        matches!(self.drag, Drag::Resize { .. })
+    }
+
+    /// The card being moved or resized.
+    #[expect(dead_code, reason = "drag z-order is wired by 03-05 Task 2")]
+    pub fn dragged(&self) -> Option<&str> {
+        match &self.drag {
+            Drag::MoveCard { rel, .. } | Drag::Resize { rel, .. } => Some(rel),
+            _ => None,
+        }
+    }
+
+    pub fn pointer(&self) -> Option<Pos2> {
+        self.pointer
+    }
+
+    /// The card as drawn: an in-flight overlay wins over the snapshot.
+    fn card(&self, rel: &str, place: &dyn Place) -> Option<CardAt> {
+        let mut card = place.card(rel)?;
+        if let Some(r) = self.overlay.get(rel) {
+            card.rect = *r;
+        }
+        Some(card)
+    }
+}
+
+fn layout_write(op: Op, rel: &str, patch: LayoutPatch) -> CanvasIntent {
+    CanvasIntent::Write(WriteRequest {
+        kind: WriteKind::Edit(op),
+        cmds: vec![VaultCmd::SetLayout {
+            rel: rel.to_owned(),
+            patch,
+        }],
+    })
+}
+
+/// `Untitled.md`, then `Untitled 1.md`, `Untitled 2.md` … in `folder`,
+/// skipping any name the index holds (case-insensitively).
+pub fn unique_untitled(index: &VaultIndex, folder: &str) -> String {
+    let taken: HashSet<String> = index.notes.keys().map(|rel| key(rel)).collect();
+    let prefix = if folder.is_empty() {
+        String::new()
+    } else {
+        format!("{folder}/")
+    };
+    (0u64..)
+        .map(|n| match n {
+            0 => format!("{prefix}Untitled.md"),
+            n => format!("{prefix}Untitled {n}.md"),
+        })
+        .find(|rel| !taken.contains(&key(rel)))
+        .expect("an unused Untitled name")
+}
+
+/// One CreateNote whose body already holds x/y for a default-size card
+/// centred on `center` (folder-local): one write, one watcher echo.
+pub fn create_note_request(index: &VaultIndex, folder: &str, center: DVec2) -> WriteRequest {
+    let patch = LayoutPatch {
+        x: Some(center.x - CARD_W / 2.0),
+        y: Some(center.y - CARD_H / 2.0),
+        ..Default::default()
+    };
+    let body = splice_layout("", &patch).ok().flatten().unwrap_or_default();
+    WriteRequest {
+        kind: WriteKind::Edit(Op::CreateNote),
+        cmds: vec![VaultCmd::CreateNote {
+            rel: unique_untitled(index, folder),
+            body,
+        }],
+    }
+}
+
+/// The camera's pan velocity (screen px/s, pointing into the canvas) while
+/// a card drag sits in the edge band: linear from 0 at AUTO_PAN_BAND in to
+/// AUTO_PAN_MAX at the edge.
+#[cfg_attr(not(test), expect(dead_code, reason = "auto-pan is wired by 03-05 Task 2"))]
+pub fn auto_pan_velocity(pos: Pos2, canvas: egui::Rect) -> egui::Vec2 {
+    fn axis(p: f32, lo: f32, hi: f32) -> f32 {
+        let ramp = |d: f32| AUTO_PAN_MAX * (1.0 - d.max(0.0) / AUTO_PAN_BAND).max(0.0);
+        let (from_lo, from_hi) = (p - lo, hi - p);
+        if from_lo < AUTO_PAN_BAND && from_lo <= from_hi {
+            ramp(from_lo)
+        } else if from_hi < AUTO_PAN_BAND {
+            -ramp(from_hi)
+        } else {
+            0.0
+        }
+    }
+    if !pos.is_finite() || !canvas.is_finite() {
+        return egui::Vec2::ZERO;
+    }
+    egui::vec2(
+        axis(pos.x, canvas.min.x, canvas.max.x),
+        axis(pos.y, canvas.min.y, canvas.max.y),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::space::test_support::{index_of, nested_view};
+    use tapestry_vault::frontmatter;
+
+    /// One px per local unit, every folder at the screen origin; cards
+    /// from the nested fixture.
+    struct Flat(std::sync::Arc<VaultIndex>);
+
+    impl Place for Flat {
+        fn card(&self, rel: &str) -> Option<CardAt> {
+            let n = self.0.notes.get(rel)?;
+            Some(CardAt {
+                folder: n.folder.clone(),
+                rect: n.placed,
+                computed: n.rect.is_none(),
+            })
+        }
+        fn local(&self, _folder: &str, pos: Pos2) -> DVec2 {
+            DVec2::new(pos.x as f64, pos.y as f64)
+        }
+    }
+
+    fn flat() -> Flat {
+        Flat(index_of(&nested_view()))
+    }
+
+    fn body_hit(rel: &str) -> Hit {
+        Hit::Card {
+            rel: rel.into(),
+            part: CardPart::Body { line: None },
+        }
+    }
+
+    fn writes(intents: &[CanvasIntent]) -> Vec<&WriteRequest> {
+        intents
+            .iter()
+            .filter_map(|i| match i {
+                CanvasIntent::Write(w) => Some(w),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn the_patch(w: &WriteRequest, rel: &str) -> LayoutPatch {
+        match &w.cmds[..] {
+            [VaultCmd::SetLayout { rel: r, patch }] if r == rel => *patch,
+            other => panic!("not one SetLayout of {rel}: {other:?}"),
+        }
+    }
+
+    fn center(r: layout::Rect) -> Pos2 {
+        egui::pos2((r.x + r.w / 2.0) as f32, (r.y + r.h / 2.0) as f32)
+    }
+
+    #[test]
+    fn double_click_emits_one_create_in_the_folder_under_the_pointer() {
+        let index = index_of(&nested_view());
+        let mut it = Interaction::default();
+        let hit = Hit::Empty {
+            folder: "A/B".into(),
+            local: DVec2::new(500.0, 300.0),
+        };
+        let out = it.on_double_click(&hit, &index);
+        assert_eq!(out.len(), 1, "{out:?}");
+        let w = writes(&out);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].kind, WriteKind::Edit(Op::CreateNote));
+        let [VaultCmd::CreateNote { rel, body }] = &w[0].cmds[..] else {
+            panic!("{:?}", w[0].cmds);
+        };
+        assert_eq!(rel, "A/B/Untitled.md");
+        let layout = frontmatter::read_layout(&frontmatter::split(body));
+        assert_eq!((layout.x, layout.y), (Some(385.0), Some(225.0)), "{body}");
+
+        // With A/B/Untitled.md taken (in any case), the next is Untitled 1.
+        let mut scan = tapestry_vault::scan(&crate::space::test_support::fixture_root()).unwrap();
+        for rel in ["A/B/untitled.md", "Untitled.md", "Untitled 1.md"] {
+            scan.notes.push(tapestry_vault::scan::ScannedNote {
+                rel: rel.into(),
+                text: Some(String::new()),
+                status: tapestry_vault::scan::NoteStatus::Ok,
+                len: 0,
+                mtime_ms: None,
+                birth_ms: None,
+                hash: 0,
+            });
+        }
+        let taken = VaultIndex::build(&scan);
+        let out = it.on_double_click(&hit, &taken);
+        let [VaultCmd::CreateNote { rel, .. }] = &writes(&out)[0].cmds[..] else {
+            unreachable!()
+        };
+        assert_eq!(rel, "A/B/Untitled 1.md");
+        assert_eq!(unique_untitled(&taken, ""), "Untitled 2.md");
+
+        // The root: no folder prefix.
+        let root = Hit::Empty {
+            folder: String::new(),
+            local: DVec2::new(0.0, 0.0),
+        };
+        let out = it.on_double_click(&root, &index);
+        let [VaultCmd::CreateNote { rel, .. }] = &writes(&out)[0].cmds[..] else {
+            unreachable!()
+        };
+        assert_eq!(rel, "Untitled.md");
+
+        // Cards and headers create nothing.
+        assert!(it.on_double_click(&body_hit("A/Beta.md"), &index).is_empty());
+        assert!(
+            it.on_double_click(&Hit::FolderHeader { folder: "A".into() }, &index)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn write_count_zero_per_drag_frame_one_on_release() {
+        let place = flat();
+        let beta = place.card("A/Beta.md").unwrap().rect;
+        let mut it = Interaction::default();
+        let p0 = center(beta);
+        it.on_press(body_hit("A/Beta.md"), p0, PointerButton::Primary);
+        for step in 1..=20 {
+            let out = it.on_move(p0 + egui::vec2(3.0 * step as f32, 0.0), &place);
+            assert!(writes(&out).is_empty(), "frame {step}: {out:?}");
+        }
+        let live = it.overlay["A/Beta.md"];
+        assert!((live.x - (beta.x + 60.0)).abs() < 1e-3, "{live:?}");
+        let out = it.on_release(p0 + egui::vec2(60.0, 0.0), &place);
+        let w = writes(&out);
+        assert_eq!(w.len(), 1, "{out:?}");
+        assert_eq!(w[0].kind, WriteKind::Edit(Op::MoveCard));
+        let patch = the_patch(w[0], "A/Beta.md");
+        assert_eq!(
+            patch,
+            LayoutPatch {
+                x: Some(round1(live.x)),
+                y: Some(round1(live.y)),
+                ..Default::default()
+            }
+        );
+        assert_eq!((patch.x, patch.y), (Some(360.0), Some(0.0)));
+        // The overlay holds the written rect until a snapshot shows it.
+        assert_eq!(it.overlay["A/Beta.md"].x, 360.0);
+        assert!(!it.is_armed());
+    }
+
+    #[test]
+    fn write_count_zero_for_a_click() {
+        let place = flat();
+        let beta = center(place.card("A/Beta.md").unwrap().rect);
+        let mut it = Interaction::default();
+        it.on_press(body_hit("A/Beta.md"), beta, PointerButton::Primary);
+        assert!(it.on_move(beta + egui::vec2(3.0, 2.0), &place).is_empty());
+        let out = it.on_release(beta + egui::vec2(4.0, 3.0), &place);
+        assert!(writes(&out).is_empty(), "{out:?}");
+        assert_eq!(
+            out,
+            vec![CanvasIntent::Select(Some(Selection::Card("A/Beta.md".into())))]
+        );
+        assert!(it.overlay.is_empty());
+
+        // A click on empty canvas clears the selection.
+        let empty = Hit::Empty {
+            folder: String::new(),
+            local: DVec2::ZERO,
+        };
+        it.on_press(empty, egui::pos2(-500.0, -500.0), PointerButton::Primary);
+        assert_eq!(
+            it.on_release(egui::pos2(-500.0, -500.0), &place),
+            vec![CanvasIntent::Select(None)]
+        );
+    }
+
+    #[test]
+    fn write_count_zero_for_a_drag_back_to_the_start() {
+        let place = flat();
+        let beta = center(place.card("A/Beta.md").unwrap().rect);
+        let mut it = Interaction::default();
+        it.on_press(body_hit("A/Beta.md"), beta, PointerButton::Primary);
+        for step in 1..=10 {
+            let out = it.on_move(beta + egui::vec2(20.0 * step as f32, 0.0), &place);
+            assert!(writes(&out).is_empty());
+        }
+        for step in (0..10).rev() {
+            it.on_move(beta + egui::vec2(20.0 * step as f32, 0.0), &place);
+        }
+        let out = it.on_release(beta + egui::vec2(0.04, -0.04), &place);
+        assert!(writes(&out).is_empty(), "{out:?}");
+        assert!(it.overlay.is_empty());
+    }
+
+    #[test]
+    fn resize_clamps_to_the_minimum_card_size() {
+        let place = flat();
+        let mut it = Interaction::default();
+        // Beta is positioned: only w/h are written.
+        let beta = place.card("A/Beta.md").unwrap().rect;
+        let grip = egui::pos2((beta.x + beta.w) as f32 - 4.0, (beta.y + beta.h) as f32 - 4.0);
+        let resize = |rel: &str| Hit::Card {
+            rel: rel.into(),
+            part: CardPart::Resize,
+        };
+        it.on_press(resize("A/Beta.md"), grip, PointerButton::Primary);
+        for step in 1..=10 {
+            let out = it.on_move(grip - egui::vec2(50.0, 50.0) * step as f32, &place);
+            assert!(writes(&out).is_empty());
+        }
+        let live = it.overlay["A/Beta.md"];
+        assert_eq!(
+            live,
+            layout::Rect {
+                x: beta.x,
+                y: beta.y,
+                w: MIN_CARD_W,
+                h: MIN_CARD_H
+            }
+        );
+        let out = it.on_release(grip - egui::vec2(500.0, 500.0), &place);
+        let w = writes(&out);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].kind, WriteKind::Edit(Op::ResizeCard));
+        assert_eq!(
+            the_patch(w[0], "A/Beta.md"),
+            LayoutPatch {
+                w: Some(120.0),
+                h: Some(80.0),
+                ..Default::default()
+            }
+        );
+
+        // Alpha is computed: its x/y are written too, so it stays put.
+        let alpha = place.card("A/Alpha.md").unwrap();
+        assert!(alpha.computed);
+        let a = alpha.rect;
+        let grip = egui::pos2((a.x + a.w) as f32 - 4.0, (a.y + a.h) as f32 - 4.0);
+        it.on_press(resize("A/Alpha.md"), grip, PointerButton::Primary);
+        it.on_move(grip - egui::vec2(500.0, 500.0), &place);
+        let out = it.on_release(grip - egui::vec2(500.0, 500.0), &place);
+        assert_eq!(
+            the_patch(writes(&out)[0], "A/Alpha.md"),
+            LayoutPatch {
+                x: Some(round1(a.x)),
+                y: Some(round1(a.y)),
+                w: Some(120.0),
+                h: Some(80.0),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn moving_an_unpositioned_card_writes_x_and_y_only() {
+        let place = flat();
+        let alpha = place.card("A/Alpha.md").unwrap();
+        assert!(alpha.computed);
+        let p0 = center(alpha.rect);
+        let mut it = Interaction::default();
+        it.on_press(body_hit("A/Alpha.md"), p0, PointerButton::Primary);
+        it.on_move(p0 + egui::vec2(40.0, 25.0), &place);
+        let out = it.on_release(p0 + egui::vec2(40.0, 25.0), &place);
+        let w = writes(&out);
+        assert_eq!(w.len(), 1);
+        assert_eq!(
+            the_patch(w[0], "A/Alpha.md"),
+            LayoutPatch {
+                x: Some(round1(alpha.rect.x + 40.0)),
+                y: Some(round1(alpha.rect.y + 25.0)),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn auto_pan_ramps_to_800_px_per_second_at_the_edge() {
+        let canvas = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let v = |x: f32, y: f32| auto_pan_velocity(egui::pos2(x, y), canvas);
+        assert_eq!(v(0.0, 300.0), egui::vec2(800.0, 0.0));
+        assert_eq!(v(800.0, 300.0), egui::vec2(-800.0, 0.0));
+        assert_eq!(v(400.0, 0.0), egui::vec2(0.0, 800.0));
+        assert_eq!(v(400.0, 600.0), egui::vec2(0.0, -800.0));
+        assert_eq!(v(16.0, 300.0), egui::vec2(400.0, 0.0));
+        assert_eq!(v(784.0, 300.0), egui::vec2(-400.0, 0.0));
+        assert_eq!(v(32.0, 300.0), egui::Vec2::ZERO);
+        assert_eq!(v(400.0, 300.0), egui::Vec2::ZERO);
+        assert_eq!(v(40.0, 568.0), egui::Vec2::ZERO);
+        // Past the edge it stays at the maximum.
+        assert_eq!(v(-20.0, 300.0), egui::vec2(800.0, 0.0));
+        assert_eq!(v(f32::NAN, 300.0), egui::Vec2::ZERO);
+    }
+
+    #[test]
+    fn esc_cancels_a_live_move_and_middle_drag_pans() {
+        let place = flat();
+        let beta = center(place.card("A/Beta.md").unwrap().rect);
+        let mut it = Interaction::default();
+        it.on_press(body_hit("A/Beta.md"), beta, PointerButton::Primary);
+        it.on_move(beta + egui::vec2(80.0, 0.0), &place);
+        assert!(it.overlay.contains_key("A/Beta.md"));
+        assert!(it.cancel());
+        assert!(it.overlay.is_empty() && !it.is_armed());
+        // The release after Esc writes nothing.
+        assert!(it.on_release(beta + egui::vec2(90.0, 0.0), &place).is_empty());
+        assert!(!it.cancel());
+
+        // A middle drag over a card pans by the pointer's travel.
+        it.on_press(body_hit("A/Beta.md"), beta, PointerButton::Middle);
+        assert!(it.on_move(beta + egui::vec2(3.0, 0.0), &place).is_empty());
+        assert_eq!(
+            it.on_move(beta + egui::vec2(10.0, 0.0), &place),
+            vec![CanvasIntent::PanBy(egui::vec2(10.0, 0.0))]
+        );
+        let out = it.on_release(beta + egui::vec2(12.0, 1.0), &place);
+        assert_eq!(out, vec![CanvasIntent::PanBy(egui::vec2(2.0, 1.0))]);
+        assert!(it.overlay.is_empty());
+    }
+
+    #[test]
+    fn op_labels_match_the_undo_copy() {
+        let all = [
+            (Op::CreateNote, "create note"),
+            (Op::MoveCard, "move card"),
+            (Op::ResizeCard, "resize card"),
+            (Op::Connect, "connect"),
+            (Op::EditDescription, "edit description"),
+            (Op::RemoveConnection, "remove connection"),
+            (Op::MoveFolder, "move folder"),
+        ];
+        for (op, label) in all {
+            assert_eq!(op.label(), label);
+        }
+    }
+}

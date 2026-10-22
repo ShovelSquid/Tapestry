@@ -1676,6 +1676,8 @@ impl eframe::App for App {
             }
             // Marks don't follow pan and zoom, so they never start over the canvas.
             let out = self.space.show(ui, &view);
+            // The space only queues writes; the worker's Store makes them.
+            self.space.pump(&self.vault_host);
             self.marks.keep_clear(out.canvas);
         }
         let explorer_shows = !self.destination.is_hosted();

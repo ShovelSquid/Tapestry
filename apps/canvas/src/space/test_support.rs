@@ -1,14 +1,15 @@
 //! Shared test views: the scanned nested fixture and synthetic vaults.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tapestry_vault::VaultIndex;
 use tapestry_vault::scan::{NoteStatus, Scan, ScannedNote};
 
-use super::Space;
-use crate::vault_host::{VaultSnapshot, VaultStatus, VaultView};
+use super::{Space, SpaceOutput};
+use crate::vault_host::{VaultHost, VaultSnapshot, VaultStatus, VaultView, WriteReport};
 
 /// The nested fixture vault from 03-01 (read only).
 pub fn fixture_root() -> PathBuf {
@@ -27,9 +28,84 @@ fn ready(root: PathBuf, index: VaultIndex) -> VaultView {
 
 /// Scans the nested fixture (read only) and indexes it.
 pub fn nested_view() -> VaultView {
-    let scan = tapestry_vault::scan(&fixture_root()).expect("scan the nested fixture");
+    nested_view_with(&[])
+}
+
+/// The nested fixture with `extra` `(rel, text)` notes added to the scan.
+pub fn nested_view_with(extra: &[(&str, &str)]) -> VaultView {
+    let mut scan = tapestry_vault::scan(&fixture_root()).expect("scan the nested fixture");
+    scan.notes.extend(extra.iter().map(|(rel, text)| scanned(rel, text)));
     let root = scan.root.clone();
     ready(root, VaultIndex::build(&scan))
+}
+
+fn scanned(rel: &str, text: &str) -> ScannedNote {
+    ScannedNote {
+        rel: rel.to_owned(),
+        text: Some(text.to_owned()),
+        status: NoteStatus::Ok,
+        len: text.len() as u64,
+        mtime_ms: None,
+        birth_ms: None,
+        hash: 0,
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("create the temp vault folder");
+    for entry in std::fs::read_dir(from).expect("read the fixture") {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copy a fixture file");
+        }
+    }
+}
+
+/// A fresh writable copy of the nested fixture under the temp folder.
+pub fn temp_nested_vault(label: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "tapestry-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    copy_tree(&fixture_root(), &root);
+    root
+}
+
+/// The host's view once `ready` holds (5 s deadline).
+pub fn wait_snapshot(host: &VaultHost, mut ready: impl FnMut(&VaultView) -> bool) -> VaultView {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = host.view();
+        if ready(&view) {
+            return view;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the vault never reached the state: {:?}",
+            view.status
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Pumps `space` until a write report arrives (5 s deadline); the last
+/// report of that pump.
+pub fn pump_until_report(space: &mut Space, host: &VaultHost) -> WriteReport {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(report) = space.pump(host).pop() {
+            return report;
+        }
+        assert!(Instant::now() < deadline, "no write report arrived");
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// A synthetic vault from `(rel, text)` notes. The root folder is always listed.
@@ -141,6 +217,19 @@ impl Headless {
         now: f64,
         events: Vec<egui::Event>,
     ) -> Vec<egui::epaint::Shape> {
+        self.run(space, view, canvas, now, events).0
+    }
+
+    /// Like [`Headless::frame`], with what `Space::show` returned.
+    pub fn run(
+        &mut self,
+        space: &mut Space,
+        view: &VaultView,
+        canvas: egui::Rect,
+        now: f64,
+        events: Vec<egui::Event>,
+    ) -> (Vec<egui::epaint::Shape>, SpaceOutput) {
+        let mut out = None;
         let mut output = self.ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(canvas),
@@ -149,7 +238,7 @@ impl Headless {
                 ..Default::default()
             },
             |ui| {
-                space.show(ui, view);
+                out = Some(space.show(ui, view));
             },
         );
         // Headless: no renderer takes the font atlas upload.
@@ -158,7 +247,7 @@ impl Headless {
         for clipped in output.shapes {
             flatten(clipped.shape, &mut shapes);
         }
-        shapes
+        (shapes, out.expect("show ran"))
     }
 }
 

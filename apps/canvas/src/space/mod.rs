@@ -8,10 +8,12 @@
 pub mod camera;
 pub mod cards;
 pub mod frames;
+pub mod interact;
 pub mod pick;
 #[cfg(test)]
 pub mod test_support;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -23,9 +25,10 @@ use tapestry_vault::index::{NoteMeta, key};
 use tapestry_vault::layout;
 
 use crate::shell::{NavigationKind, NavigationTarget, workspace_overlay_rects};
-use crate::vault_host::{VaultStatus, VaultView};
+use crate::vault_host::{VaultStatus, VaultView, WriteReport};
 use camera::{Camera, Fly, WHEEL_ZOOM_RATE};
 use frames::Frames;
+use interact::{CanvasIntent, CardAt, Gesture, Interaction, Op, Place, WriteKind, WriteRequest};
 use pick::{CardPart, Drawn, Hit, Item};
 
 /// Connection elements only (UI-SPEC accent).
@@ -46,6 +49,9 @@ pub const FOLDER_FIT: f64 = 0.9;
 const COPY_LOADING: &str = "Loading vault…";
 const COPY_OPEN_FAILED: &str =
     "Couldn’t open this folder. Check that it exists and is readable, then choose another folder.";
+const COPY_EMPTY_HEADING: &str = "This vault is empty";
+const COPY_EMPTY_BODY: &str =
+    "Double-click anywhere to add your first note, or press Cmd-K and choose New note.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selection {
@@ -89,8 +95,14 @@ pub struct Space {
     /// A navigation waiting for the next `prepare`, and whether it flies.
     pending: Option<(NavigationTarget, bool)>,
     fly: Option<Fly>,
-    /// A primary drag that started on empty canvas or a frame body.
-    panning: bool,
+    /// Pointer gestures and the transient card overlay.
+    interaction: Interaction,
+    /// Writes waiting for the next `pump`.
+    outbox: Vec<WriteRequest>,
+    /// Sent writes by ticket, until their report arrives.
+    in_flight: BTreeMap<u64, WriteRequest>,
+    /// A created note to select once a snapshot holds it.
+    pending_select: Option<String>,
 }
 
 impl Default for Space {
@@ -105,7 +117,10 @@ impl Default for Space {
             selection: None,
             pending: None,
             fly: None,
-            panning: false,
+            interaction: Interaction::default(),
+            outbox: Vec::new(),
+            in_flight: BTreeMap::new(),
+            pending_select: None,
         }
     }
 }
@@ -145,7 +160,11 @@ impl Space {
             self.selection = None;
             self.pending = None;
             self.fly = None;
-            self.panning = false;
+            self.interaction = Interaction::default();
+            // Writes and reports of the old vault are no longer ours.
+            self.outbox.clear();
+            self.in_flight.clear();
+            self.pending_select = None;
             self.root = Some(snapshot.root.clone());
             self.index = None;
         }
@@ -165,6 +184,13 @@ impl Space {
             };
             if !kept {
                 self.selection = None;
+            }
+            // A created note is selected as soon as its file is indexed.
+            if let Some(rel) = &self.pending_select
+                && index.notes.contains_key(rel)
+            {
+                self.selection = Some(Selection::Card(rel.clone()));
+                self.pending_select = None;
             }
             self.index = Some(index.clone());
         }
@@ -310,6 +336,91 @@ impl Space {
         pick::pick(&self.items, &self.frames, &self.camera, self.canvas, pos)
     }
 
+    /// Feeds one pointer gesture to the state machine, picking against the
+    /// last prepared visible list. Writes go to the outbox for `pump`.
+    pub fn apply_gesture(&mut self, view: &VaultView, gesture: Gesture, now: f64) {
+        let _ = now;
+        let Some(index) = self.sync(view) else {
+            return;
+        };
+        let place = SpacePlace {
+            index: &index,
+            frames: &self.frames,
+            camera: &self.camera,
+            canvas: self.canvas,
+        };
+        let intents = match gesture {
+            Gesture::Press { pos, button, .. } => {
+                self.fly = None;
+                let hit = pick::pick(&self.items, &self.frames, &self.camera, self.canvas, pos);
+                self.interaction.on_press(hit, pos, button);
+                Vec::new()
+            }
+            Gesture::Move { pos, .. } => self.interaction.on_move(pos, &place),
+            Gesture::Release { pos, .. } => self.interaction.on_release(pos, &place),
+            Gesture::Click { pos } => {
+                let hit = pick::pick(&self.items, &self.frames, &self.camera, self.canvas, pos);
+                self.interaction.on_press(hit, pos, interact::PointerButton::Primary);
+                self.interaction.on_release(pos, &place)
+            }
+            Gesture::DoubleClick { pos } => {
+                let hit = pick::pick(&self.items, &self.frames, &self.camera, self.canvas, pos);
+                self.interaction.on_double_click(&hit, &index)
+            }
+        };
+        for intent in intents {
+            match intent {
+                CanvasIntent::Write(request) => self.outbox.push(request),
+                CanvasIntent::Select(selection) => self.selection = selection,
+                CanvasIntent::PanBy(delta) => self.apply_view_input(ViewInput::PanBy(delta)),
+            }
+        }
+    }
+
+    /// Sends queued writes to the worker, then takes every report that has
+    /// arrived. Returns those reports (tests wait on them).
+    pub fn pump(&mut self, host: &crate::vault_host::VaultHost) -> Vec<WriteReport> {
+        for request in std::mem::take(&mut self.outbox) {
+            match host.write(request.cmds.clone()) {
+                Ok(ticket) => {
+                    self.in_flight.insert(ticket, request);
+                }
+                // No worker: nothing was written.
+                Err(_) => self.write_failed(&request),
+            }
+        }
+        let reports = host.drain_reports();
+        for report in &reports {
+            self.on_report(report);
+        }
+        reports
+    }
+
+    /// What became of a sent write.
+    pub fn on_report(&mut self, report: &WriteReport) {
+        let Some(request) = self.in_flight.remove(&report.ticket) else {
+            return;
+        };
+        if report.failure.is_some() {
+            self.write_failed(&request);
+            return;
+        }
+        if request.kind == WriteKind::Edit(Op::CreateNote)
+            && let Some(tapestry_vault::VaultCmd::CreateNote { rel, .. }) = request.cmds.first()
+        {
+            self.pending_select = Some(rel.clone());
+        }
+    }
+
+    /// A write that failed or was never sent: its cards snap back.
+    fn write_failed(&mut self, request: &WriteRequest) {
+        for cmd in &request.cmds {
+            if let tapestry_vault::VaultCmd::SetLayout { rel, .. } = cmd {
+                self.interaction.overlay.remove(rel);
+            }
+        }
+    }
+
     /// The graph destination: input, then `prepare`, then the cards.
     /// No keys are bound here; Cmd-plus, Cmd-minus and Cmd-0 stay egui's UI zoom.
     pub fn show(&mut self, ui: &mut egui::Ui, view: &VaultView) -> SpaceOutput {
@@ -338,21 +449,56 @@ impl Space {
             self.fly = None;
         }
 
-        // Pan: primary drag that started on empty canvas or a frame body,
-        // middle drag anywhere.
-        if !response.dragged() {
-            self.panning = false;
-        }
-        if response.drag_started_by(egui::PointerButton::Primary) {
-            let origin = ui.input(|i| i.pointer.press_origin());
-            self.panning = origin.is_some_and(|p| matches!(self.pick(p), Hit::Empty { .. }));
-        }
-        let middle = response.dragged_by(egui::PointerButton::Middle);
-        if middle || (self.panning && response.dragged_by(egui::PointerButton::Primary)) {
-            let delta = response.drag_delta();
-            if delta != egui::Vec2::ZERO {
-                self.apply_view_input(ViewInput::PanBy(delta));
+        // Pointer gestures in event order. A press counts only where the
+        // canvas is the top layer (not under a popup, notice or window).
+        let layer = ui.layer_id();
+        let ours = |pos: egui::Pos2| {
+            canvas.contains(pos)
+                && ui
+                    .ctx()
+                    .layer_id_at(pos)
+                    .is_none_or(|l| l == layer || l.order == egui::Order::Background)
+        };
+        let (events, any_down) = ui.input(|i| (i.events.clone(), i.pointer.any_down()));
+        for event in events {
+            let gesture = match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    ..
+                } if ours(pos) => interact::PointerButton::from_egui(button).map(|button| {
+                    Gesture::Press {
+                        pos,
+                        button,
+                        time: now,
+                    }
+                }),
+                egui::Event::PointerMoved(pos) if self.interaction.is_armed() => {
+                    Some(Gesture::Move { pos, time: now })
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    pressed: false,
+                    ..
+                } if self.interaction.is_armed() => Some(Gesture::Release { pos, time: now }),
+                _ => None,
+            };
+            if let Some(gesture) = gesture {
+                self.apply_gesture(view, gesture, now);
             }
+        }
+        // A release egui never reported (the pointer left the window).
+        if self.interaction.is_armed()
+            && !any_down
+            && let Some(pos) = self.interaction.pointer()
+        {
+            self.apply_gesture(view, Gesture::Release { pos, time: now }, now);
+        }
+        if response.double_clicked()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            self.apply_gesture(view, Gesture::DoubleClick { pos }, now);
         }
 
         // Zoom at the pointer: pinch or Cmd+wheel, else the vertical wheel.
@@ -366,24 +512,13 @@ impl Space {
             }
         }
 
-        // Click: select the card under the pointer, or clear on empty canvas.
-        if response.clicked()
-            && let Some(pos) = response.interact_pointer_pos()
-        {
-            match self.pick(pos) {
-                Hit::Card { rel, .. } => self.selection = Some(Selection::Card(rel)),
-                Hit::Empty { .. } => self.selection = None,
-                _ => {}
-            }
-        }
-
         self.prepare(view, canvas, now);
-        if self.fly.is_some() || self.pending.is_some() {
+        if self.fly.is_some() || self.pending.is_some() || !self.in_flight.is_empty() {
             ui.ctx().request_repaint();
         }
 
         let hover = response.hover_pos().map(|p| self.pick(p));
-        if self.panning || middle {
+        if self.interaction.is_panning() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         } else if matches!(hover, Some(Hit::Card { .. })) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -454,7 +589,56 @@ impl Space {
             }
             VaultStatus::Loading | VaultStatus::Ready => {}
         }
+        if view.status == VaultStatus::Ready
+            && let Some(index) = &self.index
+            && index.notes.keys().all(|rel| frames::is_folder_note(rel))
+        {
+            paint_empty_state(&painter, canvas);
+        }
         SpaceOutput { canvas }
+    }
+}
+
+/// The empty-vault heading and hint, centred on the canvas.
+fn paint_empty_state(painter: &egui::Painter, canvas: egui::Rect) {
+    let c = canvas.center();
+    painter.text(
+        c - egui::vec2(0.0, 4.0),
+        egui::Align2::CENTER_BOTTOM,
+        COPY_EMPTY_HEADING,
+        crate::title(20.0),
+        crate::INK,
+    );
+    painter.text(
+        c + egui::vec2(0.0, 4.0),
+        egui::Align2::CENTER_TOP,
+        COPY_EMPTY_BODY,
+        egui::FontId::proportional(14.0),
+        crate::MUTED,
+    );
+}
+
+/// The space's view of the canvas for the gesture state machine.
+struct SpacePlace<'a> {
+    index: &'a VaultIndex,
+    frames: &'a Frames,
+    camera: &'a Camera,
+    canvas: egui::Rect,
+}
+
+impl Place for SpacePlace<'_> {
+    fn card(&self, rel: &str) -> Option<CardAt> {
+        let note = self.index.notes.get(rel)?;
+        Some(CardAt {
+            folder: note.folder.clone(),
+            rect: rect_of(note),
+            computed: note.rect.is_none(),
+        })
+    }
+
+    fn local(&self, folder: &str, pos: egui::Pos2) -> DVec2 {
+        let f = self.frames.frame(&self.camera.focus);
+        self.camera.from_screen(f, self.frames.frame(folder), pos, self.canvas)
     }
 }
 
@@ -464,8 +648,12 @@ mod tests {
     use crate::shell::{
         ExplorerRow, PaletteAction, explorer_navigation_target, explorer_rows, palette_entries,
     };
-    use crate::vault_host::VaultSnapshot;
-    use test_support::{canvas, index_of, nested_view, paint, view_of};
+    use crate::vault_host::{VaultHost, VaultSnapshot};
+    use tapestry_vault::frontmatter;
+    use test_support::{
+        canvas, index_of, nested_view, paint, pump_until_report, temp_nested_vault, view_of,
+        wait_snapshot,
+    };
 
     fn assert_near(actual: egui::Pos2, expected: egui::Pos2, tolerance: f32) {
         assert!(
@@ -520,6 +708,128 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn round1(v: f64) -> f64 {
+        (v * 10.0).round() / 10.0
+    }
+
+    /// Every text shape's string with its screen rect.
+    fn text_shapes(shapes: &[egui::epaint::Shape]) -> Vec<(&egui::epaint::TextShape, egui::Rect)> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::Text(t) => Some((t, t.galley.rect.translate(t.pos.to_vec2()))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A host on a fresh copy of the nested fixture, once its first
+    /// snapshot is ready.
+    fn host_on_copy(label: &str) -> (PathBuf, VaultHost, VaultView) {
+        let root = temp_nested_vault(label);
+        let host = VaultHost::start_at(root.clone(), egui::Context::default());
+        let view = wait_snapshot(&host, |v| {
+            v.status == VaultStatus::Ready && v.snapshot.is_some()
+        });
+        (root, host, view)
+    }
+
+    fn has_note(rel: &str) -> impl FnMut(&VaultView) -> bool + '_ {
+        move |v| v.snapshot.as_ref().is_some_and(|s| s.index.notes.contains_key(rel))
+    }
+
+    /// A screen point in `folder`'s frame on no card or header.
+    fn empty_point_in(space: &Space, folder: &str) -> egui::Pos2 {
+        let frame = space.frames.screen_rect(&space.camera, folder, canvas()).unwrap();
+        for fy in 1..20 {
+            for fx in 1..20 {
+                let p = frame.lerp_inside(egui::vec2(fx as f32 / 20.0, fy as f32 / 20.0));
+                if canvas().contains(p)
+                    && matches!(space.pick(p), Hit::Empty { folder: f, .. } if f == folder)
+                {
+                    return p;
+                }
+            }
+        }
+        panic!("no empty point in {folder}'s frame")
+    }
+
+    #[test]
+    fn double_click_on_empty_canvas_creates_a_note_end_to_end() {
+        let (root, host, view) = host_on_copy("space-create");
+        let mut space = Space::default();
+        assert!(space.navigate_now(&view, NavigationTarget::new(NavigationKind::Folder, "A/B")));
+        space.prepare(&view, canvas(), 0.0);
+        let pos = empty_point_in(&space, "A/B");
+        let Hit::Empty { local, .. } = space.pick(pos) else {
+            unreachable!()
+        };
+        space.apply_gesture(&view, Gesture::DoubleClick { pos }, 0.0);
+        assert_eq!(space.outbox.len(), 1);
+        let report = pump_until_report(&mut space, &host);
+        assert_eq!(report.failure, None, "{report:?}");
+        assert!(space.outbox.is_empty() && space.in_flight.is_empty());
+
+        let text = std::fs::read_to_string(root.join("A/B/Untitled.md")).unwrap();
+        let layout = frontmatter::read_layout(&frontmatter::split(&text));
+        assert!(layout.created.is_some(), "{text}");
+        assert_eq!(layout.x, Some(round1(local.x - 115.0)), "{text}");
+        assert_eq!(layout.y, Some(round1(local.y - 75.0)), "{text}");
+        assert_eq!(text.matches("---").count(), 2, "one frontmatter block: {text}");
+
+        let view = wait_snapshot(&host, has_note("A/B/Untitled.md"));
+        space.prepare(&view, canvas(), 0.1);
+        assert_eq!(
+            space.selection(),
+            Some(&Selection::Card("A/B/Untitled.md".into()))
+        );
+        let card = space.card_screen_rect("A/B/Untitled.md").expect("the new card is drawn");
+        let k = space.ppl("A/B") as f32;
+        assert_near(card.center(), pos, 0.1 * k + 1e-3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_vault_shows_the_empty_state_copy() {
+        let view = view_of(&[], Vec::new());
+        let mut space = Space::default();
+        let shapes = paint(&mut space, &view, canvas(), 0.0);
+        let texts = text_shapes(&shapes);
+        let find = |copy: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t.galley.text() == copy)
+                .unwrap_or_else(|| panic!("{copy:?} is not painted"))
+        };
+        let (heading, h) = find(COPY_EMPTY_HEADING);
+        let (body, b) = find(COPY_EMPTY_BODY);
+        assert_eq!(heading.galley.text(), "This vault is empty");
+        assert_eq!(
+            body.galley.text(),
+            "Double-click anywhere to add your first note, or press Cmd-K and choose New note."
+        );
+        let c = canvas().center();
+        assert!((h.center().x - c.x).abs() < 1.0 && (b.center().x - c.x).abs() < 1.0);
+        assert!(h.max.y <= c.y && b.min.y >= c.y, "{h:?} {b:?}");
+        let fmt = |t: &egui::epaint::TextShape| t.galley.job.sections[0].format.clone();
+        assert_eq!(fmt(heading).font_id, crate::title(20.0));
+        assert_eq!(fmt(heading).color, crate::INK);
+        assert_eq!(fmt(body).font_id, egui::FontId::proportional(14.0));
+        assert_eq!(fmt(body).color, crate::MUTED);
+
+        // A double-click there still creates a note at the root.
+        space.apply_gesture(&view, Gesture::DoubleClick { pos: c }, 0.1);
+        assert!(matches!(
+            &space.outbox[..],
+            [WriteRequest { cmds, .. }]
+                if matches!(&cmds[..], [tapestry_vault::VaultCmd::CreateNote { rel, .. }] if rel == "Untitled.md")
+        ));
+
+        // Any note hides the copy.
+        let shapes = paint(&mut Space::default(), &nested_view(), canvas(), 0.0);
+        assert!(text_shapes(&shapes).iter().all(|(t, _)| t.galley.text() != COPY_EMPTY_HEADING));
     }
 
     #[test]
