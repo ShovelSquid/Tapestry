@@ -70,12 +70,23 @@ Plans:
   4. Simulation (sim canvas + brushes + timeline + swarm), Rules, Files, Terminals, Notes and editor tabs each open full-window from the palette and pass a per-tool smoke checklist; highlight notes, tab notes and marks still work; screenshots (`TAPESTRY_VIEW`) can be captured from any view, not only while the sim is shown; terminals stay alive while hidden
   5. Esc returns from a tool to the canvas through one input router with a defined precedence (covered by a precedence test); the terminal exit chord is never sent to the PTY; sim shortcuts (Space, digits, Delete, Cmd-Z) fire only while the sim is shown
 
-**Plans**: 4/4 plans executed
+**Plans**: 4/5 plans executed
 Plans:
+**Wave 1**
 
 - [x] 02-01-PLAN.md — Tracer: open the selected vault off-frame and render its initial graph snapshot
+- [ ] 02-05-PLAN.md — Gap closure (SHELL-06): draw the workspace through the graph camera so explorer/palette selection centres the target
+
+**Wave 2** *(blocked on Wave 1 completion)*
+
 - [x] 02-02-PLAN.md — Add explorer, folder selection, fuzzy palette, and shared graph navigation
+
+**Wave 3** *(blocked on Wave 2 completion)*
+
 - [x] 02-03-PLAN.md — Route every existing tool full-window through one focus-aware shell router
+
+**Wave 4** *(blocked on Wave 3 completion)*
+
 - [x] 02-04-PLAN.md — Decouple screenshots and simulation timing, then remove dock persistence
 
 **UI hint**: yes
