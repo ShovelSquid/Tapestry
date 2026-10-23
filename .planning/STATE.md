@@ -127,6 +127,7 @@ Recent decisions affecting current work:
 
 ### Pending Todos
 
+- NEXT PLAN BOUNDARY (after 03-07's SUMMARY is committed, before dispatching 03-08): merge `ws/memory-mcp` into `ws/core` (`git merge --no-ff ws/memory-mcp`; Kaelen approved 2026-10-22; stream verified: 21 tests, stdio smoke test), run the full suite + `cargo build --workspace --offline`, then `cargo build --release -p tapestry-vault-mcp --offline`, mark S4 merged on `~/Tree/Core Streams/Board.md`, and remove this line. Registering the MCP server is Kaelen's step.
 - When Phase 3 is complete (verified or verification_deferred_human): promote backlog 999.2 (agent orchestration on the Tapestry vault) with /gsd-review-backlog, then discuss and plan it before continuing with Phase 4 (Kaelen, 2026-10-22). See .planning/phases/999.2-agent-orchestration-on-the-tapestry-vault/999.2-CONTEXT.md.
 
 ### Blockers/Concerns
