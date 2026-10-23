@@ -6,13 +6,18 @@ use std::collections::HashSet;
 
 use tapestry_source_meta::{self as source_meta, SourceMeta};
 use tapestry_vault::index::VaultIndex;
-use tapestry_vault::layout::{CARD_H, CARD_W, GAP, Rect, place_free};
+use tapestry_vault::layout::{CARD_W, GAP, Rect, place_free};
 use tapestry_vault::store::VaultCmd;
 
 use crate::Hit;
 
 /// Most cards one trigger adds.
 pub const CARDS_PER_TRIGGER: usize = 3;
+
+/// Height of a new source card: tall enough that the abstract shows under
+/// the `# {title}` line (04-UI-SPEC: source cards are 230 × 240). Width is
+/// the vault's `CARD_W`.
+pub const SOURCE_H: f64 = 240.0;
 
 /// The `CreateNote` commands for up to [`CARDS_PER_TRIGGER`] new source
 /// cards, in hit order. Never names `prompting_rel`; skips hits whose
@@ -66,7 +71,7 @@ pub fn plan_sources(
         if dismissed.contains(&key) || !seen.insert(key) {
             continue;
         }
-        let rect = place_free(&occupied, (CARD_W, CARD_H), anchor, GAP);
+        let rect = place_free(&occupied, (CARD_W, SOURCE_H), anchor, GAP);
         let taken = |rel: &str| {
             let lower = rel.to_lowercase();
             rel == prompting_rel

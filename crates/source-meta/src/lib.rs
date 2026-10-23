@@ -101,19 +101,75 @@ pub fn render(meta: &SourceMeta, title: &str, abstract_text: &str, rect: Option<
         put("h", frontmatter::format_num(r.h));
     }
     out.push_str("---\n");
+    let title: String = title.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect();
     let title = title.trim();
     out.push_str("# ");
-    out.push_str(if title.is_empty() { "Untitled source" } else { title });
+    out.push_str(&if title.is_empty() { "Untitled source".to_owned() } else { neutralize(title) });
     out.push_str("\n\n");
     let abstract_text = abstract_text.trim();
     if !abstract_text.is_empty() {
-        out.push_str(abstract_text);
+        let cut = match abstract_text.char_indices().nth(ABSTRACT_CAP) {
+            Some((at, _)) => format!("{}…", &abstract_text[..at]),
+            None => abstract_text.to_owned(),
+        };
+        out.push_str(&neutralize(&cut));
         out.push_str("\n\n");
     }
     out.push_str("Source: ");
-    out.push_str(&meta.url);
+    out.push_str(&neutralize(&meta.url));
     out.push('\n');
     out
+}
+
+/// Longest abstract written into a card, in characters; a longer one is cut
+/// on a character boundary and ends in `…`.
+pub const ABSTRACT_CAP: usize = 2000;
+
+/// Zero-width space: invisible when the card is read, but it breaks the
+/// byte patterns the vault parses.
+const ZWSP: char = '\u{200B}';
+
+/// Provider text made inert for the note body (never used on frontmatter
+/// values): a zero-width space goes between every two consecutive `[`, so
+/// no `[[link]]` or `![[embed]]` survives, and right after the caret of a
+/// line's final whitespace-separated `^id` token when the vault would read
+/// it as a block id. The words still read the same; the vault sees no
+/// links and no ids.
+fn neutralize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (n, line) in text.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_end();
+        let caret = trimmed
+            .rfind(|c: char| c.is_whitespace())
+            .map_or(0, |i| i + trimmed[i..].chars().next().map_or(1, char::len_utf8));
+        let is_id = trimmed[caret..]
+            .strip_prefix('^')
+            .is_some_and(tapestry_vault::blocks::is_valid_id);
+        let mut chars = line.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            out.push(c);
+            if c == '[' && chars.peek().is_some_and(|&(_, next)| next == '[') {
+                out.push(ZWSP);
+            }
+            if is_id && i == caret {
+                out.push(ZWSP);
+            }
+        }
+    }
+    out
+}
+
+/// A `prompted-by` value split at its first `#^` into the note path and
+/// the block id, if any: `A/X.md#^g1` is `("A/X.md", Some("g1"))`, and
+/// `A/X.md` or `A/X.md#^` has no block. Phase 5 reads the same field.
+pub fn prompted_target(prompted_by: &str) -> (&str, Option<&str>) {
+    match prompted_by.split_once("#^") {
+        Some((path, id)) => (path, Some(id).filter(|id| !id.is_empty())),
+        None => (prompted_by, None),
+    }
 }
 
 /// A double-quoted YAML scalar (JSON string syntax is valid YAML).
@@ -289,6 +345,61 @@ mod tests {
         assert_eq!(a, render(&sample(), "T", "A", None));
         let keys: Vec<&str> = a.lines().skip(1).take_while(|l| *l != "---").map(|l| l.split(':').next().unwrap()).collect();
         assert_eq!(keys, ["source", "url", "doi", "openalex", "referenced-works", "query", "found", "prompted-by", "suggested"]);
+    }
+
+    /// The body after the closing `---` of the frontmatter.
+    fn body_of(text: &str) -> &str {
+        let end = text[4..].find("---\n").expect("closed frontmatter") + 4 + 4;
+        &text[end..]
+    }
+
+    #[test]
+    fn render_neutralizes_links() {
+        let mut meta = sample();
+        meta.url = "https://x.org/[[Evil]]".into();
+        let text = render(&meta, "See [[Alpha]] ^abc123", "Uses [[Beta|x]] and ![[Gamma]] [[[Triple]]].\nLast line ^zz9\n^solo", None);
+        let body = body_of(&text);
+        assert!(!body.contains("[["), "{body}");
+        assert!(tapestry_vault::links::parse(&text).is_empty(), "{text}");
+        for line in body.lines() {
+            if let Some(token) = line.split_whitespace().last() {
+                if let Some(id) = token.strip_prefix('^') {
+                    assert!(!tapestry_vault::blocks::is_valid_id(id), "line still ends in an id: {line:?}");
+                }
+            }
+        }
+        assert!(tapestry_vault::blocks::segment(&text).iter().all(|b| b.id.is_none()), "{text}");
+        // The words are all still there, and the frontmatter keeps the exact URL.
+        assert!(body.contains("Alpha") && body.contains("abc123") && body.contains("zz9") && body.contains("solo"));
+        assert_eq!(read(&text).unwrap().url, "https://x.org/[[Evil]]");
+        assert!(text.contains("\nurl: \"https://x.org/[[Evil]]\"\n"), "{text}");
+    }
+
+    #[test]
+    fn render_caps_the_abstract_by_characters() {
+        let long: String = "é图".repeat(1500);
+        assert_eq!(long.chars().count(), 3000);
+        let text = render(&sample(), "Two\nlines\r\ntitle", &long, None);
+        let body = body_of(&text);
+        let mut lines = body.lines();
+        assert_eq!(lines.next(), Some("# Two lines  title"));
+        assert_eq!(lines.next(), Some(""));
+        let written = lines.next().unwrap();
+        assert_eq!(written.chars().count(), ABSTRACT_CAP + 1);
+        assert!(written.ends_with('…'));
+        assert!(long.starts_with(written.trim_end_matches('…')));
+        // An abstract at the cap is written whole.
+        let exact: String = "é".repeat(ABSTRACT_CAP);
+        let text = render(&sample(), "T", &exact, None);
+        assert!(text.contains(&format!("\n{exact}\n\n")) && !text.contains('…'));
+    }
+
+    #[test]
+    fn prompted_target_splits_on_block_ref() {
+        assert_eq!(prompted_target("A/X.md#^g1"), ("A/X.md", Some("g1")));
+        assert_eq!(prompted_target("A/X.md"), ("A/X.md", None));
+        assert_eq!(prompted_target("A/X.md#^"), ("A/X.md", None));
+        assert_eq!(prompted_target(""), ("", None));
     }
 
     #[test]

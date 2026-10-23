@@ -141,3 +141,55 @@ fn same_inputs_same_commands() {
     let b = plan_sources(&index2, PROMPT, &five_hits(), "q", "t", &HashSet::new());
     assert_eq!(a, b);
 }
+
+#[test]
+fn hostile_provider_text_never_becomes_links_or_ids() {
+    let (_root, index) = vault(&[(PROMPT, PROMPT_TEXT), ("Topic/Alpha.md", "---\nx: 2000\ny: 2000\n---\nalpha\n")]);
+    let hostile = Hit {
+        provider: "openalex".into(),
+        title: "See [[Alpha]] ^abc123".into(),
+        url: "https://x.org/a".into(),
+        abstract_text: "Uses [[Beta|x]] and ![[Gamma]].\nLast line ^zz9".into(),
+        doi: None,
+        openalex: None,
+        arxiv: None,
+        referenced_works: Vec::new(),
+    };
+    let made = creates(&plan_sources(&index, PROMPT, &[hostile], "graph drawing", "2026-10-22T12:00:00Z", &HashSet::new()));
+    assert_eq!(made.len(), 1);
+    let (rel, body) = &made[0];
+    assert!(tapestry_vault::links::parse(body).is_empty(), "{body}");
+
+    // Write the card into a vault beside the prompting note and index it.
+    let (_root, index) = vault(&[
+        (PROMPT, PROMPT_TEXT),
+        ("Topic/Alpha.md", "---\nx: 2000\ny: 2000\n---\nalpha\n"),
+        (rel.as_str(), body.as_str()),
+    ]);
+    let note = index.notes.get(rel.as_str()).expect("the card is indexed");
+    assert!(note.blocks.is_empty(), "{:?}", note.blocks);
+    assert!(index.links.iter().all(|l| l.source != *rel), "{:?}", index.links);
+
+    let meta = source_meta::read(body).expect("a source card");
+    assert_eq!(meta.provider, "openalex");
+    assert_eq!(meta.url, "https://x.org/a");
+    assert_eq!(meta.query, "graph drawing");
+    assert_eq!(meta.found, "2026-10-22T12:00:00Z");
+    assert_eq!(meta.prompted_by, PROMPT);
+    assert!(meta.suggested);
+}
+
+#[test]
+fn places_source_cards_at_230_by_240() {
+    let (_root, index) = vault(&[(PROMPT, PROMPT_TEXT), ("Topic/Existing.md", "---\nx: 260\ny: 0\n---\nexisting\n")]);
+    let made = creates(&plan_sources(&index, PROMPT, &five_hits(), "q", "t", &HashSet::new()));
+    assert_eq!(made.len(), CARDS_PER_TRIGGER);
+    let existing: Vec<Rect> = index.notes.values().filter(|n| n.folder == "Topic").map(|n| n.placed).collect();
+    assert_eq!(existing.len(), 2);
+    let placed: Vec<Rect> = made.iter().map(|(_, b)| rect_of(b)).collect();
+    for (i, r) in placed.iter().enumerate() {
+        assert_eq!((r.w, r.h), (230.0, 240.0), "card {i}: {r:?}");
+        assert!(existing.iter().all(|e| !r.intersects(e)), "card {i} overlaps an existing card: {r:?}");
+        assert!(placed[..i].iter().all(|p| !r.intersects(p)), "card {i} overlaps another new card");
+    }
+}

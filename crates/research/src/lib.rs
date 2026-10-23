@@ -28,6 +28,6 @@ pub use providers::duckduckgo::duckduckgo;
 pub use providers::openalex::openalex;
 pub use providers::tavily::tavily;
 pub use providers::wikipedia::wikipedia;
-pub use place::{CARDS_PER_TRIGGER, plan_sources};
+pub use place::{CARDS_PER_TRIGGER, SOURCE_H, plan_sources};
 pub use query::{Deriver, Query, QueryConfig, keywords};
 pub use worker::{Research, ResearchConfig, ResearchIn, ResearchOut, ResearchStatus, start};
