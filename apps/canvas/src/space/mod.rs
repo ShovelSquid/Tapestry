@@ -240,6 +240,10 @@ pub struct Space {
     /// flight: it runs once the anchor has settled and joined the keep's
     /// undo entry, so the restore sees the anchor's hashes.
     undo_after_anchor: Option<String>,
+    /// The vault's dismissed sources ledger, read on the first research
+    /// batch and again only after a Dismiss, its undo or its redo settles
+    /// (the vault thread writes the ledger before it reports).
+    dismissed: Option<std::collections::HashSet<String>>,
     /// The source card a right-click opened the card menu on.
     menu_card: Option<String>,
     /// Esc closed an open context menu; egui's popup closes next frame.
@@ -303,6 +307,7 @@ impl Default for Space {
             remembered: HashMap::new(),
             pending_sources: Vec::new(),
             undo_after_anchor: None,
+            dismissed: None,
             menu_card: None,
             close_menu: false,
             open_url: None,
@@ -382,6 +387,7 @@ impl Space {
             self.outbox.clear();
             self.in_flight.clear();
             self.undo_after_anchor = None;
+            self.dismissed = None;
             self.pending_select = None;
             self.memo.clear();
             self.overlaid = false;
@@ -1291,6 +1297,13 @@ impl Space {
     fn settle(&mut self, sent: Sent, outcomes: &[Outcome], failure: Option<WriteFailureKind>) {
         let now = self.now;
         let Sent { request, entry } = sent;
+        if matches!(
+            request.kind,
+            WriteKind::Edit(Op::DismissSource) | WriteKind::Undo(Op::DismissSource) | WriteKind::Redo(Op::DismissSource)
+        ) {
+            // The ledger may have changed: read it again on the next batch.
+            self.dismissed = None;
+        }
         match (&request.kind, failure) {
             (WriteKind::Edit(op), failure) => {
                 // Commands before a failed one stay applied; they undo too.
@@ -1704,9 +1717,9 @@ impl Space {
     /// Queues the source cards research found for the one vault writer.
     /// Their report comes back here like any write.
     pub fn queue_research(&mut self, view: &VaultView, batch: ResearchBatch, now: f64) {
-        let Some(index) = self.sync(view) else {
+        if self.sync(view).is_none() {
             return;
-        };
+        }
         let Some(root) = self.root.clone() else {
             return;
         };
@@ -1725,7 +1738,16 @@ impl Space {
             })
             .map(|m| tapestry_source_meta::source_key(&m))
             .collect();
-        let cmds = crate::research_host::fresh_sources(&index, &root, &prompting_rel, &pending, cmds);
+        let dismissed = self
+            .dismissed
+            .get_or_insert_with(|| tapestry_research::dismissed::load(&root));
+        let known = crate::research_host::Known {
+            cards: self.sources.keys(),
+            rels_lower: self.sources.rels_lower(),
+            dismissed,
+            pending: &pending,
+        };
+        let cmds = crate::research_host::fresh_sources(&known, &prompting_rel, cmds);
         if cmds.is_empty() {
             return;
         }
@@ -5377,6 +5399,29 @@ mod tests {
         space.queue_research(&view, batch(vec![source_card("A/Eight.md", "https://known.example")]), 1.0);
         space.queue_research(&view, batch(Vec::new()), 1.0);
         assert!(space.outbox.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// WR-05: a batch reads no file on the UI thread; the ledger is read on
+    /// the first batch and again only after a Dismiss (or its undo or redo)
+    /// settles.
+    #[test]
+    fn research_reads_the_ledger_once_until_a_dismiss_settles() {
+        let (root, view) = research_view("research-ledger-cache");
+        let mut space = Space::default();
+        space.prepare(&view, canvas(), 0.0);
+        space.queue_research(&view, batch(vec![source_card("A/One.md", "https://one.example")]), 1.0);
+        assert!(space.dismissed.is_some());
+        space.outbox.clear();
+        tapestry_research::dismissed::append(&root, &key_of("https://two.example")).unwrap();
+        space.queue_research(&view, batch(vec![source_card("A/Two.md", "https://two.example")]), 1.0);
+        assert_eq!(space.outbox.len(), 1, "the ledger is not read again per batch");
+        space.outbox.clear();
+        let dismiss = WriteRequest { kind: WriteKind::Edit(Op::DismissSource), cmds: Vec::new() };
+        space.settle(Sent::new(dismiss), &[], None);
+        assert!(space.dismissed.is_none());
+        space.queue_research(&view, batch(vec![source_card("A/Two.md", "https://two.example")]), 1.0);
+        assert!(space.outbox.is_empty(), "read again after the dismiss settled");
         let _ = std::fs::remove_dir_all(&root);
     }
 

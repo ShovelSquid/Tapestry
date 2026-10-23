@@ -7,7 +7,7 @@
 //! prefilter (research Pattern 5). Suggested cards are drawn quieter than
 //! the user's notes: a dashed outline and a `Suggested` footer.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use eframe::egui;
@@ -71,6 +71,11 @@ pub struct SourceCache {
     /// apart by pointer without address reuse).
     index: Option<Arc<VaultIndex>>,
     cards: BTreeMap<String, SourceMeta>,
+    /// The source key of every card.
+    keys: HashSet<String>,
+    /// Every note rel of the snapshot, lowercased (APFS and NTFS compare
+    /// names without case), so a research batch checks a rel in O(1).
+    rels_lower: HashSet<String>,
     /// How many times the cache was rebuilt (tests).
     builds: usize,
 }
@@ -88,6 +93,8 @@ impl SourceCache {
             .filter(|n| n.text.contains("source:"))
             .filter_map(|n| Some((n.rel.clone(), tapestry_source_meta::read(&n.text)?)))
             .collect();
+        self.keys = self.cards.values().map(tapestry_source_meta::source_key).collect();
+        self.rels_lower = index.notes.keys().map(|rel| rel.to_lowercase()).collect();
         self.index = Some(index.clone());
         self.builds += 1;
     }
@@ -106,6 +113,16 @@ impl SourceCache {
 
     pub fn iter(&self) -> impl Iterator<Item = (&String, &SourceMeta)> {
         self.cards.iter()
+    }
+
+    /// The source keys of every card in the snapshot.
+    pub fn keys(&self) -> &HashSet<String> {
+        &self.keys
+    }
+
+    /// Every note rel of the snapshot, lowercased.
+    pub fn rels_lower(&self) -> &HashSet<String> {
+        &self.rels_lower
     }
 }
 

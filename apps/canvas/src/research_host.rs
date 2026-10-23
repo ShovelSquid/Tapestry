@@ -15,7 +15,7 @@ use eframe::egui;
 use tapestry_embed::Embed;
 use tapestry_research::{Clock, Provider, Research, ResearchConfig, ResearchIn, ResearchOut, ResearchStatus};
 use tapestry_source_meta as source_meta;
-use tapestry_vault::{VaultCmd, VaultIndex};
+use tapestry_vault::VaultCmd;
 
 use crate::space::chip::ResearchUi;
 use crate::vault_host::VaultView;
@@ -65,41 +65,43 @@ pub fn providers_from_env(get: &dyn Fn(&str) -> Option<String>) -> Vec<Box<dyn P
     providers
 }
 
+/// What a research batch is checked against, all held by the Space per
+/// snapshot so a batch costs no file read and no parse of the vault's notes
+/// on the UI thread: the source keys of the cards already in the vault, its
+/// note rels lowercased, the cached dismissed ledger, and the keys of other
+/// research batches queued or in flight.
+pub struct Known<'a> {
+    pub cards: &'a HashSet<String>,
+    pub rels_lower: &'a HashSet<String>,
+    pub dismissed: &'a HashSet<String>,
+    pub pending: &'a HashSet<String>,
+}
+
 /// The commands of a research batch that may run (RSRCH-04): only
-/// `CreateNote`s of a source card at a new rel that is not the prompting
-/// note, whose source key is not already a card in `index`, in `pending`
-/// (other research batches queued or in flight), in the vault's dismissed
-/// ledger, or earlier in this batch.
-pub fn fresh_sources(
-    index: &VaultIndex,
-    root: &Path,
-    prompting_rel: &str,
-    pending: &HashSet<String>,
-    cmds: Vec<VaultCmd>,
-) -> Vec<VaultCmd> {
-    // Batches are rare: the ledger is read once per call.
-    let dismissed = tapestry_research::dismissed::load(root);
-    let mut seen: HashSet<String> = index
-        .notes
-        .values()
-        .filter_map(|n| source_meta::read(&n.text))
-        .map(|m| source_meta::source_key(&m))
-        .collect();
+/// `CreateNote`s of a source card at a new rel (any case) that is not the
+/// prompting note, whose source key is not already a card, pending, in the
+/// vault's dismissed ledger, or earlier in this batch.
+pub fn fresh_sources(known: &Known, prompting_rel: &str, cmds: Vec<VaultCmd>) -> Vec<VaultCmd> {
     let prompting = prompting_rel.to_lowercase();
+    let mut batch: HashSet<String> = HashSet::new();
     let mut kept = Vec::new();
     for cmd in cmds {
         let VaultCmd::CreateNote { rel, body } = &cmd else {
             continue;
         };
         let lower = rel.to_lowercase();
-        if lower == prompting || index.notes.keys().any(|k| k.to_lowercase() == lower) {
+        if lower == prompting || known.rels_lower.contains(&lower) {
             continue;
         }
         let Some(meta) = source_meta::read(body) else {
             continue;
         };
         let key = source_meta::source_key(&meta);
-        if pending.contains(&key) || dismissed.contains(&key) || !seen.insert(key) {
+        if known.cards.contains(&key)
+            || known.pending.contains(&key)
+            || known.dismissed.contains(&key)
+            || !batch.insert(key)
+        {
             continue;
         }
         kept.push(cmd);
