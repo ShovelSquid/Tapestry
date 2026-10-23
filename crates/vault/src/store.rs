@@ -261,6 +261,14 @@ impl Store {
                 "journal file is a symlink",
             ));
         }
+        // A FIFO or device planted as the journal (a tar can carry one)
+        // would block or never end when read below.
+        if fs::symlink_metadata(journal::path(&root)).is_ok_and(|m| !m.file_type().is_file()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "journal file is not a regular file",
+            ));
+        }
         let stamped = journal::read(&root)?
             .into_iter()
             .filter_map(|entry| match entry.event {

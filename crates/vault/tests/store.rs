@@ -239,6 +239,24 @@ fn classify_by_hash() {
     assert_eq!(store.classify("Welcome.md"), Change::OwnEcho);
 }
 
+#[cfg(unix)]
+#[test]
+fn open_refuses_a_journal_that_is_a_fifo() {
+    let root = common::temp_vault("store-journal-fifo");
+    fs::create_dir_all(root.join(journal::DIR)).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(journal::path(&root)).status().unwrap();
+    assert!(made.success(), "mkfifo");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let at = root.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(Store::open(&at).map(|_| ()));
+    });
+    let opened = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("Store::open blocked reading a FIFO journal");
+    assert_eq!(opened.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+}
+
 #[test]
 fn journal_tolerates_torn_tail() {
     let root = common::temp_vault("store-torn");
