@@ -160,6 +160,29 @@ pub fn build_edges(scene: &Scene, measure: &dyn Fn(&str, f32) -> egui::Vec2) -> 
     scene.build(measure)
 }
 
+/// Where a provenance edge runs this frame (UI-SPEC Provenance edge).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProvenanceEnds {
+    pub points: [Pos2; 4],
+    /// The curve leaves the prompting card's visible `from_line` row.
+    pub row_attached: bool,
+    /// Both ends are under 8 px.
+    pub tiny: bool,
+}
+
+/// The curve from the prompting note `from_rel` (at file line `from_line`
+/// when that row is visible) to the source card `to_rel`, by the same end
+/// rules, facing sides and culling as a connection; `None` when an end is
+/// not drawn or the curve misses the canvas.
+pub fn provenance_ends(
+    scene: &Scene,
+    from_rel: &str,
+    from_line: Option<usize>,
+    to_rel: &str,
+) -> Option<ProvenanceEnds> {
+    scene.provenance(from_rel, from_line, to_rel)
+}
+
 /// Where one end of a connection attaches this frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum End {
@@ -341,6 +364,27 @@ impl Scene<'_> {
             .iter()
             .all(|p| p.is_finite())
             .then_some((points, a.tiny() && b.tiny()))
+    }
+
+    /// A provenance curve: the prompting end counts its row only when it
+    /// is visible (else the facing side's vertical centre), the card end
+    /// is the card itself; culled like a connection.
+    fn provenance(&self, from_rel: &str, from_line: Option<usize>, to_rel: &str) -> Option<ProvenanceEnds> {
+        let look = Lookup::new(self.items);
+        let a = self.end(&look, from_rel, from_line, false)?;
+        let b = self.end(&look, to_rel, None, false)?;
+        let right = b.center().x >= a.center().x;
+        let points = points_facing(a.at(right), b.at(!right), right);
+        if !points.iter().all(|p| p.is_finite())
+            || !curve(points, IDLE_PX, 1.0).logical_bounding_rect().intersects(self.canvas)
+        {
+            return None;
+        }
+        Some(ProvenanceEnds {
+            points,
+            row_attached: matches!(a, End::Card { row: Some(_), .. }),
+            tiny: a.tiny() && b.tiny(),
+        })
     }
 
     /// The curve of a connection not written yet (a drop being described,

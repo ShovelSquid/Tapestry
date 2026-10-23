@@ -1841,6 +1841,9 @@ impl Space {
                 .size()
         };
         let built = edges::build_edges(&scene, &measure);
+        // Provenance edges share the slot under the cards but never join
+        // `self.edges`, so pick, hover and menus only know connections.
+        let provenance = sources::build_provenance(&scene, &self.sources, &index);
         let pending: Vec<[egui::Pos2; 4]> = self
             .pending_connects()
             .into_iter()
@@ -1852,7 +1855,7 @@ impl Space {
             let flying = in_flight.iter().any(|(s, r)| *s == e.source && *r == e.span);
             e.alpha * if flying { edges::IN_FLIGHT_ALPHA } else { 1.0 }
         };
-        let mut curves = Vec::new();
+        let mut curves = sources::provenance_shapes(&provenance);
         for e in &built {
             let width = if is(e, &selected) {
                 edges::SELECTED_PX
@@ -1869,6 +1872,11 @@ impl Space {
         painter.set(slot, egui::Shape::Vec(curves));
         for e in &built {
             edges::paint_dot(painter, e.points[0], alpha(e));
+        }
+        for g in &provenance {
+            if let Some(dot) = g.dot {
+                edges::paint_dot(painter, dot, g.alpha);
+            }
         }
         for points in &pending {
             edges::paint_dot(painter, points[0], edges::IN_FLIGHT_ALPHA);
@@ -5158,5 +5166,207 @@ mod tests {
         assert!(texts.iter().any(|(t, c)| t == "…" && *c == crate::FAINT), "{texts:?}");
         let ellipsis = texts_of(&plain, "…").into_iter().find(|(r, _)| card.contains_rect(*r)).unwrap().0;
         assert!(ellipsis.max.y < hairline, "the … sits above the footer");
+    }
+
+    /// This frame's provenance edges, built as paint_edges builds them.
+    fn provenance_of(space: &Space) -> Vec<sources::ProvenanceGeom> {
+        let index = space.index.clone().unwrap();
+        let (overlay, memo) = (&space.interaction.overlay, &space.memo);
+        let rect_of = |n: &NoteMeta| drawn_rect(overlay, memo, n);
+        let scene = space.scene(&index, &rect_of);
+        sources::build_provenance(&scene, &space.sources, &index)
+    }
+
+    fn link_dashes(shapes: &[egui::epaint::Shape], stroke: egui::Stroke) -> Vec<[egui::Pos2; 2]> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::LineSegment { points, stroke: st } if *st == stroke => Some(*points),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const DRAWING: &str = "Topic/Graph drawing.md";
+
+    #[test]
+    fn provenance_edges_dash_for_suggested_and_leave_the_anchored_row_for_kept() {
+        let view = test_support::research_view();
+        let mut space = sources_at(&view, 1.0);
+        let shapes = paint(&mut space, &view, canvas(), 0.0);
+        let graphs = space.card_screen_rect(OWN).unwrap();
+        let geoms = provenance_of(&space);
+        assert_eq!(geoms.len(), 3, "{geoms:?}");
+        let geom = |rel: &str| geoms.iter().find(|g| g.card == rel).unwrap().clone();
+        // Suggested: dashed, from Graphs' right side at its vertical centre,
+        // both from the same point (a fan), no dot.
+        let side = egui::pos2(graphs.max.x, graphs.center().y);
+        for rel in [SPRING, DRAWING] {
+            let g = geom(rel);
+            let card = space.card_screen_rect(rel).unwrap();
+            assert!(g.dashed && g.dot.is_none(), "{g:?}");
+            assert_near(g.points[0], side, 0.01);
+            assert_near(g.points[3], egui::pos2(card.min.x, card.center().y), 0.01);
+            assert_eq!((g.width, g.alpha), (edges::IDLE_PX, 1.0));
+        }
+        let dashes = link_dashes(&shapes, egui::Stroke::new(edges::IDLE_PX, LINK));
+        let from_side = dashes.iter().filter(|d| (d[0] - side).length() < 0.01).count();
+        assert_eq!(from_side, 2, "one dashed curve per suggested card starts at the side point");
+        assert!(dashes.len() >= 20, "{} dashes", dashes.len());
+        let card_of = |rel: &str| space.card_screen_rect(rel).unwrap();
+        for rel in [SPRING, DRAWING] {
+            let end = egui::pos2(card_of(rel).min.x, card_of(rel).center().y);
+            assert!(dashes.iter().any(|d| (d[1] - end).length() < 1.5), "a dash reaches {rel}");
+        }
+        // Kept: solid, from the ^g1 row (file line 8) with the LINK dot.
+        let g = geom(FORCE);
+        let row = space.rows[OWN].row(8).expect("the ^g1 row").clone();
+        assert!(row.visible);
+        assert!(!g.dashed);
+        let start = egui::pos2(graphs.max.x, row.center);
+        assert_near(g.points[0], start, 0.01);
+        assert_eq!(g.dot, Some(g.points[0]));
+        let force = card_of(FORCE);
+        assert_near(g.points[3], egui::pos2(force.min.x, force.center().y), 0.01);
+        let solid = beziers(&shapes);
+        assert_eq!(solid.len(), 1, "only the kept card's edge is a solid curve");
+        assert_eq!(solid[0].points, g.points);
+        assert_eq!(solid[0].stroke.width, edges::IDLE_PX);
+        assert_eq!(link_dots(&shapes), vec![start]);
+        // Provenance is never a connection.
+        assert!(space.edges.is_empty());
+    }
+
+    #[test]
+    fn provenance_edges_are_not_pickable() {
+        let view = test_support::research_view();
+        let mut space = sources_at(&view, 1.0);
+        let mut h = Headless::new();
+        h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        let geoms = provenance_of(&space);
+        assert_eq!(geoms.len(), 3);
+        assert!(space.edges.is_empty());
+        for g in &geoms {
+            let mid = edges::curve(g.points, 1.0, 1.0).sample(0.5);
+            let hit = space.pick(mid);
+            assert!(!matches!(hit, Hit::Edge { .. } | Hit::EdgeLabel { .. }), "{hit:?}");
+            // Hovering it thickens nothing.
+            let shapes = h.frame(&mut space, &view, canvas(), 0.1, vec![egui::Event::PointerMoved(mid)]);
+            let widths: Vec<f32> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    egui::epaint::Shape::LineSegment { stroke, .. } if stroke.color == LINK => Some(stroke.width),
+                    egui::epaint::Shape::CubicBezier(c) => Some(c.stroke.width),
+                    _ => None,
+                })
+                .collect();
+            assert!(!widths.is_empty() && widths.iter().all(|w| *w == edges::IDLE_PX), "{widths:?}");
+            assert!(space.edges.is_empty());
+        }
+    }
+
+    #[test]
+    fn provenance_needs_a_resolving_prompted_by() {
+        let rel = "Topic/Orphan.md";
+        let text = "---\nsource: \"wikipedia\"\nurl: \"https://en.wikipedia.org/wiki/Orphan\"\n\
+                    query: \"orphan\"\nfound: \"2026-10-22T12:08:00Z\"\nprompted-by: \"Gone.md\"\n\
+                    suggested: true\nx: 0\ny: 270\nw: 230\nh: 240\n---\n# Orphan\n\nSource: https://en.wikipedia.org/wiki/Orphan\n";
+        let view = test_support::research_view_with(&[(rel, text)]);
+        let mut space = sources_at(&view, 1.0);
+        let shapes = paint(&mut space, &view, canvas(), 0.0);
+        let geoms = provenance_of(&space);
+        assert_eq!(geoms.len(), 3, "the orphan draws no edge: {geoms:?}");
+        assert!(!geoms.iter().any(|g| g.card == rel));
+        let orphan = space.card_screen_rect(rel).unwrap();
+        let dashes = link_dashes(&shapes, egui::Stroke::new(edges::IDLE_PX, LINK));
+        assert!(!dashes.iter().any(|d| orphan.expand(1.0).contains(d[1]) && (d[1].x - orphan.max.x).abs() < 1.0));
+        assert_eq!(space.provenance_tooltip(space.footers[rel].label.center()).unwrap()[2],
+            "For: a note that was moved or deleted");
+    }
+
+    #[test]
+    fn tiny_provenance_edges_fade_like_phase_3() {
+        let view = test_support::research_view();
+        let mut space = sources_at(&view, 0.02);
+        let shapes = paint(&mut space, &view, canvas(), 0.0);
+        assert!(space.items.iter().filter(|d| matches!(d.item, Item::Card { .. })).all(|d| d.lod == pick::Lod::Block));
+        let geoms = provenance_of(&space);
+        assert_eq!(geoms.len(), 3, "{geoms:?}");
+        for g in &geoms {
+            assert_eq!((g.width, g.alpha), (edges::FAINT_PX, edges::FAINT_ALPHA), "{g:?}");
+            assert_eq!(g.dashed, g.card != FORCE);
+            assert_eq!(g.dot, None);
+        }
+        let faint = LINK.gamma_multiply(edges::FAINT_ALPHA);
+        assert!(!link_dashes(&shapes, egui::Stroke::new(edges::FAINT_PX, faint)).is_empty(), "still dashed");
+        let solid = beziers(&shapes);
+        assert_eq!(solid.len(), 1);
+        assert_eq!(solid[0].stroke.width, edges::FAINT_PX);
+    }
+
+    #[test]
+    fn provenance_falls_back_to_the_centre_without_a_visible_row() {
+        let view = test_support::research_view();
+        let index = index_of(&view);
+        // Graphs is being written in: Full LOD but no rows this frame, so the
+        // kept edge leaves its facing side at the vertical centre, no dot.
+        let mut space = sources_at(&view, 1.0);
+        let mut h = Headless::new();
+        space.request_edit(&index, OWN, EditCursor::End);
+        assert_eq!(space.editing(), Some(OWN));
+        h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        let shapes = h.frame(&mut space, &view, canvas(), 0.1, Vec::new());
+        assert!(!space.rows.contains_key(OWN));
+        let graphs = space.card_screen_rect(OWN).unwrap();
+        let g = provenance_of(&space).into_iter().find(|g| g.card == FORCE).unwrap();
+        assert_near(g.points[0], egui::pos2(graphs.max.x, graphs.center().y), 0.01);
+        assert_eq!(g.dot, None);
+        assert!(link_dots(&shapes).is_empty());
+        // At title LOD there are no rows either: the Phase 3 end rule puts
+        // the end at the card's centre, with no dot.
+        let mut space = sources_at(&view, 0.1);
+        let shapes = paint(&mut space, &view, canvas(), 0.0);
+        let d = space.items.iter().find(|d| d.item == Item::Card { rel: OWN.into() }).unwrap().clone();
+        assert_eq!(d.lod, pick::Lod::Title);
+        let g = provenance_of(&space).into_iter().find(|g| g.card == FORCE).unwrap();
+        assert_near(g.points[0], d.rect.center(), 0.01);
+        assert_eq!(g.dot, None);
+        assert!(link_dots(&shapes).is_empty());
+    }
+
+    #[test]
+    fn provider_text_is_plain_on_the_card() {
+        let meta = tapestry_source_meta::SourceMeta {
+            provider: "duckduckgo".into(),
+            url: "javascript:alert(1)".into(),
+            doi: None,
+            openalex: None,
+            arxiv: None,
+            referenced_works: Vec::new(),
+            query: "graphs".into(),
+            found: "2026-10-22T12:09:00Z".into(),
+            prompted_by: "Topic/Graphs.md".into(),
+            suggested: false,
+        };
+        let rect = tapestry_vault::layout::Rect { x: 0.0, y: 270.0, w: 230.0, h: 240.0 };
+        let text = tapestry_source_meta::render(&meta, "[[Graphs]]", "See [[Graphs|here]] and ![[Graphs]]. ^g1", Some(rect));
+        let rel = "Topic/Hostile.md";
+        let view = test_support::research_view_with(&[(rel, text.as_str())]);
+        assert!(index_of(&view).outlinks(rel).is_empty(), "no link survives the scan");
+        let mut space = sources_at(&view, 1.0);
+        let shapes = paint(&mut space, &view, canvas(), 0.0);
+        let card = space.card_screen_rect(rel).unwrap();
+        for s in &shapes {
+            if let egui::epaint::Shape::Text(t) = s
+                && card.contains(t.pos)
+            {
+                assert!(t.galley.job.sections.iter().all(|sec| sec.format.color != LINK), "{:?}", t.galley.text());
+            }
+        }
+        assert!(space.edges.is_empty(), "provider text makes no connection");
+        // No Open link for a non-web URL.
+        let texts = texts_in(&shapes, card);
+        assert!(!texts.iter().any(|(t, _)| t == "Open link"), "{texts:?}");
+        assert!(space.footers[rel].buttons.is_empty());
     }
 }

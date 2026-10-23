@@ -11,11 +11,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use eframe::egui;
-use egui::{FontId, Rect, Shape, Stroke, pos2};
+use egui::{FontId, Pos2, Rect, Shape, Stroke, pos2};
 use tapestry_source_meta::SourceMeta;
 use tapestry_vault::VaultIndex;
 
 use super::cards::{self, LABEL_PT};
+use super::edges::{self, Scene};
 use super::pick::{CARD_PAD, Drawn, Lod};
 
 /// The footer block of a source card, in local units: an 8 gap above the
@@ -119,6 +120,79 @@ pub fn dashed_outline(rect: Rect, radius: f32, stroke: Stroke) -> Vec<Shape> {
         points.push(first);
     }
     Shape::dashed_line(&points, stroke, DASH, DASH_GAP)
+}
+
+/// One provenance edge this frame: from the prompting note to `card`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProvenanceGeom {
+    pub card: String,
+    pub points: [Pos2; 4],
+    /// Dashed while the card is suggested.
+    pub dashed: bool,
+    /// The filled LINK dot, on a kept card's anchored row.
+    pub dot: Option<Pos2>,
+    pub width: f32,
+    pub alpha: f32,
+}
+
+/// Every source card's provenance edge whose `prompted-by` resolves to a
+/// note and whose curve reaches the canvas. Never part of the connection
+/// list: nothing picks, hovers or edits these.
+pub fn build_provenance(scene: &Scene, sources: &SourceCache, index: &VaultIndex) -> Vec<ProvenanceGeom> {
+    let mut out = Vec::new();
+    for (rel, meta) in sources.iter() {
+        let (path, id) = tapestry_source_meta::prompted_target(&meta.prompted_by);
+        let Some(from) = index.notes.get(path) else {
+            continue;
+        };
+        if from.rel == *rel || !index.notes.contains_key(rel) {
+            continue;
+        }
+        // A kept card leaves from its anchored line; a suggested one from
+        // the prompting card's side.
+        let line = match (meta.suggested, id) {
+            (false, Some(id)) => from
+                .blocks
+                .iter()
+                .find(|b| b.id.eq_ignore_ascii_case(id))
+                .map(|b| b.line),
+            _ => None,
+        };
+        let Some(ends) = edges::provenance_ends(scene, path, line, rel) else {
+            continue;
+        };
+        let (width, alpha) = if ends.tiny {
+            (edges::FAINT_PX, edges::FAINT_ALPHA)
+        } else {
+            (edges::IDLE_PX, 1.0)
+        };
+        out.push(ProvenanceGeom {
+            card: rel.clone(),
+            points: ends.points,
+            dashed: meta.suggested,
+            dot: (!meta.suggested && ends.row_attached).then_some(ends.points[0]),
+            width,
+            alpha,
+        });
+    }
+    out
+}
+
+/// The curves of `geoms`: dashed ones flattened and cut DASH on, DASH_GAP off.
+pub fn provenance_shapes(geoms: &[ProvenanceGeom]) -> Vec<Shape> {
+    let mut out = Vec::new();
+    for g in geoms {
+        let curve = edges::curve(g.points, g.width, g.alpha);
+        if g.dashed {
+            let stroke = Stroke::new(g.width, super::LINK.gamma_multiply(g.alpha));
+            // An explicit tolerance: egui's default is 0 for a vertical curve.
+            let points = curve.flatten(Some(0.1));
+            out.extend(Shape::dashed_line(&points, stroke, DASH, DASH_GAP));
+        } else {
+            out.push(Shape::from(curve));
+        }
+    }
+    out
 }
 
 /// A footer's text buttons.
