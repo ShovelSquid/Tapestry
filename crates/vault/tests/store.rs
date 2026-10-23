@@ -5,7 +5,7 @@ use tapestry_vault::frontmatter::LayoutPatch;
 use tapestry_vault::journal::{self, Entry, Event};
 use tapestry_vault::links;
 use tapestry_vault::scan::scan;
-use tapestry_vault::{Change, Store, VaultCmd, VaultIndex, WriteError};
+use tapestry_vault::{Change, KeptAnchor, Store, VaultCmd, VaultIndex, WriteError};
 
 fn store_at(root: &std::path::Path) -> Store {
     Store::open(root).unwrap().with_clock(common::fixed_clock())
@@ -1046,6 +1046,140 @@ fn card_kept_conflict_writes_nothing() {
     assert!(matches!(refused, Err(WriteError::Conflict { rel }) if rel == "A.md"));
     assert_eq!(read(&root, "A.md"), card);
     assert!(events(&root).is_empty());
+}
+
+/// The sample vault plus `Card.md`, a suggested source card prompted by Blocks.md.
+fn anchored_vault(name: &str) -> (std::path::PathBuf, String, String) {
+    let root = common::temp_vault(name);
+    let card = source_card("Blocks.md");
+    fs::write(root.join("Card.md"), &card).unwrap();
+    let blocks = read(&root, "Blocks.md");
+    (root, card, blocks)
+}
+
+fn keep_at(card: &str, blocks: &str, line: usize) -> VaultCmd {
+    VaultCmd::CardKept {
+        rel: "Card.md".into(),
+        base_hash: Some(hash(card)),
+        anchor: Some(KeptAnchor {
+            prompting_rel: "Blocks.md".into(),
+            line,
+            base_hash: Some(hash(blocks)),
+        }),
+    }
+}
+
+fn kept_card(card: &str, prompted_by: &str) -> String {
+    card.replace("\nsuggested: true\n", "\nsuggested: false\n").replace(
+        "prompted-by: \"Blocks.md\"",
+        &format!("prompted-by: \"{prompted_by}\""),
+    )
+}
+
+#[test]
+fn card_kept_inserts_an_anchor_and_records_it() {
+    let (root, card, blocks) = anchored_vault("store-card-kept-anchor");
+    let mut store = with_scripted(&root, &["k1"]);
+    let out = store
+        .apply(keep_at(&card, &blocks, line_of(&blocks, "Last paragraph.")))
+        .unwrap();
+    let blocks_after = read(&root, "Blocks.md");
+    assert_eq!(blocks_after, blocks.replace("Last paragraph.", "Last paragraph. ^k1"));
+    assert!(blocks_after.lines().any(|line| line == "Last paragraph. ^k1"));
+    let card_after = read(&root, "Card.md");
+    assert_eq!(card_after, kept_card(&card, "Blocks.md#^k1"));
+    assert_eq!(out.id.as_deref(), Some("k1"));
+    assert_eq!(
+        out.files,
+        vec![
+            change("Blocks.md", Some(&blocks), Some(&blocks_after)),
+            change("Card.md", Some(&card), Some(&card_after)),
+        ]
+    );
+    assert_eq!(out.written, vec!["Blocks.md".to_owned(), "Card.md".to_owned()]);
+    let kept: Vec<Event> = events(&root)
+        .into_iter()
+        .filter(|e| matches!(e, Event::CardKept { .. }))
+        .collect();
+    assert_eq!(kept, vec![Event::CardKept { path: "Card.md".into() }]);
+
+    // One whole-file undo of both puts both back byte for byte.
+    store.apply(undo_of(&out.files)).unwrap();
+    assert_eq!(read(&root, "Blocks.md"), blocks);
+    assert_eq!(read(&root, "Card.md"), card);
+}
+
+#[test]
+fn card_kept_reuses_an_existing_anchor() {
+    let (root, card, blocks) = anchored_vault("store-card-kept-reuse");
+    let before = common::snapshot(&root);
+    let mut store = with_scripted(&root, &[]);
+    let out = store
+        .apply(keep_at(&card, &blocks, line_of(&blocks, "First paragraph line one")))
+        .unwrap();
+    assert_eq!(out.id.as_deref(), Some("blk-1"));
+    let card_after = read(&root, "Card.md");
+    assert_eq!(card_after, kept_card(&card, "Blocks.md#^blk-1"));
+    assert_eq!(out.files, vec![change("Card.md", Some(&card), Some(&card_after))]);
+    // The prompting note was not written at all.
+    assert_eq!(common::snapshot(&root).get("Blocks.md"), before.get("Blocks.md"));
+}
+
+#[test]
+fn card_kept_refuses_a_heading_line() {
+    let (root, card, blocks) = anchored_vault("store-card-kept-heading");
+    let mut store = with_scripted(&root, &["k1"]);
+    let refused = store.apply(keep_at(&card, &blocks, line_of(&blocks, "# Heading One")));
+    assert!(
+        matches!(refused, Err(WriteError::Block(tapestry_vault::blocks::BlockError::Heading))),
+        "{refused:?}"
+    );
+    assert_eq!(read(&root, "Blocks.md"), blocks);
+    assert_eq!(read(&root, "Card.md"), card);
+    assert!(events(&root).is_empty());
+}
+
+#[test]
+fn card_kept_anchor_conflict_writes_nothing() {
+    let (root, card, blocks) = anchored_vault("store-card-kept-anchor-conflict");
+    let mut store = with_scripted(&root, &["k1"]);
+    let refused = store.apply(keep_at(&card, "changed outside", line_of(&blocks, "Last paragraph.")));
+    assert!(matches!(refused, Err(WriteError::Conflict { rel }) if rel == "Blocks.md"));
+    assert_eq!(read(&root, "Blocks.md"), blocks);
+    assert_eq!(read(&root, "Card.md"), card);
+    assert!(events(&root).is_empty());
+
+    // A card cannot be its own prompting note.
+    let refused = store.apply(VaultCmd::CardKept {
+        rel: "Card.md".into(),
+        base_hash: None,
+        anchor: Some(KeptAnchor {
+            prompting_rel: "card.md".into(),
+            line: line_of(&card, "An abstract."),
+            base_hash: None,
+        }),
+    });
+    assert!(matches!(refused, Err(WriteError::SameNote)), "{refused:?}");
+    assert_eq!(read(&root, "Card.md"), card);
+    assert!(events(&root).is_empty());
+}
+
+#[test]
+fn card_kept_twice_is_idempotent() {
+    let (root, card, blocks) = anchored_vault("store-card-kept-twice");
+    let mut store = with_scripted(&root, &["k1"]);
+    let line = line_of(&blocks, "Last paragraph.");
+    let first = store.apply(keep_at(&card, &blocks, line)).unwrap();
+    assert_eq!(first.files.len(), 2);
+    let (card_now, blocks_now) = (read(&root, "Card.md"), read(&root, "Blocks.md"));
+    let before = common::snapshot(&root);
+    let again = store.apply(keep_at(&card_now, &blocks_now, line)).unwrap();
+    assert!(again.files.is_empty());
+    assert!(again.written.is_empty());
+    assert_eq!(again.id.as_deref(), Some("k1"));
+    for rel in ["Card.md", "Blocks.md"] {
+        assert_eq!(common::snapshot(&root).get(rel), before.get(rel));
+    }
 }
 
 fn change(rel: &str, before: Option<&str>, after: Option<&str>) -> tapestry_vault::FileChange {

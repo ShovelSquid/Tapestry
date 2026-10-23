@@ -975,15 +975,18 @@ impl Store {
     }
 
     /// CR-1: keep a source card. The card's `suggested` flips to `false` in
-    /// its value bytes only; the outcome reports the file so whole-file undo
-    /// reverses it. A note that is not a source card only journals.
+    /// its value bytes only. With an anchor, the prompting line gets a block
+    /// id (or keeps the one its block has) and `prompted-by` records it as
+    /// `"{prompting_rel}#^{id}"`. Both new texts are computed and verified
+    /// before either is written; the outcome reports every file written
+    /// (prompting note first, then the card) so whole-file undo reverses the
+    /// keep. A note that is not a source card is only journaled.
     fn card_kept(
         &mut self,
         rel: String,
         base_hash: Option<u64>,
         anchor: Option<KeptAnchor>,
     ) -> Result<Outcome, WriteError> {
-        let _ = anchor;
         check_rel(&rel)?;
         let path = self.existing_note(&rel)?;
         let text = read_text(&path, &rel)?;
@@ -995,13 +998,66 @@ impl Store {
             self.append_event(now, Event::CardKept { path: rel })?;
             return Ok(Outcome::default());
         }
-        let new = frontmatter::splice_source_keep(&text, None)?;
-        let mut outcome = Outcome::default();
-        if let Some(new) = new {
-            self.estimate_before_rewrite(&rel, &text)?;
-            self.write_atomic(&rel, &path, new.as_bytes())?;
-            outcome.files.push(FileChange::new(&rel, Some(&text), Some(&new)));
+
+        // Everything is read, checked and computed before any write.
+        let mut prompting = None;
+        let mut id = None;
+        let card_new = match anchor {
+            None => frontmatter::splice_source_keep(&text, None)?,
+            Some(anchor) => {
+                let KeptAnchor {
+                    prompting_rel,
+                    line,
+                    base_hash,
+                } = anchor;
+                check_rel(&prompting_rel)?;
+                if prompting_rel.to_lowercase() == rel.to_lowercase() {
+                    return Err(WriteError::SameNote);
+                }
+                let prompting_path = self.existing_note(&prompting_rel)?;
+                let prompting_text = read_text(&prompting_path, &prompting_rel)?;
+                if base_hash.is_some_and(|hash| hash != fnv1a64(prompting_text.as_bytes())) {
+                    return Err(WriteError::Conflict { rel: prompting_rel });
+                }
+                let anchored = blocks::insert_anchor(&prompting_text, line, self.ids.as_mut())?;
+                let pointer = format!("{prompting_rel}#^{}", anchored.id);
+                let card_new = frontmatter::splice_source_keep(&text, Some(&pointer))?;
+                if let Some(edit) = anchored.edit {
+                    let new = edit.apply(&prompting_text);
+                    prompting = Some((prompting_rel, prompting_path, prompting_text, new));
+                }
+                id = Some(anchored.id);
+                card_new
+            }
+        };
+
+        let mut outcome = Outcome {
+            id,
+            ..Default::default()
+        };
+        if let Some((prompting_rel, prompting_path, before, after)) = &prompting {
+            self.estimate_before_rewrite(prompting_rel, before)?;
+            self.write_atomic(prompting_rel, prompting_path, after.as_bytes())?;
+            outcome.written.push(prompting_rel.clone());
+            outcome
+                .files
+                .push(FileChange::new(prompting_rel, Some(before), Some(after)));
+        }
+        if let Some(card_new) = card_new {
+            let written = self
+                .estimate_before_rewrite(&rel, &text)
+                .and_then(|()| self.write_atomic(&rel, &path, card_new.as_bytes()));
+            if let Err(error) = written {
+                // A failed keep leaves no stray `^id` behind.
+                if let Some((prompting_rel, prompting_path, before, _)) = &prompting {
+                    let _ = self.write_atomic(prompting_rel, prompting_path, before.as_bytes());
+                }
+                return Err(error);
+            }
             outcome.written.push(rel.clone());
+            outcome
+                .files
+                .push(FileChange::new(&rel, Some(&text), Some(&card_new)));
         }
         let now = (self.clock)();
         self.append_event(now, Event::CardKept { path: rel })?;
