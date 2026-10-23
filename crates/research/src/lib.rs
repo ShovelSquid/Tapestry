@@ -3,14 +3,22 @@
 //! host to write. Headless: no UI, and the vault is only ever read here;
 //! every write leaves as a `VaultCmd` for the host's write queue.
 
+pub mod cache;
+pub mod clock;
 mod hit;
 pub mod http;
+pub mod pace;
 mod place;
 mod provider;
 pub mod providers;
 mod query;
+pub mod state;
 
+pub use cache::Cache;
+pub use clock::{Clock, FakeClock, SystemClock};
 pub use hit::Hit;
+pub use pace::Pacer;
+pub use state::State;
 pub use http::{Http, HttpBody, HttpReq, HttpResp, Method, UreqHttp};
 pub use provider::{PER_QUERY, Provider, ProviderError};
 pub use providers::arxiv::arxiv;
