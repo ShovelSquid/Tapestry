@@ -192,6 +192,9 @@ pub struct Space {
     /// Bodies saved since the last `take_saved`, as (rel, whole file text),
     /// for research.
     saved: Vec<(String, String)>,
+    /// How many source cards the last research batch that wrote any
+    /// created, and when, for the research chip's Found label.
+    found: Option<(usize, f64)>,
 }
 
 impl Default for Space {
@@ -227,6 +230,7 @@ impl Default for Space {
             menu_edge: None,
             menu_open: false,
             saved: Vec::new(),
+            found: None,
         }
     }
 }
@@ -1008,8 +1012,29 @@ impl Space {
             (WriteKind::SaveBody { rel }, failure) => {
                 self.settle_save(rel, &request, outcomes, failure);
             }
-            // Research arrives quietly: no undo entry, selection or fly.
-            (WriteKind::Research { .. }, _) => {}
+            // Research arrives quietly: no undo entry, selection or fly,
+            // and a failed batch is never retried. Commands before a failed
+            // one stay applied and count.
+            (WriteKind::Research { .. }, failure) => {
+                let created = request
+                    .cmds
+                    .iter()
+                    .zip(outcomes)
+                    .filter(|(cmd, outcome)| {
+                        matches!(cmd, VaultCmd::CreateNote { .. })
+                            && outcome.files.iter().any(|f| f.after.is_some())
+                    })
+                    .count();
+                if created > 0 {
+                    self.found = Some((created, now));
+                }
+                match failure {
+                    None | Some(WriteFailureKind::Exists) => {}
+                    Some(_) => {
+                        self.notice = Some(Notice::error(notice::COPY_RESEARCH_FAILED, now));
+                    }
+                }
+            }
         }
     }
 
@@ -1125,14 +1150,40 @@ impl Space {
         std::mem::take(&mut self.saved)
     }
 
+    /// The count and time of the last research batch that created cards.
+    #[allow(dead_code)] // the research chip's Found label (04-06)
+    pub fn research_found(&self) -> Option<(usize, f64)> {
+        self.found
+    }
+
     /// Queues the source cards research found for the one vault writer.
     /// Their report comes back here like any write.
     pub fn queue_research(&mut self, view: &VaultView, batch: ResearchBatch, now: f64) {
-        if self.sync(view).is_none() {
+        let Some(index) = self.sync(view) else {
             return;
-        }
+        };
+        let Some(root) = self.root.clone() else {
+            return;
+        };
         self.now = self.now.max(now);
         let ResearchBatch { prompting_rel, cmds } = batch;
+        // Source keys of research cards already on their way.
+        let pending: std::collections::HashSet<String> = self
+            .outbox
+            .iter()
+            .chain(self.in_flight.values())
+            .filter(|s| matches!(s.request.kind, WriteKind::Research { .. }))
+            .flat_map(|s| &s.request.cmds)
+            .filter_map(|cmd| match cmd {
+                VaultCmd::CreateNote { body, .. } => tapestry_source_meta::read(body),
+                _ => None,
+            })
+            .map(|m| tapestry_source_meta::source_key(&m))
+            .collect();
+        let cmds = crate::research_host::fresh_sources(&index, &root, &prompting_rel, &pending, cmds);
+        if cmds.is_empty() {
+            return;
+        }
         self.outbox.push(Sent::new(WriteRequest {
             kind: WriteKind::Research { prompting_rel },
             cmds,
@@ -4497,6 +4548,287 @@ mod tests {
         let tickets = send_fake(&mut space);
         space.on_report(&failed(tickets[0], WriteFailureKind::Failed));
         assert!(space.take_saved().is_empty(), "a failed save is not researched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A source card for `url`, as research writes it, at `rel`.
+    fn source_card(rel: &str, url: &str) -> VaultCmd {
+        let meta = tapestry_source_meta::SourceMeta {
+            provider: "wikipedia".into(),
+            url: url.into(),
+            doi: None,
+            openalex: None,
+            arxiv: None,
+            referenced_works: Vec::new(),
+            query: "graph drawing".into(),
+            found: "2026-10-22T12:00:00Z".into(),
+            prompted_by: "A/Alpha.md".into(),
+            suggested: true,
+        };
+        let rect = layout::Rect { x: 300.0, y: 300.0, w: 230.0, h: 240.0 };
+        let body = tapestry_source_meta::render(&meta, "A source", "What it says.", Some(rect));
+        VaultCmd::CreateNote { rel: rel.into(), body }
+    }
+
+    fn key_of(url: &str) -> String {
+        let VaultCmd::CreateNote { body, .. } = source_card("A/x.md", url) else {
+            unreachable!()
+        };
+        tapestry_source_meta::source_key(&tapestry_source_meta::read(&body).unwrap())
+    }
+
+    /// Folder A with Alpha, Beta and a known source card, rooted at a fresh
+    /// temp folder (so it can hold a dismissed ledger).
+    fn research_view(label: &str) -> (PathBuf, VaultView) {
+        let root = std::env::temp_dir().join(format!(
+            "tapestry-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let VaultCmd::CreateNote { body: known, .. } = source_card("A/Known.md", "https://known.example")
+        else {
+            unreachable!()
+        };
+        let base = view_of(
+            &["A"],
+            vec![
+                ("A/Alpha.md", "---\nx: 0\ny: 0\n---\nAlpha\n"),
+                ("A/Beta.md", "---\nx: 300\ny: 0\n---\nBeta\n"),
+                ("A/Known.md", known.as_str()),
+            ],
+        );
+        let index = base.snapshot.unwrap().index;
+        let view = VaultView {
+            status: VaultStatus::Ready,
+            snapshot: Some(VaultSnapshot { root: root.clone(), index }),
+        };
+        (root, view)
+    }
+
+    fn batch(cmds: Vec<VaultCmd>) -> ResearchBatch {
+        ResearchBatch { prompting_rel: "A/Alpha.md".into(), cmds }
+    }
+
+    fn rels(cmds: &[VaultCmd]) -> Vec<String> {
+        cmds.iter()
+            .map(|c| match c {
+                VaultCmd::CreateNote { rel, .. } => rel.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn research_dupes_dropped() {
+        let (root, view) = research_view("research-dupes");
+        tapestry_research::dismissed::append(&root, &key_of("https://dismissed.example")).unwrap();
+        let mut space = Space::default();
+        space.prepare(&view, canvas(), 0.0);
+
+        // Two batches in one frame sharing a source key: only the first card.
+        space.queue_research(&view, batch(vec![source_card("A/One.md", "https://one.example")]), 1.0);
+        space.queue_research(&view, batch(vec![source_card("A/Two.md", "https://one.example")]), 1.0);
+        assert_eq!(space.outbox.len(), 1, "the second batch was left empty and not sent");
+        assert_eq!(rels(&space.outbox[0].request.cmds), ["A/One.md"]);
+        assert_eq!(
+            space.outbox[0].request.kind,
+            WriteKind::Research { prompting_rel: "A/Alpha.md".into() }
+        );
+        // In flight counts too.
+        send_fake(&mut space);
+        space.queue_research(&view, batch(vec![source_card("A/Three.md", "https://one.example")]), 1.0);
+        assert!(space.outbox.is_empty(), "a key in flight");
+
+        // Already a card, dismissed, an existing rel (any case), or a repeat
+        // within the batch.
+        let mixed = vec![
+            source_card("A/Four.md", "https://known.example"),
+            source_card("A/Five.md", "https://dismissed.example"),
+            source_card("a/beta.md", "https://beta.example"),
+            source_card("A/Six.md", "https://six.example"),
+            source_card("A/Seven.md", "https://six.example"),
+        ];
+        space.queue_research(&view, batch(mixed), 1.0);
+        assert_eq!(space.outbox.len(), 1);
+        assert_eq!(rels(&space.outbox[0].request.cmds), ["A/Six.md"]);
+        space.outbox.clear();
+
+        // A batch with nothing new is not sent at all.
+        space.queue_research(&view, batch(vec![source_card("A/Eight.md", "https://known.example")]), 1.0);
+        space.queue_research(&view, batch(Vec::new()), 1.0);
+        assert!(space.outbox.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn research_batches_only_create_notes() {
+        let (root, view) = research_view("research-only-create");
+        let mut space = Space::default();
+        space.prepare(&view, canvas(), 0.0);
+        let VaultCmd::CreateNote { body: card_body, .. } = source_card("A/x.md", "https://alpha.example")
+        else {
+            unreachable!()
+        };
+        let cmds = vec![
+            VaultCmd::SetLayout {
+                rel: "A/Beta.md".into(),
+                patch: tapestry_vault::LayoutPatch { x: Some(900.0), ..Default::default() },
+            },
+            VaultCmd::WriteBody { rel: "A/Alpha.md".into(), body: "Overwritten.\n".into(), base_hash: 0 },
+            VaultCmd::CreateNote { rel: "A/Alpha.md".into(), body: card_body },
+            VaultCmd::CreateNote { rel: "A/Plain.md".into(), body: "Not a source card.\n".into() },
+        ];
+        space.queue_research(&view, batch(cmds), 1.0);
+        assert!(space.outbox.is_empty(), "nothing but fresh source cards goes out");
+        let cmds = vec![
+            VaultCmd::WriteBody { rel: "A/Alpha.md".into(), body: "Overwritten.\n".into(), base_hash: 0 },
+            source_card("A/Fresh.md", "https://fresh.example"),
+        ];
+        space.queue_research(&view, batch(cmds), 1.0);
+        assert_eq!(space.outbox.len(), 1);
+        assert_eq!(rels(&space.outbox[0].request.cmds), ["A/Fresh.md"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn research_batch_failure_shows_the_notice_once() {
+        let (root, view) = research_view("research-failure");
+        let mut space = Space::default();
+        space.prepare(&view, canvas(), 0.0);
+        space.queue_research(&view, batch(vec![source_card("A/One.md", "https://one.example")]), 2.0);
+        let tickets = send_fake(&mut space);
+        let report = failed(tickets[0], WriteFailureKind::Failed);
+        space.on_report(&report);
+        let notice = space.notice.clone().expect("the error notice");
+        assert_eq!(notice.text, notice::COPY_RESEARCH_FAILED);
+        assert_eq!(notice.kind, notice::NoticeKind::Error);
+        assert_eq!(space.undo.undo_len(), 0, "research is never an undo entry");
+        assert!(space.outbox.is_empty() && space.in_flight.is_empty(), "never re-sent");
+        // The same report again changes nothing.
+        space.notice = None;
+        space.on_report(&report);
+        assert_eq!(space.notice, None, "shown once");
+
+        // Exists is silent.
+        space.queue_research(&view, batch(vec![source_card("A/Two.md", "https://two.example")]), 3.0);
+        let tickets = send_fake(&mut space);
+        space.on_report(&failed(tickets[0], WriteFailureKind::Exists));
+        assert_eq!(space.notice, None);
+        assert_eq!(space.undo.undo_len(), 0);
+        assert!(space.outbox.is_empty() && space.in_flight.is_empty());
+        assert_eq!(space.research_found(), None);
+        // The next batch proceeds normally.
+        space.queue_research(&view, batch(vec![source_card("A/Three.md", "https://three.example")]), 4.0);
+        assert_eq!(space.outbox.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn research_batch_counts_found_cards() {
+        let (root, view) = research_view("research-found");
+        let mut space = Space::default();
+        space.prepare(&view, canvas(), 0.0);
+        let cmds = vec![
+            source_card("A/One.md", "https://one.example"),
+            source_card("A/Two.md", "https://two.example"),
+        ];
+        space.queue_research(&view, batch(cmds), 5.0);
+        let tickets = send_fake(&mut space);
+        let created = |rel: &str| Outcome {
+            written: vec![rel.into()],
+            files: vec![tapestry_vault::FileChange {
+                rel: rel.into(),
+                before: None,
+                after: Some("x".into()),
+            }],
+            ..Outcome::default()
+        };
+        space.on_report(&WriteReport {
+            ticket: tickets[0],
+            outcomes: vec![created("A/One.md"), created("A/Two.md")],
+            failure: None,
+        });
+        assert_eq!(space.research_found(), Some((2, 5.0)));
+        assert_eq!(space.notice, None, "arrival is quiet");
+        assert_eq!(space.undo.undo_len(), 0);
+
+        // A report that created nothing leaves the count as it was.
+        space.queue_research(&view, batch(vec![source_card("A/Three.md", "https://three.example")]), 6.0);
+        let tickets = send_fake(&mut space);
+        space.on_report(&WriteReport {
+            ticket: tickets[0],
+            outcomes: vec![Outcome::default()],
+            failure: None,
+        });
+        assert_eq!(space.research_found(), Some((2, 5.0)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_stalled_provider_never_stalls_a_frame() {
+        use crate::research_host::test_support::{RouteHttp, fake_host, keyless};
+        use tapestry_research::{FakeClock, ResearchStatus};
+
+        let (root, host, view) = host_on_copy("research-stalled");
+        let clock = Arc::new(FakeClock::new(RESEARCH_T0, 0));
+        let mut research = fake_host(clock.clone(), RouteHttp::stalled(), keyless);
+        research.sync(&view);
+        research.edited("A/Alpha.md".into(), GRAPHS.into());
+        clock.advance(3000);
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        let beta_path = root.join("A/Beta.md");
+        let beta0 = read(&beta_path);
+        let from = space.card_screen_rect("A/Beta.md").expect("Beta is drawn").center();
+        let by = egui::vec2(120.0, 40.0);
+
+        let mut h = Headless::new();
+        let mut reports = Vec::new();
+        let mut slowest = std::time::Duration::ZERO;
+        for i in 0..200 {
+            let started = std::time::Instant::now();
+            let now = i as f64 * 0.016;
+            let events = match i {
+                50 => pointer(from, Some(true)),
+                51..=59 => pointer(from + by * ((i - 50) as f32 / 10.0), None),
+                60 => {
+                    let mut e = pointer(from + by, None);
+                    e.extend(pointer(from + by, Some(false)));
+                    e
+                }
+                _ => Vec::new(),
+            };
+            let view = host.view();
+            h.frame(&mut space, &view, canvas(), now, events);
+            research.sync(&view);
+            for batch in research.poll() {
+                space.queue_research(&view, batch, now);
+            }
+            for (rel, body) in space.take_saved() {
+                research.edited(rel, body);
+            }
+            reports.extend(space.pump(&host));
+            let took = started.elapsed();
+            if i >= 2 {
+                slowest = slowest.max(took);
+                assert!(took < std::time::Duration::from_millis(100), "frame {i} took {took:?}");
+            }
+        }
+        eprintln!("slowest stalled-provider frame: {slowest:?}");
+        assert_eq!(research.status(), Some(&ResearchStatus::Searching));
+        if reports.is_empty() {
+            reports.push(pump_until_report(&mut space, &host));
+        }
+        assert!(reports.iter().all(|r| r.failure.is_none()), "{reports:?}");
+        let beta1 = read(&beta_path);
+        assert_ne!(beta1, beta0, "the drag was written");
+        assert!(!beta1.contains("x: 300\n"), "Beta's x changed on disk: {beta1}");
+        assert!(!beta1.contains("y: 0\n"), "Beta's y changed on disk: {beta1}");
+        drop(research);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

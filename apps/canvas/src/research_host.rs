@@ -7,13 +7,15 @@
 //! outbox, so the one vault writer makes it and its report comes back to
 //! the Space like any other write.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui;
 use tapestry_embed::Embed;
 use tapestry_research::{Clock, Provider, Research, ResearchConfig, ResearchIn, ResearchOut, ResearchStatus};
-use tapestry_vault::VaultCmd;
+use tapestry_source_meta as source_meta;
+use tapestry_vault::{VaultCmd, VaultIndex};
 
 use crate::vault_host::VaultView;
 
@@ -60,6 +62,48 @@ pub fn providers_from_env(get: &dyn Fn(&str) -> Option<String>) -> Vec<Box<dyn P
     }
     providers.push(Box::new(tapestry_research::duckduckgo()));
     providers
+}
+
+/// The commands of a research batch that may run (RSRCH-04): only
+/// `CreateNote`s of a source card at a new rel that is not the prompting
+/// note, whose source key is not already a card in `index`, in `pending`
+/// (other research batches queued or in flight), in the vault's dismissed
+/// ledger, or earlier in this batch.
+pub fn fresh_sources(
+    index: &VaultIndex,
+    root: &Path,
+    prompting_rel: &str,
+    pending: &HashSet<String>,
+    cmds: Vec<VaultCmd>,
+) -> Vec<VaultCmd> {
+    // Batches are rare: the ledger is read once per call.
+    let dismissed = tapestry_research::dismissed::load(root);
+    let mut seen: HashSet<String> = index
+        .notes
+        .values()
+        .filter_map(|n| source_meta::read(&n.text))
+        .map(|m| source_meta::source_key(&m))
+        .collect();
+    let prompting = prompting_rel.to_lowercase();
+    let mut kept = Vec::new();
+    for cmd in cmds {
+        let VaultCmd::CreateNote { rel, body } = &cmd else {
+            continue;
+        };
+        let lower = rel.to_lowercase();
+        if lower == prompting || index.notes.keys().any(|k| k.to_lowercase() == lower) {
+            continue;
+        }
+        let Some(meta) = source_meta::read(body) else {
+            continue;
+        };
+        let key = source_meta::source_key(&meta);
+        if pending.contains(&key) || dismissed.contains(&key) || !seen.insert(key) {
+            continue;
+        }
+        kept.push(cmd);
+    }
+    kept
 }
 
 /// Research runs unless `TAPESTRY_RESEARCH=0`, and never for a
@@ -646,5 +690,59 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    fn notes_under(root: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        files_under(root, &mut files);
+        let mut notes: Vec<PathBuf> = files
+            .into_iter()
+            .filter(|f| !f.starts_with(root.join(".tapestry")))
+            .collect();
+        notes.sort();
+        notes
+    }
+
+    #[test]
+    fn a_vault_switch_drops_the_old_workers_batches() {
+        use super::test_support::{fake_host, keyless};
+
+        let (one, two) = (temp_nested_vault("research-switch-1"), temp_nested_vault("research-switch-2"));
+        let host_one = VaultHost::start_at(one.clone(), egui::Context::default());
+        let host_two = VaultHost::start_at(two.clone(), egui::Context::default());
+        let ready = |v: &VaultView| v.status == VaultStatus::Ready && v.snapshot.is_some();
+        let (view_one, view_two) = (wait_snapshot(&host_one, ready), wait_snapshot(&host_two, ready));
+        let notes_two = notes_under(&two);
+        let clock = Arc::new(FakeClock::new(T0, 0));
+        let http = RouteHttp::good();
+        let mut research = fake_host(clock.clone(), http.clone(), keyless);
+
+        research.sync(&view_one);
+        research.edited("A/Alpha.md".into(), GRAPHS.into());
+        clock.advance(3000);
+        // Let vault 1's worker search (its batch is on its way), then switch
+        // before ever polling.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while http.calls().len() < 3 {
+            assert!(Instant::now() < deadline, "vault 1's worker never searched");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        research.sync(&view_two);
+
+        let mut space = Space::default();
+        let until = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < until {
+            let view = host_two.view();
+            research.sync(&view);
+            let batches = research.poll();
+            assert!(batches.is_empty(), "a batch from vault 1 came out: {batches:?}");
+            space.pump(&host_two);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(notes_under(&two), notes_two, "nothing was written into vault 2");
+        drop(research);
+        let _ = std::fs::remove_dir_all(&one);
+        let _ = std::fs::remove_dir_all(&two);
     }
 }

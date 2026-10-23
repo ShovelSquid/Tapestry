@@ -15,6 +15,8 @@ pub const COPY_UNDO_CONFLICT: &str =
 pub const COPY_LINK_REFUSED: &str =
     "Couldn’t link there. Drop on another note’s paragraph, list item, quote, or table.";
 pub const COPY_REMOVED: &str = "Connection removed.";
+pub const COPY_RESEARCH_FAILED: &str =
+    "Couldn’t add the sources research found. Check that the vault folder is writable.";
 
 pub const INFO_SECONDS: f64 = 3.0;
 pub const ERROR_SECONDS: f64 = 6.0;
