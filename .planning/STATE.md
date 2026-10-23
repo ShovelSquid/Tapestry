@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 current_phase: 3
 current_phase_name: Canvas & graph editing
-current_plan: 6
+current_plan: 7
 status: executing
-stopped_at: Completed 03-05-PLAN.md
-last_updated: "2026-10-22T23:37:36.222Z"
+stopped_at: Completed 03-06-PLAN.md
+last_updated: "2026-10-23T00:00:08.186Z"
 last_activity: 2026-10-22
-last_activity_desc: "03-05 complete (double-click create, move/resize with one write on release, placement memo, undo/redo by hash-guarded Restore, notices, Cmd-K New note); next is 03-06"
-state_head: 6a53b059d8d678b09ed66e53569ca69ead620707
+last_activity_desc: "03-06 complete (in-card editing: one TextEdit on the shared layout job, 0.4 s autosave via WriteBody, two-click conflict strip, readable-first fly, Enter to edit, [[ autocomplete through build_link, shared DescriptionField); next is 03-07"
+state_head: e9e6f8aadae82b444cc7980f43080bcba95b842a
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 18
-  completed_plans: 15
-  percent: 83
+  completed_plans: 16
+  percent: 89
 ---
 
 # Project State
@@ -29,12 +29,12 @@ See: .planning/PROJECT.md (updated 2026-10-21)
 ## Current Position
 
 Phase: 3 (Canvas & graph editing) — EXECUTING
-Current Plan: 6
+Current Plan: 7
 Total Plans in Phase: 8
 Status: Ready to execute
-Last activity: 2026-10-22 — 03-05 complete (double-click create, move/resize with one write on release, placement memo, undo/redo by hash-guarded Restore, notices, Cmd-K New note); next is 03-06
+Last activity: 2026-10-22 — 03-06 complete (in-card editing: one TextEdit on the shared layout job, 0.4 s autosave via WriteBody, two-click conflict strip, readable-first fly, Enter to edit, [[ autocomplete through build_link, shared DescriptionField); next is 03-07
 
-Progress: [████████░░] 83% of planned plans (15/18); Phase 3: 5/8
+Progress: [█████████░] 89% of planned plans (16/18); Phase 3: 6/8
 
 ## Performance Metrics
 
@@ -75,6 +75,7 @@ Progress: [████████░░] 83% of planned plans (15/18); Phase 3
 | Phase 03 P03 | 7min | 3 tasks | 5 files |
 | Phase 03 P04 | 35min | 3 tasks | 10 files |
 | Phase 03 P05 | 18min | 3 tasks | 8 files |
+| Phase 03 P06 | 15min | 3 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -120,6 +121,9 @@ Recent decisions affecting current work:
 - [Phase 3]: 03-05: pan, card move and resize share one pure gesture machine (CanvasIntent::PanBy); presses count only where the canvas is the top egui layer
 - [Phase 3]: 03-05: undo/redo replays Store-reported FileChange text as one hash-guarded Restore; a Conflict drops the entry and writes nothing; UNDO_CAP 100, cleared on vault switch
 - [Phase 3]: 03-05: unpositioned cards keep their first computed rect for the session (placement memo); a dragged card selects on release and syncs the explorer row without navigating
+- [Phase 3]: 03-06: one job builder for the painted body and the in-card TextEdit layouter; body_area on whole points so edit mode moves nothing; autosave 0.4 s idle via WriteBody with base hash
+- [Phase 3]: 03-06: a dirty buffer facing an outside change keeps its text behind the two-click conflict strip; leaving edit mode then parks the buffer for the session (HUMAN-QUESTIONS #31)
+- [Phase 3]: 03-06: [[ autocomplete ranks with shell::fuzzy_rank and inserts only VaultIndex::build_link output; DescriptionField in space/describe.rs is shared with 03-07
 
 ### Pending Todos
 
@@ -148,6 +152,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-22T23:37:36.204Z
-Stopped at: Completed 03-05-PLAN.md
+Last session: 2026-10-22T23:59:56.996Z
+Stopped at: Completed 03-06-PLAN.md
 Resume file: None
