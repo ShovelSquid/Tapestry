@@ -1475,6 +1475,21 @@ impl Space {
             }
         }
         self.paint_edges(&painter, edge_slot, hover.as_ref());
+        // A source card's footer text tells where it came from.
+        if let Some(pos) = response.hover_pos()
+            && !self.interaction.is_armed()
+            && let Some(lines) = self.provenance_tooltip(pos)
+        {
+            response.clone().on_hover_ui_at_pointer(|ui| {
+                let mut lines = lines.into_iter();
+                if let Some(first) = lines.next() {
+                    ui.label(egui::RichText::new(first).size(cards::BODY_PT).color(crate::INK));
+                }
+                for line in lines {
+                    ui.label(egui::RichText::new(line).size(cards::LABEL_PT).color(crate::MUTED));
+                }
+            });
+        }
         // A hovered connection shows its whole description.
         if let Some(Hit::Edge { link } | Hit::EdgeLabel { link }) = &hover
             && !self.interaction.is_armed()
@@ -1576,6 +1591,18 @@ impl Space {
 }
 
 impl Space {
+    /// The provenance tooltip of the source-card footer text under `pos`
+    /// (this frame's footers), with the prompting note's title when
+    /// `prompted-by` still resolves.
+    fn provenance_tooltip(&self, pos: egui::Pos2) -> Option<Vec<String>> {
+        let index = self.index.as_ref()?;
+        let (rel, _) = self.footers.iter().find(|(_, f)| f.label.contains(pos))?;
+        let meta = self.sources.get(rel)?;
+        let (path, _) = tapestry_source_meta::prompted_target(&meta.prompted_by);
+        let title = index.notes.get(path).map(|n| n.title.as_str());
+        Some(sources::tooltip_lines(meta, title, sources::local_offset(meta)))
+    }
+
     /// Every drawn folder frame, parents before children, under the edges
     /// and cards. A selected or dragged folder is drawn heavier, a hovered
     /// header lighter.
@@ -4854,6 +4881,7 @@ mod tests {
     // ---- 04-04: source cards on the canvas ----
 
     const SPRING: &str = "Topic/Spring embedder.md";
+    const FORCE: &str = "Topic/Force-directed graph drawing.md";
     const OWN: &str = "Topic/Graphs.md";
 
     /// The research fixture with Topic centred on its four cards at `zoom`
@@ -4965,5 +4993,170 @@ mod tests {
             if r.rect == graphs && r.stroke == egui::Stroke::new(1.2, crate::MUTED))));
         assert_eq!(outline_dashes(&shapes, graphs, ppl, egui::Stroke::new(1.2, crate::MUTED)), 0);
         assert!(!space.footers.contains_key(OWN));
+    }
+
+    /// Texts drawn inside `card`.
+    fn texts_in(shapes: &[egui::epaint::Shape], card: egui::Rect) -> Vec<(String, Color32)> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::Text(t)
+                    if card.contains_rect(egui::Rect::from_min_size(t.pos, t.galley.size())) =>
+                {
+                    Some((t.galley.text().to_owned(), t.galley.job.sections[0].format.color))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn kept_card_paints_solid_with_provider_and_date() {
+        let view = test_support::research_view();
+        let mut space = sources_at(&view, 1.0);
+        let shapes = paint(&mut space, &view, canvas(), 0.0);
+        let card = space.card_screen_rect(FORCE).unwrap();
+        assert!(shapes.iter().any(|s| matches!(s, egui::epaint::Shape::Rect(r)
+            if r.rect == card && r.stroke == egui::Stroke::new(1.2, crate::MUTED))));
+        assert_eq!(outline_dashes(&shapes, card, 1.0, egui::Stroke::new(1.2, crate::MUTED)), 0);
+        let texts = texts_in(&shapes, card);
+        let has = |text: &str, color| texts.iter().any(|(t, c)| t == text && *c == color);
+        assert!(has("OpenAlex · Oct 22", crate::FAINT), "{texts:?}");
+        assert!(has("Open link", crate::MUTED), "{texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t == "Keep" || t == "Dismiss" || t == "Suggested"), "{texts:?}");
+        let buttons: Vec<_> = space.footers[FORCE].buttons.iter().map(|(b, _)| *b).collect();
+        assert_eq!(buttons, [sources::FooterButton::OpenLink]);
+    }
+
+    #[test]
+    fn footer_text_shows_the_provenance_tooltip() {
+        let view = test_support::research_view();
+        let mut space = sources_at(&view, 1.0);
+        paint(&mut space, &view, canvas(), 0.0);
+        let label = space.footers[FORCE].label;
+        let lines = space.provenance_tooltip(label.center()).expect("the tooltip");
+        assert_eq!(lines[0], "Found by OpenAlex");
+        assert_eq!(lines[2], "For: Graphs");
+        assert!(space.provenance_tooltip(space.card_screen_rect(FORCE).unwrap().center()).is_none());
+    }
+
+    #[test]
+    fn footer_follows_the_text_floor_and_button_size() {
+        let view = test_support::research_view();
+        for (zoom, text, buttons) in [(0.45, false, false), (0.6, true, false), (1.0, true, true)] {
+            let q = cards::quantize_pt(cards::LABEL_PT * zoom as f32);
+            match (text, buttons) {
+                (false, _) => assert!(q.is_none(), "{zoom}"),
+                (true, false) => assert!(q.is_some_and(|q| q < 9.0), "{zoom}"),
+                (true, true) => assert!(q.is_some_and(|q| q >= 9.0), "{zoom}"),
+            }
+            let mut space = sources_at(&view, zoom);
+            let shapes = paint(&mut space, &view, canvas(), 0.0);
+            let d = space.items.iter().find(|d| d.item == Item::Card { rel: SPRING.into() }).unwrap();
+            assert_eq!(d.lod, pick::Lod::Full, "{zoom}");
+            let texts = texts_in(&shapes, d.rect);
+            let shown = |t: &str| texts.iter().any(|(s, _)| s == t);
+            assert_eq!(shown("Suggested"), text, "{zoom}: {texts:?}");
+            assert_eq!(shown("Keep") || shown("Dismiss"), buttons, "{zoom}: {texts:?}");
+            match space.footers.get(SPRING) {
+                None => assert!(!text, "{zoom}"),
+                Some(footer) => {
+                    assert!(text, "{zoom}");
+                    assert_eq!(footer.buttons.len(), if buttons { 2 } else { 0 }, "{zoom}");
+                }
+            }
+            if text {
+                let label = space.footers[SPRING].label;
+                let body_end = d.rect.max.y - (12.0 + 33.0) * zoom as f32;
+                assert!(label.min.y >= body_end, "{zoom}: the footer stays below the body");
+            }
+        }
+    }
+
+    #[test]
+    fn suggested_cards_stay_quiet_at_every_lod() {
+        let view = test_support::research_view();
+        // Title LOD: dashed 1.2 MUTED, no solid stroke.
+        let mut space = sources_at(&view, 0.1);
+        let shapes = paint(&mut space, &view, canvas(), 0.0);
+        let d = space.items.iter().find(|d| d.item == Item::Card { rel: SPRING.into() }).unwrap().clone();
+        assert_eq!(d.lod, pick::Lod::Title);
+        let dashes = outline_dashes(&shapes, d.rect, 0.1, egui::Stroke::new(1.2, crate::MUTED));
+        assert!(dashes >= 5, "{dashes}");
+        assert!(!has_solid_stroke(&shapes, d.rect));
+        let kept = space.card_screen_rect(FORCE).unwrap();
+        assert!(has_solid_stroke(&shapes, kept));
+        // Block LOD: a 1 px FAINT outline with no fill; the kept card a
+        // filled FAINT block.
+        let mut space = sources_at(&view, 0.02);
+        let shapes = paint(&mut space, &view, canvas(), 0.0);
+        let block = |rel: &str| {
+            let d = space.items.iter().find(|d| d.item == Item::Card { rel: rel.into() }).unwrap();
+            assert_eq!(d.lod, pick::Lod::Block);
+            let center = d.rect.center();
+            shapes
+                .iter()
+                .filter_map(|s| match s {
+                    egui::epaint::Shape::Rect(r) if r.rect.center() == center && r.rect.width() < 8.0 => {
+                        Some(r.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let suggested = block(SPRING);
+        assert_eq!(suggested.len(), 1, "{suggested:?}");
+        let r = &suggested[0];
+        assert_eq!((r.fill, r.stroke), (Color32::TRANSPARENT, egui::Stroke::new(1.0, crate::FAINT)));
+        assert!(r.rect.width() >= 2.0 && r.rect.height() >= 2.0);
+        let kept = block(FORCE);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!((kept[0].fill, kept[0].stroke.width), (crate::FAINT, 0.0));
+    }
+
+    #[test]
+    fn suggested_card_body_clips_above_the_footer() {
+        let words = "Spring forces pull linked nodes together while repulsion spreads them apart. ";
+        let long: String = words.repeat(25).chars().take(1900).collect();
+        let text = format!(
+            "---\nsource: \"arxiv\"\nurl: \"https://arxiv.org/abs/2310.09999\"\nquery: \"spring layout\"\n\
+             found: \"2026-10-22T12:07:00Z\"\nprompted-by: \"Topic/Graphs.md\"\nsuggested: true\n\
+             x: 0\ny: 270\nw: 230\nh: 240\n---\n# Long abstract\n\n{long}\n\nSource: https://arxiv.org/abs/2310.09999\n"
+        );
+        let rel = "Topic/Long abstract.md";
+        let view = test_support::research_view_with(&[(rel, text.as_str())]);
+        let mut space = sources_at(&view, 1.0);
+        let shapes = Headless::new().clipped_frame(&mut space, &view, canvas(), 0.0);
+        let card = space.card_screen_rect(rel).unwrap();
+        let index = index_of(&view);
+        let note = &index.notes[rel];
+        let body = &note.text[note.body_start..];
+        let (clip, galley) = shapes
+            .iter()
+            .find_map(|(clip, s)| match s {
+                egui::epaint::Shape::Text(t) if t.galley.text() == body => Some((*clip, t.clone())),
+                _ => None,
+            })
+            .expect("the body is painted");
+        assert!(galley.pos.y + galley.galley.size().y > card.max.y, "the body is taller than the card");
+        let hairline = shapes
+            .iter()
+            .find_map(|(_, s)| match s {
+                egui::epaint::Shape::LineSegment { points, stroke }
+                    if *stroke == egui::Stroke::new(1.0, crate::RULE_LINE)
+                        && card.x_range().contains(points[0].x)
+                        && card.y_range().contains(points[0].y) =>
+                {
+                    Some(points[0].y)
+                }
+                _ => None,
+            })
+            .expect("the footer hairline");
+        assert!(clip.max.y < hairline, "{clip:?} vs {hairline}");
+        let plain: Vec<_> = shapes.iter().map(|(_, s)| s.clone()).collect();
+        let texts = texts_in(&plain, card);
+        assert!(texts.iter().any(|(t, c)| t == "…" && *c == crate::FAINT), "{texts:?}");
+        let ellipsis = texts_of(&plain, "…").into_iter().find(|(r, _)| card.contains_rect(*r)).unwrap().0;
+        assert!(ellipsis.max.y < hairline, "the … sits above the footer");
     }
 }

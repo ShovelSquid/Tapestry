@@ -1,6 +1,7 @@
 //! The Phase 2 read-only graph workspace.
 
 use eframe::egui;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::vault_host::{VaultStatus, VaultView};
@@ -635,6 +636,9 @@ pub struct ExplorerState {
     pub command_error: Option<String>,
     pub focus_path: bool,
     pub floating_pos: Option<egui::Pos2>,
+    /// The suggested source cards of the snapshot generation it was read
+    /// from (`None` without a snapshot): their rows are FAINT.
+    suggested: (Option<u64>, HashSet<String>),
 }
 
 impl Default for ExplorerState {
@@ -649,11 +653,22 @@ impl Default for ExplorerState {
             command_error: None,
             focus_path: false,
             floating_pos: None,
+            suggested: (None, HashSet::new()),
         }
     }
 }
 
 impl ExplorerState {
+    /// The suggested source rows of `view`, read again only when the
+    /// snapshot generation changes.
+    pub fn suggested(&mut self, view: &VaultView) -> &HashSet<String> {
+        let generation = view.snapshot.as_ref().map(|s| s.index.generation);
+        if self.suggested.0 != generation || generation.is_none() {
+            self.suggested = (generation, suggested_rows(view));
+        }
+        &self.suggested.1
+    }
+
     /// Once the vault host has finished the switch this field sent: on
     /// success the field follows the opened vault again; on failure the
     /// typed path stays to be corrected. Read `settled` before `view`.
@@ -848,6 +863,22 @@ pub fn legacy_layout_place(layout: &serde_json::Value) -> LegacyPlace {
         here: text("here"),
         files,
     }
+}
+
+/// The keys of the notes that are suggested source cards (UI-SPEC Explorer):
+/// their explorer rows are drawn FAINT.
+pub fn suggested_rows(view: &VaultView) -> HashSet<String> {
+    let Some(snapshot) = &view.snapshot else {
+        return HashSet::new();
+    };
+    snapshot
+        .index
+        .notes
+        .values()
+        .filter(|n| n.text.contains("source:"))
+        .filter(|n| tapestry_source_meta::read(&n.text).is_some_and(|m| m.suggested))
+        .map(|n| n.rel.clone())
+        .collect()
 }
 
 pub fn explorer_rows(view: &VaultView) -> Vec<ExplorerRow> {
@@ -1091,6 +1122,8 @@ fn explorer_contents(
         ui.label(egui::RichText::new("Open a folder with Markdown notes, or add notes to this folder and they will appear here.").size(14.0).color(FAINT));
         return action;
     }
+    // Suggested source cards are FAINT rows; kept ones and the rest are unchanged.
+    let suggested = state.suggested(view).clone();
     egui::ScrollArea::vertical()
         .id_salt("vault-explorer-rows")
         .show(ui, |ui| {
@@ -1100,11 +1133,14 @@ fn explorer_contents(
                     ExplorerRow::Note { key, label } => (key.clone(), label.clone(), false),
                 };
                 let full_path = key.clone();
+                let text = format!("{}  {label}", if is_folder { "▸" } else { "▫" });
+                let text = if !is_folder && suggested.contains(&key) {
+                    egui::RichText::new(text).color(FAINT)
+                } else {
+                    egui::RichText::new(text)
+                };
                 let response = ui
-                    .selectable_label(
-                        state.selected.as_deref() == Some(&key),
-                        format!("{}  {label}", if is_folder { "▸" } else { "▫" }),
-                    )
+                    .selectable_label(state.selected.as_deref() == Some(&key), text)
                     .on_hover_text(full_path);
                 if response.clicked() {
                     state.selected = Some(key.clone());
@@ -1121,6 +1157,19 @@ mod tests {
     use crate::vault_host::VaultSnapshot;
     use tapestry_vault::index::VaultIndex;
     use tapestry_vault::scan::{NoteStatus, Scan, ScannedNote};
+
+    #[test]
+    fn suggested_source_rows_are_faint() {
+        let view = crate::space::test_support::research_view();
+        let rows = suggested_rows(&view);
+        let want: std::collections::HashSet<String> =
+            ["Topic/Spring embedder.md", "Topic/Graph drawing.md"].map(String::from).into();
+        assert_eq!(rows, want);
+        // The explorer keeps the set for a snapshot generation.
+        let mut state = ExplorerState::default();
+        assert_eq!(state.suggested(&view), &want);
+        assert!(state.suggested(&VaultView { status: VaultStatus::Ready, snapshot: None }).is_empty());
+    }
 
     #[test]
     fn explorer_rows_lists_indexed_folders_before_notes() {

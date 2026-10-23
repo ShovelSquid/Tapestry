@@ -362,7 +362,9 @@ fn rule_y(d: &Drawn) -> f32 {
 
 /// The body area below the rule, inside the padding, from whole points:
 /// where the body is painted and where the in-card editor sits. `None` below Full detail or
-/// when the card leaves no room.
+/// when the card leaves no room. (The app passes each card's footer through
+/// [`body_area_with`]; this is the plain card's area, for tests.)
+#[cfg(test)]
 pub fn body_area(d: &Drawn) -> Option<egui::Rect> {
     body_area_with(d, 0.0)
 }

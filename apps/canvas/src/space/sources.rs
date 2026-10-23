@@ -26,6 +26,7 @@ pub const FOOTER_HAIRLINE_INSET: f64 = 12.0;
 pub const FOOTER_ROW_GAP: f64 = 4.0;
 pub const FOOTER_ROW: f64 = 20.0;
 pub const FOOTER_LOCAL: f64 = 33.0;
+const _: () = assert!(FOOTER_GAP + 1.0 + FOOTER_ROW_GAP + FOOTER_ROW == FOOTER_LOCAL);
 /// The dashed outline and the dashed provenance edge, in screen px.
 pub const DASH: f32 = 6.0;
 pub const DASH_GAP: f32 = 4.0;
@@ -135,12 +136,100 @@ pub struct SourceFooter {
     pub buttons: Vec<(FooterButton, Rect)>,
 }
 
-/// The footer's left text.
-pub fn footer_label(meta: &SourceMeta, _offset_ms: i64) -> String {
+/// Provenance tooltip lines are cut to this many characters (with `…`).
+pub const TOOLTIP_MAX_CHARS: usize = 80;
+pub const COPY_PROMPTING_GONE: &str = "a note that was moved or deleted";
+
+/// The shown name of a provider: the five research knows by their own
+/// spelling, any other value as stored.
+pub fn provider_name(provider: &str) -> &str {
+    match provider {
+        "openalex" => "OpenAlex",
+        "arxiv" => "arXiv",
+        "wikipedia" => "Wikipedia",
+        "duckduckgo" => "DuckDuckGo",
+        "tavily" => "Tavily",
+        other => other,
+    }
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// The card's found time in UTC ms: `YYYY-MM-DDTHH:MM:SS`, with or without
+/// a trailing `Z` and fractional seconds; `None` when unreadable.
+fn found_ms(found: &str) -> Option<i64> {
+    let found = found.trim();
+    let found = found.strip_suffix('Z').unwrap_or(found);
+    let found = match found.split_once('.') {
+        Some((whole, frac)) if frac.bytes().all(|b| b.is_ascii_digit()) => whole,
+        _ => found,
+    };
+    tapestry_vault::time::parse_created(found)
+}
+
+/// `(month abbreviation, day, hour, minute)` of `ms + offset_ms`.
+fn local_parts(ms: i64, offset_ms: i64) -> (&'static str, u32, i64, i64) {
+    let local = ms + offset_ms;
+    let day = tapestry_research::clock::utc_day(local);
+    let month: usize = day[5..7].parse().unwrap_or(1);
+    let date: u32 = day[8..10].parse().unwrap_or(1);
+    let minutes = local.rem_euclid(86_400_000) / 60_000;
+    (MONTHS[(month.clamp(1, 12)) - 1], date, minutes / 60, minutes % 60)
+}
+
+/// The footer's left text: `Suggested`, or `{Provider} · {Mon D}` for a
+/// kept card (the found time shifted by `offset_ms`; no date without one).
+pub fn footer_label(meta: &SourceMeta, offset_ms: i64) -> String {
     if meta.suggested {
         return COPY_SUGGESTED.to_owned();
     }
-    String::new()
+    let name = provider_name(&meta.provider);
+    match found_ms(&meta.found) {
+        Some(ms) => {
+            let (month, day, ..) = local_parts(ms, offset_ms);
+            format!("{name} · {month} {day}")
+        }
+        None => name.to_owned(),
+    }
+}
+
+/// The provenance tooltip: `Found by {Provider}`, then the search, the
+/// prompting note, the found time and the URL, each cut at
+/// TOOLTIP_MAX_CHARS. `None` for a prompting note that no longer resolves.
+pub fn tooltip_lines(meta: &SourceMeta, prompting_title: Option<&str>, offset_ms: i64) -> Vec<String> {
+    let mut lines = vec![format!("Found by {}", provider_name(&meta.provider))];
+    if !meta.query.is_empty() {
+        lines.push(format!("Search: “{}”", meta.query));
+    }
+    lines.push(format!("For: {}", prompting_title.unwrap_or(COPY_PROMPTING_GONE)));
+    if let Some(ms) = found_ms(&meta.found) {
+        let (month, day, hour, minute) = local_parts(ms, offset_ms);
+        lines.push(format!("{month} {day}, {hour:02}:{minute:02}"));
+    }
+    if !meta.url.is_empty() {
+        lines.push(meta.url.clone());
+    }
+    lines.iter().map(|l| cut(l, TOOLTIP_MAX_CHARS)).collect()
+}
+
+/// `text` cut to `max_chars` characters, the last being `…` when cut.
+pub fn cut(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// The card's URL when it is safe to open: an http or https scheme only.
+pub fn openable_url(meta: &SourceMeta) -> Option<&str> {
+    let url = meta.url.trim();
+    let (scheme, rest) = url.split_once("://")?;
+    let web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
+    (web && !rest.is_empty()).then_some(url)
 }
 
 /// The footer of a source card at Full LOD: the RULE_LINE hairline, then
@@ -189,20 +278,101 @@ pub fn paint_footer(
             let keep = place(COPY_KEEP, crate::INK, Some(dismiss.min.x - gap));
             buttons.push((FooterButton::Keep, keep.expand(BUTTON_HIT_PAD)));
             buttons.push((FooterButton::Dismiss, dismiss.expand(BUTTON_HIT_PAD)));
+        } else if openable_url(meta).is_some() {
+            let open = place(COPY_OPEN_LINK, crate::MUTED, Some(right));
+            buttons.push((FooterButton::OpenLink, open.expand(BUTTON_HIT_PAD)));
         }
     }
     Some(SourceFooter { label, buttons })
 }
 
 /// The local time zone's offset at the card's found time (0 without one).
-pub fn local_offset(_meta: &SourceMeta) -> i64 {
-    0
+pub fn local_offset(meta: &SourceMeta) -> i64 {
+    found_ms(&meta.found).map_or(0, tapestry_research::clock::local_offset_ms)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::space::test_support::{index_of, research_view};
+
+    fn kept() -> SourceMeta {
+        SourceMeta {
+            provider: "openalex".into(),
+            url: "https://openalex.org/W2100000001".into(),
+            doi: None,
+            openalex: Some("W2100000001".into()),
+            arxiv: None,
+            referenced_works: Vec::new(),
+            query: "force directed graph drawing".into(),
+            found: "2026-10-22T12:00:00Z".into(),
+            prompted_by: "Topic/Graphs.md#^g1".into(),
+            suggested: false,
+        }
+    }
+
+    #[test]
+    fn names_dates_and_tooltip_lines() {
+        for (stored, shown) in [
+            ("openalex", "OpenAlex"),
+            ("arxiv", "arXiv"),
+            ("wikipedia", "Wikipedia"),
+            ("duckduckgo", "DuckDuckGo"),
+            ("tavily", "Tavily"),
+            ("zotero", "zotero"),
+        ] {
+            assert_eq!(provider_name(stored), shown);
+        }
+        let meta = kept();
+        assert_eq!(footer_label(&meta, 0), "OpenAlex · Oct 22");
+        assert_eq!(footer_label(&meta, 13 * 3_600_000), "OpenAlex · Oct 23");
+        let suggested = SourceMeta { suggested: true, ..kept() };
+        assert_eq!(footer_label(&suggested, 0), "Suggested");
+        assert_eq!(
+            tooltip_lines(&meta, Some("Graphs"), 0),
+            [
+                "Found by OpenAlex",
+                "Search: “force directed graph drawing”",
+                "For: Graphs",
+                "Oct 22, 12:00",
+                "https://openalex.org/W2100000001",
+            ]
+        );
+        assert_eq!(tooltip_lines(&meta, None, 0)[2], "For: a note that was moved or deleted");
+        assert_eq!(tooltip_lines(&meta, Some("Graphs"), -30 * 60_000)[3], "Oct 22, 11:30");
+        // A missing or unreadable found drops the date, in the footer too.
+        for found in ["", "yesterday"] {
+            let undated = SourceMeta { found: found.into(), ..kept() };
+            assert_eq!(footer_label(&undated, 0), "OpenAlex");
+            let lines = tooltip_lines(&undated, Some("Graphs"), 0);
+            assert_eq!(lines.len(), 4, "{lines:?}");
+            assert!(!lines.iter().any(|l| l.contains("Oct")), "{lines:?}");
+        }
+        // Long lines are cut by characters, never inside a character.
+        let query: String = "图é".repeat(60);
+        assert_eq!(query.chars().count(), 120);
+        let cut_query = cut(&query, TOOLTIP_MAX_CHARS);
+        assert_eq!(cut_query.chars().count(), 80);
+        assert!(cut_query.ends_with('…'));
+        assert_eq!(cut_query.trim_end_matches('…'), query.chars().take(79).collect::<String>());
+        let long = SourceMeta { query, ..kept() };
+        let search = &tooltip_lines(&long, Some("Graphs"), 0)[1];
+        assert_eq!(search.chars().count(), TOOLTIP_MAX_CHARS);
+        assert!(search.starts_with("Search: “图é") && search.ends_with('…'), "{search}");
+        assert_eq!(cut("short", 80), "short");
+        assert_eq!(cut(&"x".repeat(80), 80), "x".repeat(80));
+    }
+
+    #[test]
+    fn openable_url_is_http_only() {
+        let with = |url: &str| SourceMeta { url: url.into(), ..kept() };
+        for url in ["https://arxiv.org/abs/2310.01234", "http://example.org/a", "HTTPS://EXAMPLE.ORG"] {
+            assert_eq!(openable_url(&with(url)), Some(url), "{url}");
+        }
+        for url in ["javascript:alert(1)", "file:///etc/passwd", "mailto:a@b.c", "", "https:", "ftp://x.org"] {
+            assert_eq!(openable_url(&with(url)), None, "{url}");
+        }
+    }
 
     #[test]
     fn cache_reads_source_cards_once_per_snapshot() {
