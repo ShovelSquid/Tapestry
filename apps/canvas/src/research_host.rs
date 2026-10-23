@@ -109,14 +109,17 @@ pub fn fresh_sources(known: &Known, prompting_rel: &str, cmds: Vec<VaultCmd>) ->
     kept
 }
 
-/// Research runs unless `TAPESTRY_RESEARCH=0`, and never for a
-/// `TAPESTRY_SHOT` run unless `TAPESTRY_RESEARCH=1` (screenshot and fixture
-/// runs stay offline and add no cards).
+/// Research runs when `TAPESTRY_RESEARCH` is unset, and never for a
+/// `TAPESTRY_SHOT` run unless `TAPESTRY_RESEARCH` turns it on (screenshot
+/// and fixture runs stay offline and add no cards). `1`, `true`, `on` and
+/// `yes` (any case, spaces trimmed) turn it on; any other value, `0`,
+/// `false`, `off`, `no` or a typo, turns it off: the opt-out keeps the
+/// user's words from third parties, so it fails closed.
 pub fn research_enabled(get: &dyn Fn(&str) -> Option<String>) -> bool {
-    match get("TAPESTRY_RESEARCH").as_deref() {
-        Some("0") => false,
-        Some("1") => true,
-        _ => get("TAPESTRY_SHOT").is_none(),
+    match get("TAPESTRY_RESEARCH").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "on" | "yes") => true,
+        Some(_) => false,
+        None => get("TAPESTRY_SHOT").is_none(),
     }
 }
 
@@ -545,6 +548,13 @@ mod tests {
         assert!(!research_enabled(&env(&[("TAPESTRY_SHOT", "x.png:1")])));
         assert!(research_enabled(&env(&[("TAPESTRY_SHOT", "x.png:1"), ("TAPESTRY_RESEARCH", "1")])));
         assert!(!research_enabled(&env(&[("TAPESTRY_SHOT", "x.png:1"), ("TAPESTRY_RESEARCH", "0")])));
+        // The opt-out fails closed: any value but an explicit yes is off.
+        for off in ["false", "off", "no", " 0", "OFF", "", "nope"] {
+            assert!(!research_enabled(&env(&[("TAPESTRY_RESEARCH", off)])), "{off:?}");
+        }
+        for on in ["true", "On", " yes "] {
+            assert!(research_enabled(&env(&[("TAPESTRY_RESEARCH", on)])), "{on:?}");
+        }
     }
 
     #[test]
