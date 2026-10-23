@@ -1,0 +1,76 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <id>https://arxiv.org/api/DgVz26IcDX4+LzqtnlLZQKxaUmk</id>
+  <title>arXiv Query: search_query=all:"graph drawing"&amp;id_list=&amp;start=0&amp;max_results=3</title>
+  <updated>2026-10-23T00:06:40Z</updated>
+  <link href="https://arxiv.org/api/query?search_query=all:%22graph+drawing%22&amp;start=0&amp;max_results=3&amp;id_list=" type="application/atom+xml"/>
+  <opensearch:itemsPerPage>3</opensearch:itemsPerPage>
+  <opensearch:totalResults>634</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+  <entry>
+    <id>http://arxiv.org/abs/2108.07441v1</id>
+    <title>Limitations on Realistic Hyperbolic Graph Drawing</title>
+    <updated>2021-08-17T04:36:21Z</updated>
+    <link href="https://arxiv.org/abs/2108.07441v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2108.07441v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>We show that several types of graph drawing in the hyperbolic plane require features of the drawing to be separated from each other by sub-constant distances, distances so small that they can be accurately approximated by Euclidean distance. Therefore, for these types of drawing, hyperbolic geometry provides no benefit over Euclidean graph drawing.</summary>
+    <category term="cs.CG" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2021-08-17T04:36:21Z</published>
+    <arxiv:comment>14 pages, 5 figures. Appears in the Proceedings of the 29th International Symposium on Graph Drawing and Network Visualization (GD 2021)</arxiv:comment>
+    <arxiv:primary_category term="cs.CG"/>
+    <author>
+      <name>David Eppstein</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2008.07764v2</id>
+    <title>New Quality Metrics for Dynamic Graph Drawing</title>
+    <updated>2020-08-24T13:37:15Z</updated>
+    <link href="https://arxiv.org/abs/2008.07764v2" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2008.07764v2" rel="related" type="application/pdf" title="pdf"/>
+    <summary>In this paper, we present new quality metrics for dynamic graph drawings. Namely, we present a new framework for change faithfulness metrics for dynamic graph drawings, which compare the ground truth change in dynamic graphs and the geometric change in drawings. More specifically, we present two specific instances, cluster change faithfulness metrics and distance change faithfulness metrics. We first validate the effectiveness of our new metrics using deformation experiments. Then we compare various graph drawing algorithms using our metrics. Our experiments confirm that the best cluster (resp. distance) faithful graph drawing algorithms are also cluster (resp. distance) change faithful.</summary>
+    <category term="cs.DS" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.HC" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.SI" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2020-08-18T06:53:19Z</published>
+    <arxiv:comment>Appears in the Proceedings of the 28th International Symposium on Graph Drawing and Network Visualization (GD 2020)</arxiv:comment>
+    <arxiv:primary_category term="cs.DS"/>
+    <author>
+      <name>Amyra Meidiana</name>
+    </author>
+    <author>
+      <name>Seok-Hee Hong</name>
+    </author>
+    <author>
+      <name>Peter Eades</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2008.05584v1</id>
+    <title>Graph Drawing via Gradient Descent, $(GD)^2$</title>
+    <updated>2020-08-12T21:56:51Z</updated>
+    <link href="https://arxiv.org/abs/2008.05584v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2008.05584v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Readability criteria, such as distance or neighborhood preservation, are often used to optimize node-link representations of graphs to enable the comprehension of the underlying data. With few exceptions, graph drawing algorithms typically optimize one such criterion, usually at the expense of others. We propose a layout approach, Graph Drawing via Gradient Descent, $(GD)^2$, that can handle multiple readability criteria. $(GD)^2$ can optimize any criterion that can be described by a smooth function. If the criterion cannot be captured by a smooth function, a non-smooth function for the criterion is combined with another smooth function, or auto-differentiation tools are used for the optimization. Our approach is flexible and can be used to optimize several criteria that have already been considered earlier (e.g., obtaining ideal edge lengths, stress, neighborhood preservation) as well as other criteria which have not yet been explicitly optimized in such fashion (e.g., vertex resolution, angular resolution, aspect ratio). We provide quantitative and qualitative evidence of the effectiveness of $(GD)^2$ with experimental data and a functional prototype: \url{http://hdc.cs.arizona.edu/~mwli/graph-drawing/}.</summary>
+    <category term="cs.DS" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.CG" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2020-08-12T21:56:51Z</published>
+    <arxiv:comment>Appears in the Proceedings of the 28th International Symposium on Graph Drawing and Network Visualization (GD 2020)</arxiv:comment>
+    <arxiv:primary_category term="cs.DS"/>
+    <author>
+      <name>Reyan Ahmed</name>
+    </author>
+    <author>
+      <name>Felice De Luca</name>
+    </author>
+    <author>
+      <name>Sabin Devkota</name>
+    </author>
+    <author>
+      <name>Stephen Kobourov</name>
+    </author>
+    <author>
+      <name>Mingwei Li</name>
+    </author>
+  </entry>
+</feed>

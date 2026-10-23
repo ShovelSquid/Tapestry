@@ -4,9 +4,19 @@
 //! every write leaves as a `VaultCmd` for the host's write queue.
 
 mod hit;
+pub mod http;
 mod place;
+mod provider;
+pub mod providers;
 mod query;
 
 pub use hit::Hit;
+pub use http::{Http, HttpBody, HttpReq, HttpResp, Method, UreqHttp};
+pub use provider::{PER_QUERY, Provider, ProviderError};
+pub use providers::arxiv::arxiv;
+pub use providers::duckduckgo::duckduckgo;
+pub use providers::openalex::openalex;
+pub use providers::tavily::tavily;
+pub use providers::wikipedia::wikipedia;
 pub use place::{CARDS_PER_TRIGGER, plan_sources};
 pub use query::{Deriver, Query, QueryConfig, keywords};
