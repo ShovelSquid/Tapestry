@@ -2,18 +2,18 @@
 gsd_state_version: "1.0"
 current_phase: 4
 current_phase_name: Silent research
-current_plan: 5
+current_plan: 6
 status: executing
-stopped_at: Completed 04-04-PLAN.md; next is 04-05 (wave 4)
-last_updated: "2026-10-23T02:56:30.962Z"
+stopped_at: Completed 04-05-PLAN.md; next is 04-06 (wave 5)
+last_updated: "2026-10-23T03:16:17.615Z"
 last_activity: 2026-10-23
-last_activity_desc: "04-04 complete (source card look: SourceCache per snapshot, dashed suggested cards with Suggested/Keep/Dismiss footer, kept cards with provider and date and Open link, provenance tooltip, FAINT explorer rows, provenance edges dashed or from the ^id row, never pickable; research fixture vault; HUMAN-QUESTIONS #40); 04-01 to 04-04 done, next is 04-05 (wave 4, Keep/Dismiss/Open link clicks), then 04-06"
-state_head: 626c447efdb2013e3d9cb424618dd47a250d2ef9
+last_activity_desc: "04-05 complete (Keep, Dismiss and Open link: footer clicks, card menu, Delete on a selected suggestion; Keep anchors the ^id on the remembered caret line or the paragraph with most query words and waits while the prompting note is open; dismissed.jsonl edited on the vault thread before publish; undo/redo of both; Open link http(s) only; HUMAN-QUESTIONS #41); 04-01 to 04-05 done, next is 04-06 (wave 5, research chip, popover, Cmd-K source commands, fixture screenshot)"
+state_head: b2304f2d4bd9f70d2aa40798a4216820d2c086aa
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 24
-  completed_plans: 22
+  completed_plans: 23
   percent: 0
 ---
 
@@ -29,10 +29,10 @@ See: .planning/PROJECT.md (updated 2026-10-21)
 ## Current Position
 
 Phase: 4 (Silent research) — EXECUTING
-Current Plan: 5
+Current Plan: 6
 Total Plans in Phase: 6
 Status: Ready to execute
-Last activity: 2026-10-23 — 04-04 complete (source card look: SourceCache per snapshot, dashed suggested cards with Suggested/Keep/Dismiss footer, kept cards with provider and date and Open link, provenance tooltip, FAINT explorer rows, provenance edges dashed or from the ^id row, never pickable; research fixture vault; HUMAN-QUESTIONS #40); 04-01 to 04-04 done, next is 04-05 (wave 4, Keep/Dismiss/Open link clicks), then 04-06
+Last activity: 2026-10-23 — 04-05 complete (Keep, Dismiss and Open link: footer clicks, card menu, Delete on a selected suggestion; Keep anchors the ^id on the remembered caret line or the paragraph with most query words and waits while the prompting note is open; dismissed.jsonl edited on the vault thread before publish; undo/redo of both; Open link http(s) only; HUMAN-QUESTIONS #41); 04-01 to 04-05 done, next is 04-06 (wave 5, research chip, popover, Cmd-K source commands, fixture screenshot)
 
 Progress: [░░░░░░░░░░] 0% of planned plans (18/18); Phase 3: 8/8
 
@@ -82,6 +82,7 @@ Progress: [░░░░░░░░░░] 0% of planned plans (18/18); Phase 3:
 | Phase 04 P03 | 7min | 3 tasks | 6 files |
 | Phase 04 P01 | 11 min | 3 tasks | 8 files |
 | Phase 04 P04 | 14 min | 3 tasks | 10 files |
+| Phase 04 P05 | 17 min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -146,6 +147,10 @@ Recent decisions affecting current work:
 - [Phase 4]: 04-01: one space.pump per frame, on every destination, after the research step
 - [Phase 4]: 04-04: source cards read once per snapshot pointer (SourceCache); suggested cards dashed on the full stroke ladder with a Suggested/Keep/Dismiss footer (FOOTER_LOCAL 33, buttons from 9 pt); painter and editor share body_area_with
 - [Phase 4]: 04-04: provenance edges reuse the Phase 3 End rules and edge slot but never enter self.edges (not pickable); dashed while suggested, solid from the visible ^id row with the dot once kept
+- [Phase 4]: 04-05: Keep anchors on the remembered caret line of the prompting note's last save (hash unchanged, prose line), else the paragraph or list item with most query keywords; none shared means no ^id
+- [Phase 4]: 04-05: Keep defers its ^id while any editor (open, parked or saving) holds the prompting note; the anchor goes as WriteKind::Anchor once the keep has settled and merges into the keep's undo entry when on top
+- [Phase 4]: 04-05: dismissed.jsonl is edited on the vault thread after each command and before publish (Dismiss and redo append, undo Restore removes)
+- [Phase 4]: 04-05: Esc closes an open edge or card context menu first and keeps the selection; a right-click on a source card selects it
 
 ### Pending Todos
 
@@ -174,6 +179,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-23T02:56:30.941Z
-Stopped at: Completed 04-04-PLAN.md; next is 04-05 (wave 4)
+Last session: 2026-10-23T03:16:17.593Z
+Stopped at: Completed 04-05-PLAN.md; next is 04-06 (wave 5)
 Resume file: None
