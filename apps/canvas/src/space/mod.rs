@@ -15,6 +15,7 @@ pub mod frames;
 pub mod interact;
 pub mod notice;
 pub mod pick;
+pub mod sources;
 #[cfg(test)]
 pub mod test_support;
 pub mod undo;
@@ -44,6 +45,7 @@ use interact::{
 };
 use notice::{Notice, NoticeAction};
 use pick::{CardPart, Drawn, Hit, Item};
+use sources::{SourceCache, SourceFooter};
 use tapestry_vault::{Outcome, VaultCmd};
 use undo::{UndoEntry, UndoStack};
 
@@ -195,6 +197,12 @@ pub struct Space {
     /// How many source cards the last research batch that wrote any
     /// created, and when, for the research chip's Found label.
     found: Option<(usize, f64)>,
+    /// The source cards of the snapshot `index` holds, read once per
+    /// snapshot.
+    sources: SourceCache,
+    /// This frame's painted source-card footers by rel: the provenance
+    /// tooltip and footer clicks.
+    footers: HashMap<String, SourceFooter>,
 }
 
 impl Default for Space {
@@ -231,6 +239,8 @@ impl Default for Space {
             menu_open: false,
             saved: Vec::new(),
             found: None,
+            sources: SourceCache::default(),
+            footers: HashMap::new(),
         }
     }
 }
@@ -310,6 +320,7 @@ impl Space {
             self.parked.clear();
             self.bodies.clear();
             self.rows.clear();
+            self.footers.clear();
             self.edges.clear();
             self.menu_edge = None;
             self.menu_open = false;
@@ -323,6 +334,7 @@ impl Space {
             .is_some_and(|seen| Arc::ptr_eq(seen, &snapshot.index));
         if !same {
             let index = &snapshot.index;
+            self.sources.refresh(index);
             // Computed rects keep their first placement; an entry goes once
             // its note is positioned or gone.
             self.memo
@@ -1422,6 +1434,7 @@ impl Space {
         let edge_slot = painter.add(egui::Shape::Noop);
         self.bodies.clear();
         self.rows.clear();
+        self.footers.clear();
         let editing = self.editor.as_ref().map(|e| e.rel.clone());
         if let Some(index) = &self.index
             && view.snapshot.is_some()
@@ -1445,13 +1458,19 @@ impl Space {
                     cards::CardState::Idle
                 };
                 let edited = editing.as_deref() == Some(rel.as_str());
-                if let Some(body) = cards::paint_card(&painter, d, note, index, state, edited) {
-                    if let Some(area) = cards::body_area(d) {
+                let look = self.sources.look(rel);
+                if let Some(body) = cards::paint_card(&painter, d, note, index, state, edited, look) {
+                    if let Some(area) = cards::body_area_with(d, look.footer_local()) {
                         let area = area.intersect(canvas);
                         let rows = cards::card_rows(note, d.rect, area, &body.0, body.1);
                         self.rows.insert(rel.clone(), rows);
                     }
                     self.bodies.insert(rel.clone(), body);
+                }
+                if let Some(meta) = self.sources.get(rel)
+                    && let Some(footer) = sources::paint_footer(&painter, d, meta, look)
+                {
+                    self.footers.insert(rel.clone(), footer);
                 }
             }
         }
@@ -1595,7 +1614,7 @@ impl Space {
             return;
         };
         let (Some(area), Some(q)) = (
-            cards::body_area(d),
+            cards::body_area_with(d, self.sources.look(&editor.rel).footer_local()),
             cards::quantize_pt(cards::BODY_PT * d.px_per_local),
         ) else {
             return;
@@ -3289,7 +3308,7 @@ mod tests {
             .iter()
             .find(|d| matches!(&d.item, Item::Card { rel: r } if r == rel))
             .expect("the card is drawn");
-        cards::body_area(d).expect("the card shows its body")
+        cards::body_area_with(d, space.sources.look(rel).footer_local()).expect("the card shows its body")
     }
 
     #[test]
@@ -4830,5 +4849,121 @@ mod tests {
         assert!(!beta1.contains("y: 0\n"), "Beta's y changed on disk: {beta1}");
         drop(research);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- 04-04: source cards on the canvas ----
+
+    const SPRING: &str = "Topic/Spring embedder.md";
+    const OWN: &str = "Topic/Graphs.md";
+
+    /// The research fixture with Topic centred on its four cards at `zoom`
+    /// px per Topic-local unit.
+    fn sources_at(view: &VaultView, zoom: f64) -> Space {
+        let mut space = Space::default();
+        space.prepare(view, canvas(), 0.0);
+        space.camera = Camera::centered_on(&space.frames, "Topic", DVec2::new(375.0, 255.0), zoom);
+        space.prepare(view, canvas(), 0.0);
+        assert!((space.ppl("Topic") - zoom).abs() < 1e-9);
+        space
+    }
+
+    /// The distance from `p` to the outline of `rect` rounded by `radius`.
+    fn rounded_distance(p: egui::Pos2, rect: egui::Rect, radius: f32) -> f32 {
+        let c = rect.center();
+        let half = rect.size() / 2.0 - egui::vec2(radius, radius);
+        let q = egui::vec2((p.x - c.x).abs() - half.x, (p.y - c.y).abs() - half.y);
+        let outside = egui::vec2(q.x.max(0.0), q.y.max(0.0)).length();
+        (outside + q.x.max(q.y).min(0.0) - radius).abs()
+    }
+
+    fn card_radius(ppl: f32) -> f32 {
+        (12.0 * ppl).clamp(2.0, 14.0)
+    }
+
+    /// Dashes of `stroke` lying within 2 px of `card`'s rounded outline.
+    fn outline_dashes(shapes: &[egui::epaint::Shape], card: egui::Rect, ppl: f32, stroke: egui::Stroke) -> usize {
+        let outline = card.shrink(stroke.width / 2.0);
+        shapes
+            .iter()
+            .filter(|s| match s {
+                egui::epaint::Shape::LineSegment { points, stroke: st } => {
+                    *st == stroke
+                        && points.iter().all(|p| rounded_distance(*p, outline, card_radius(ppl)) < 2.0)
+                }
+                _ => false,
+            })
+            .count()
+    }
+
+    fn has_solid_stroke(shapes: &[egui::epaint::Shape], card: egui::Rect) -> bool {
+        shapes
+            .iter()
+            .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.rect == card && r.stroke.width > 0.0))
+    }
+
+    /// Text shapes reading exactly `text`, with their screen rect and colour.
+    fn texts_of(shapes: &[egui::epaint::Shape], text: &str) -> Vec<(egui::Rect, Color32)> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::Text(t) if t.galley.text() == text => Some((
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    t.galley.job.sections[0].format.color,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn suggested_card_paints_dashed_with_a_footer() {
+        let view = test_support::research_view();
+        let mut space = sources_at(&view, 1.0);
+        let shapes = paint(&mut space, &view, canvas(), 0.0);
+        let card = space.card_screen_rect(SPRING).unwrap();
+        let ppl = space.ppl("Topic") as f32;
+        let dashes = outline_dashes(&shapes, card, ppl, egui::Stroke::new(1.2, crate::MUTED));
+        assert!(dashes >= 20, "{dashes} dashes on the outline");
+        assert!(!has_solid_stroke(&shapes, card), "no solid stroke on a suggested card");
+        // The footer row: Suggested on the left, Keep and Dismiss on the right,
+        // inside the card's bottom 33 local units above the padding.
+        let row = egui::Rect::from_min_max(
+            egui::pos2(card.min.x, card.max.y - (12.0 + 33.0) * ppl),
+            egui::pos2(card.max.x, card.max.y - 12.0 * ppl),
+        );
+        let mut top = f32::INFINITY;
+        for (text, color) in [("Suggested", crate::FAINT), ("Keep", crate::INK), ("Dismiss", crate::MUTED)] {
+            let found = texts_of(&shapes, text);
+            let Some(&(rect, c)) = found.iter().find(|(r, _)| card.contains_rect(*r)) else {
+                panic!("{text} is not drawn in the card: {found:?}");
+            };
+            assert_eq!(c, color, "{text}");
+            assert!(row.expand(0.5).contains_rect(rect), "{text} at {rect:?}, not in {row:?}");
+            top = top.min(rect.min.y);
+        }
+        let inside = |text| texts_of(&shapes, text).into_iter().find(|(r, _)| card.contains_rect(*r)).unwrap().0;
+        let (keep, dismiss) = (inside("Keep"), inside("Dismiss"));
+        assert!(keep.max.x < dismiss.min.x && (card.max.x - 12.0 * ppl - dismiss.max.x).abs() < 0.5);
+        // The RULE_LINE hairline lies above them, inset 12.
+        let hairline = shapes.iter().any(|s| match s {
+            egui::epaint::Shape::LineSegment { points, stroke } => {
+                *stroke == egui::Stroke::new(1.0, crate::RULE_LINE)
+                    && points[0].y == points[1].y
+                    && points[0].y < top
+                    && points[0].y > card.max.y - (12.0 + 33.0) * ppl
+                    && (points[0].x - (card.min.x + 12.0 * ppl)).abs() < 0.5
+                    && (points[1].x - (card.max.x - 12.0 * ppl)).abs() < 0.5
+            }
+            _ => false,
+        });
+        assert!(hairline, "the footer hairline");
+        let footer = &space.footers[SPRING];
+        assert_eq!(footer.buttons.len(), 2);
+        // The user's own note keeps its solid Phase 3 stroke.
+        let graphs = space.card_screen_rect(OWN).unwrap();
+        assert!(shapes.iter().any(|s| matches!(s, egui::epaint::Shape::Rect(r)
+            if r.rect == graphs && r.stroke == egui::Stroke::new(1.2, crate::MUTED))));
+        assert_eq!(outline_dashes(&shapes, graphs, ppl, egui::Stroke::new(1.2, crate::MUTED)), 0);
+        assert!(!space.footers.contains_key(OWN));
     }
 }

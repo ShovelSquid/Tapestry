@@ -78,6 +78,43 @@ pub fn temp_nested_vault(label: &str) -> PathBuf {
     root
 }
 
+/// The research fixture vault (read only): `Topic/Graphs.md`, the user's
+/// own note with a `^g1` line, beside one kept and two suggested source
+/// cards that it prompted.
+pub fn research_fixture_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/research-vault")
+}
+
+/// Scans the research fixture (read only) and indexes it.
+pub fn research_view() -> VaultView {
+    let scan = tapestry_vault::scan(&research_fixture_root()).expect("scan the research fixture");
+    let root = scan.root.clone();
+    ready(root, VaultIndex::build(&scan))
+}
+
+/// The research fixture with `extra` `(rel, text)` notes added to the scan.
+pub fn research_view_with(extra: &[(&str, &str)]) -> VaultView {
+    let mut scan = tapestry_vault::scan(&research_fixture_root()).expect("scan the research fixture");
+    scan.notes.extend(extra.iter().map(|(rel, text)| scanned(rel, text)));
+    let root = scan.root.clone();
+    ready(root, VaultIndex::build(&scan))
+}
+
+/// A fresh writable copy of the research fixture under the temp folder.
+#[allow(dead_code)] // 04-05's Keep and Dismiss tests write to it.
+pub fn temp_research_vault(label: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "tapestry-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    copy_tree(&research_fixture_root(), &root);
+    root
+}
+
 /// Writes `text` to a vault file behind the Store's back, as another app
 /// (Obsidian, an editor) would.
 pub fn edit_outside(path: &Path, text: &str) {
@@ -254,6 +291,36 @@ impl Headless {
             flatten(clipped.shape, &mut shapes);
         }
         (shapes, out.expect("show ran"))
+    }
+}
+
+impl Headless {
+    /// Like [`Headless::frame`], with each flattened shape's clip rect.
+    pub fn clipped_frame(
+        &mut self,
+        space: &mut Space,
+        view: &VaultView,
+        canvas: egui::Rect,
+        now: f64,
+    ) -> Vec<(egui::Rect, egui::epaint::Shape)> {
+        let mut output = self.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(canvas),
+                time: Some(now),
+                ..Default::default()
+            },
+            |ui| {
+                space.show(ui, view);
+            },
+        );
+        output.textures_delta.clear();
+        let mut out = Vec::new();
+        for clipped in output.shapes {
+            let mut shapes = Vec::new();
+            flatten(clipped.shape, &mut shapes);
+            out.extend(shapes.into_iter().map(|s| (clipped.clip_rect, s)));
+        }
+        out
     }
 }
 

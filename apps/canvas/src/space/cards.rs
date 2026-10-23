@@ -14,6 +14,7 @@ use tapestry_vault::blocks::BlockKind;
 use tapestry_vault::index::{NoteMeta, VaultIndex};
 
 use super::pick::{CARD_PAD, Drawn, Lod, TITLE_ROW};
+use super::sources::{self, CardLook};
 
 /// Base sizes at one px per local unit (UI-SPEC typography).
 pub const BODY_PT: f32 = 14.0;
@@ -363,6 +364,13 @@ fn rule_y(d: &Drawn) -> f32 {
 /// where the body is painted and where the in-card editor sits. `None` below Full detail or
 /// when the card leaves no room.
 pub fn body_area(d: &Drawn) -> Option<egui::Rect> {
+    body_area_with(d, 0.0)
+}
+
+/// [`body_area`] with its bottom raised `footer_local` local units above
+/// the bottom padding (a source card's footer block). The painter and the
+/// in-card editor both use it, so entering edit mode moves nothing.
+pub fn body_area_with(d: &Drawn, footer_local: f64) -> Option<egui::Rect> {
     if d.lod != Lod::Full {
         return None;
     }
@@ -371,7 +379,8 @@ pub fn body_area(d: &Drawn) -> Option<egui::Rect> {
     // Whole points, where egui also puts the editor's text.
     let top = (rule_y(d) + RULE_GAP as f32 * ppl).round();
     let left = (r.min.x + pad).round();
-    let area = egui::Rect::from_min_max(pos2(left, top), r.max - vec2(pad, pad));
+    let footer = (footer_local * ppl as f64) as f32;
+    let area = egui::Rect::from_min_max(pos2(left, top), r.max - vec2(pad, pad + footer));
     (area.height() > 0.0 && area.width() > 0.0).then_some(area)
 }
 
@@ -379,6 +388,10 @@ pub fn body_area(d: &Drawn) -> Option<egui::Rect> {
 /// with the stroke ladder and the title from 8 px; the rule and the body
 /// from 40 px. An edited card leaves its body to the editor. Returns the
 /// painted body galley, for placing a double-clicked cursor.
+///
+/// A suggested source card has the same ladder dashed, and under 8 px a
+/// 1 px FAINT outline with no fill; a source card's body ends above its
+/// footer (UI-SPEC source-card stroke ladder).
 pub fn paint_card(
     painter: &egui::Painter,
     d: &Drawn,
@@ -386,16 +399,27 @@ pub fn paint_card(
     index: &VaultIndex,
     state: CardState,
     editing: bool,
+    look: CardLook,
 ) -> Option<BodyGalley> {
     let r = d.rect;
     if d.lod == Lod::Block {
         let size = r.size().max(vec2(2.0, 2.0));
-        painter.rect_filled(egui::Rect::from_center_size(r.center(), size), 0.0, crate::FAINT);
+        let block = egui::Rect::from_center_size(r.center(), size);
+        if look == CardLook::Suggested {
+            painter.rect_stroke(block, 0.0, Stroke::new(1.0, crate::FAINT), StrokeKind::Inside);
+        } else {
+            painter.rect_filled(block, 0.0, crate::FAINT);
+        }
         return None;
     }
     let ppl = d.px_per_local;
     let radius = (12.0 * ppl).clamp(2.0, 14.0);
-    painter.rect(r, radius, crate::SHEET, stroke(state), StrokeKind::Inside);
+    if look == CardLook::Suggested {
+        painter.rect_filled(r, radius, crate::SHEET);
+        painter.extend(sources::dashed_outline(r, radius, stroke(state)));
+    } else {
+        painter.rect(r, radius, crate::SHEET, stroke(state), StrokeKind::Inside);
+    }
 
     let painter = painter.with_clip_rect(r.intersect(painter.clip_rect()));
     let pad = CARD_PAD as f32 * ppl;
@@ -424,7 +448,7 @@ pub fn paint_card(
             [pos2(r.min.x + pad, y), pos2(r.max.x - pad, y)],
             Stroke::new(1.0, crate::INK),
         );
-        if !editing && let Some(area) = body_area(d) {
+        if !editing && let Some(area) = body_area_with(d, look.footer_local()) {
             body = paint_body(&painter, r, area, pad, note, index, ppl);
         }
         if state != CardState::Idle && !editing {
@@ -447,8 +471,8 @@ fn paint_grip(painter: &egui::Painter, r: egui::Rect) {
     }
 }
 
-/// The body below the rule, clipped to the card; a FAINT … at the bottom
-/// right when it is cut or taller than the card.
+/// The body below the rule, clipped to its area; a FAINT … at the bottom
+/// right of the area when it is cut or taller than the area.
 fn paint_body(
     painter: &egui::Painter,
     r: egui::Rect,
@@ -473,7 +497,7 @@ fn paint_body(
         .galley(area.min, galley.clone(), crate::MUTED);
     if cut || clipped {
         painter.text(
-            r.max - vec2(pad, pad) * 0.5,
+            pos2(r.max.x - pad * 0.5, area.max.y + pad * 0.5),
             egui::Align2::RIGHT_BOTTOM,
             "…",
             FontId::proportional(q),
@@ -752,6 +776,66 @@ mod tests {
         let format = |t: &egui::epaint::TextShape| t.galley.job.sections[0].format.clone();
         assert_eq!(format(painted).font_id, format(edited).font_id);
         assert_eq!(format(painted).line_height, format(edited).line_height);
+        assert_eq!(painted.galley.job.wrap.max_width, edited.galley.job.wrap.max_width);
+    }
+
+    #[test]
+    fn source_card_edit_handoff_keeps_body_rows() {
+        let rel = "Topic/Spring embedder.md";
+        let view = crate::space::test_support::research_view();
+        let mut space = Space::default();
+        space.prepare(&view, canvas(), 0.0);
+        assert!(space.navigate_now(&view, NavigationTarget::new(NavigationKind::Note, rel)));
+        space.prepare(&view, canvas(), 0.0);
+        let t = space.frames.frame("Topic");
+        let f = space.frames.frame(&space.camera.focus);
+        space.camera.zoom *= 2.0 / space.camera.px_per_local(f, t);
+        space.prepare(&view, canvas(), 0.0);
+        let index = index_of(&view);
+        let note = &index.notes[rel];
+        let body = &note.text[note.body_start..];
+        let card = space.card_screen_rect(rel).unwrap();
+        // The body ends 33 local units above the bottom padding.
+        let bottom = card.max.y - (CARD_PAD as f32 + sources::FOOTER_LOCAL as f32) * 2.0;
+
+        let mut h = Headless::new();
+        let find = |shapes: Vec<(egui::Rect, egui::epaint::Shape)>| {
+            let found: Vec<_> = shapes
+                .into_iter()
+                .filter_map(|(clip, s)| match s {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == body => Some((clip, t)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(found.len(), 1, "the body is drawn once");
+            found.into_iter().next().unwrap()
+        };
+        let (painted_clip, painted) = find(h.clipped_frame(&mut space, &view, canvas(), 0.0));
+        assert!((painted_clip.max.y - bottom).abs() < 0.01, "{painted_clip:?} vs {bottom}");
+
+        space.request_edit(&index, rel, crate::space::interact::EditCursor::End);
+        assert_eq!(space.editing(), Some(rel));
+        h.clipped_frame(&mut space, &view, canvas(), 0.1);
+        let (edited_clip, edited) = find(h.clipped_frame(&mut space, &view, canvas(), 0.2));
+        assert!((edited_clip.max.y - bottom).abs() < 0.01, "{edited_clip:?} vs {bottom}");
+        assert!((edited.pos - painted.pos).length() < 0.01, "{:?} vs {:?}", edited.pos, painted.pos);
+        let rows = |t: &egui::epaint::TextShape| {
+            t.galley
+                .rows
+                .iter()
+                .map(|r| (r.min_y(), r.char_count_including_newline().0))
+                .collect::<Vec<_>>()
+        };
+        let (a, b) = (rows(&painted), rows(&edited));
+        assert_eq!(a.len(), b.len(), "{a:?} vs {b:?}");
+        assert!(a.len() > 3, "{a:?}");
+        for ((ya, ca), (yb, cb)) in a.iter().zip(&b) {
+            assert!((ya - yb).abs() < 0.01, "{a:?} vs {b:?}");
+            assert_eq!(ca, cb);
+        }
+        let format = |t: &egui::epaint::TextShape| t.galley.job.sections[0].format.clone();
+        assert_eq!(format(&painted).font_id, format(&edited).font_id);
+        assert_eq!(format(&painted).line_height, format(&edited).line_height);
         assert_eq!(painted.galley.job.wrap.max_width, edited.galley.job.wrap.max_width);
     }
 
