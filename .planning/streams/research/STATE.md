@@ -1,6 +1,6 @@
 ---
 stream: research
-status: in-progress
+status: done
 plans_total: 4
 plans_done: 4
 updated: 2026-10-22
@@ -20,7 +20,7 @@ Base: `ws/shared` (S0 crates `tapestry-embed`, `tapestry-source-meta`).
 | 04 | Worker thread, fallback order | 4, 5, 6 | done |
 
 ## Position
-Next step: final check (every done-item test, crate tests, workspace build), write DONE.md, set status: done.
+Done. Final check passed 2026-10-22 (56 tests, live smoke, workspace build); see DONE.md. Waiting for the orchestrator to merge after Phase 3 (merge order: S4, then S1).
 
 ## Decisions
 - D-R1 (2026-10-22): Topic-shift fallback when `embed` returns `None` is
