@@ -156,7 +156,7 @@ Plans:
 
 - [ ] 04-01-PLAN.md
 - [x] 04-02-PLAN.md
-- [ ] 04-03-PLAN.md
+- [x] 04-03-PLAN.md
 - [ ] 04-04-PLAN.md
 - [ ] 04-05-PLAN.md
 - [ ] 04-06-PLAN.md
@@ -204,7 +204,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6
 | 1. Vault model | 5/5 | Complete    | 2026-10-22 |
 | 2. Shell | 5/5 | In Progress|  |
 | 3. Canvas & graph editing | 8/8 | In Progress|  |
-| 4. Silent research | 1/6 | In Progress|  |
+| 4. Silent research | 2/6 | In Progress|  |
 | 5. Proposed connections | 0/TBD | Not started | - |
 | 6. Knowledge tree | 0/TBD | Not started | - |
 

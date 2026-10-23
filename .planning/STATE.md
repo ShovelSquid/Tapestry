@@ -2,18 +2,18 @@
 gsd_state_version: "1.0"
 current_phase: 4
 current_phase_name: Silent research
-current_plan: 2
+current_plan: 3
 status: executing
-stopped_at: Completed 04-02-PLAN.md
-last_updated: "2026-10-23T02:18:38.848Z"
+stopped_at: Completed 04-03-PLAN.md
+last_updated: "2026-10-23T02:28:30.901Z"
 last_activity: 2026-10-23
-last_activity_desc: "04-02 complete (research core: U+200B-neutralized provider text, ABSTRACT_CAP 2000, SOURCE_H 240, dismissed append/remove, local_offset_ms, resting_status, cap floor 1, 24 h park clamp; HUMAN-QUESTIONS #37); next is 04-01 (wave 2)"
-state_head: 5d645126c25bee7f3e41bf60234201bbd30fa921
+last_activity_desc: "04-03 complete (vault keep/dismiss: CR-1 CardKept flips suggested and anchors prompted-by {rel}#^{id} on the prompting line, CR-2 CardDismissed trashes source cards only, both undoable via Restore; HUMAN-QUESTIONS #38); 04-02 and 04-03 done, next is 04-01 (wave 2), then 04-04..04-06"
+state_head: c19909022ae056a88cf9300ff3e94cea57ef6f28
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 24
-  completed_plans: 19
+  completed_plans: 20
   percent: 0
 ---
 
@@ -29,10 +29,10 @@ See: .planning/PROJECT.md (updated 2026-10-21)
 ## Current Position
 
 Phase: 4 (Silent research) — EXECUTING
-Current Plan: 2
+Current Plan: 3
 Total Plans in Phase: 6
-Status: Executing Phase 4
-Last activity: 2026-10-23 — 04-02 complete (research core: U+200B-neutralized provider text, ABSTRACT_CAP 2000, SOURCE_H 240, dismissed append/remove, local_offset_ms, resting_status, cap floor 1, 24 h park clamp; HUMAN-QUESTIONS #37); next is 04-01 (wave 2)
+Status: Ready to execute
+Last activity: 2026-10-23 — 04-03 complete (vault keep/dismiss: CR-1 CardKept flips suggested and anchors prompted-by {rel}#^{id} on the prompting line, CR-2 CardDismissed trashes source cards only, both undoable via Restore; HUMAN-QUESTIONS #38); 04-02 and 04-03 done, next is 04-01 (wave 2), then 04-04..04-06
 
 Progress: [░░░░░░░░░░] 0% of planned plans (18/18); Phase 3: 8/8
 
@@ -79,6 +79,7 @@ Progress: [░░░░░░░░░░] 0% of planned plans (18/18); Phase 3:
 | Phase 03 P07 | 20min | 3 tasks | 6 files |
 | Phase 03 P08 | 20min | 3 tasks | 7 files |
 | Phase 04 P02 | 6 min | 3 tasks | 11 files |
+| Phase 04 P03 | 7min | 3 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -135,6 +136,9 @@ Recent decisions affecting current work:
 - [Phase 3]: 03-08: test-only items are #[cfg(test)]; no dead-code expectations remain in space/
 - [Phase 04]: 04-02: provider text in source-card bodies neutralized with U+200B ([[ and line-final ^ids); ABSTRACT_CAP 2000; SOURCE_H 240
 - [Phase 04]: 04-02: worker parks providers at most MAX_PARK_S 24h; cap floor 1; resting_status after start, pause and cap change
+- [Phase 4]: 04-03: Keep flips suggested true to false in the value bytes only (A3); CardKept/CardDismissed gained base_hash and anchor (A4)
+- [Phase 4]: 04-03: prompted-by is written JSON-quoted as {prompting_rel}#^{id}; both notes verified before either write, prompting note rolled back if the card write fails
+- [Phase 4]: 04-03: a source card is a note with a non-empty scalar source key; Dismiss refuses anything else (NotFound) and only moves into .tapestry/trash/
 
 ### Pending Todos
 
@@ -163,6 +167,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-23T02:18:38.828Z
-Stopped at: Completed 04-02-PLAN.md
+Last session: 2026-10-23T02:28:30.880Z
+Stopped at: Completed 04-03-PLAN.md
 Resume file: None
