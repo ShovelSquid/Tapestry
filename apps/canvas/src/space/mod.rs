@@ -236,6 +236,10 @@ pub struct Space {
     remembered: HashMap<String, (u64, usize)>,
     /// Source writes waiting for an editor to let go of a note.
     pending_sources: Vec<PendingSource>,
+    /// A Cmd-Z asked for while this card's deferred Keep anchor was in
+    /// flight: it runs once the anchor has settled and joined the keep's
+    /// undo entry, so the restore sees the anchor's hashes.
+    undo_after_anchor: Option<String>,
     /// The source card a right-click opened the card menu on.
     menu_card: Option<String>,
     /// Esc closed an open context menu; egui's popup closes next frame.
@@ -298,6 +302,7 @@ impl Default for Space {
             source_overlay: HashMap::new(),
             remembered: HashMap::new(),
             pending_sources: Vec::new(),
+            undo_after_anchor: None,
             menu_card: None,
             close_menu: false,
             open_url: None,
@@ -376,6 +381,7 @@ impl Space {
             // Writes and reports of the old vault are no longer ours.
             self.outbox.clear();
             self.in_flight.clear();
+            self.undo_after_anchor = None;
             self.pending_select = None;
             self.memo.clear();
             self.overlaid = false;
@@ -1368,6 +1374,14 @@ impl Space {
                 if let Some(kind) = failure {
                     self.notice = Some(Notice::error(edit_failure_copy(Op::KeepSource, kind), now));
                 }
+                // A Cmd-Z that waited for this anchor runs now, unless the
+                // keep is no longer the last edit.
+                if self.undo_after_anchor.as_ref() == Some(card) {
+                    self.undo_after_anchor = None;
+                    if self.undo.top_is(Op::KeepSource, card) {
+                        self.undo();
+                    }
+                }
             }
             // Research arrives quietly: no undo entry, selection or fly,
             // and a failed batch is never retried. Commands before a failed
@@ -1481,11 +1495,29 @@ impl Space {
     /// Cmd-Z on the graph: restores the last create, move or resize from
     /// the bytes the Store reported. Nothing to undo does nothing.
     pub fn undo(&mut self) {
+        if self.undo_after_anchor.is_some() {
+            // Already waiting for an anchor; that undo runs when it lands.
+            return;
+        }
         if let Some(entry) = self.undo.take_undo() {
-            // An undone keep drops the anchor it was still waiting to write.
+            // An undone keep drops the anchor it was still waiting to write,
+            // queued or not yet sent. One already on its way would land
+            // first and make the restore conflict, so the undo waits for it.
             if entry.op == Op::KeepSource {
+                let names = |card: &str| entry.files.iter().any(|f| f.rel == card);
+                self.outbox
+                    .retain(|s| !matches!(&s.request.kind, WriteKind::Anchor { card } if names(card)));
                 for file in &entry.files {
                     self.drop_pending_anchors(&file.rel);
+                }
+                let flying = self.in_flight.values().find_map(|s| match &s.request.kind {
+                    WriteKind::Anchor { card } if names(card) => Some(card.clone()),
+                    _ => None,
+                });
+                if let Some(card) = flying {
+                    self.undo.push_undo_keep_redo(entry);
+                    self.undo_after_anchor = Some(card);
+                    return;
                 }
             }
             let request = WriteRequest {
@@ -6173,6 +6205,50 @@ mod tests {
         pump_ok(&mut space, &host);
         assert_eq!(read(&card_path), card0);
         assert_eq!(read(&own_path), saved);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// WR-04: a Cmd-Z pressed while the deferred anchor is on its way waits
+    /// for it, so the one undo still restores both files.
+    #[test]
+    fn undo_waits_for_an_anchor_in_flight() {
+        let (root, host, view) = research_host("keep-undo-race");
+        let (card_path, own_path) = (root.join(SPRING), root.join(OWN));
+        let card0 = read(&card_path);
+        let mut space = sources_at(&view, 1.0);
+        opened(&mut space, &view, OWN);
+        let editor = space.editor.as_mut().unwrap();
+        editor.text.push_str("\nLayouts take a while to settle.\n");
+        editor.edited(1.0);
+        space.source_action(&view, SPRING, SourceAction::Keep);
+        pump_ok(&mut space, &host);
+        space.prepare(&host.view(), canvas(), 1.5);
+        pump_ok(&mut space, &host);
+        let saved = read(&own_path);
+        space.exit_edit();
+        space.prepare(&host.view(), canvas(), 1.7);
+        assert_eq!(space.outbox[0].request.kind, WriteKind::Anchor { card: SPRING.into() });
+
+        // The anchor goes out; its report has not been taken yet.
+        for sent in std::mem::take(&mut space.outbox) {
+            let ticket = host.write(sent.request.cmds.clone()).unwrap();
+            space.in_flight.insert(ticket, sent);
+        }
+        space.undo();
+        assert!(space.outbox.is_empty(), "the undo waits for the anchor");
+        assert_eq!(space.undo_after_anchor.as_deref(), Some(SPRING));
+        space.undo();
+        assert!(space.outbox.is_empty(), "a second Cmd-Z does not queue another");
+
+        pump_ok(&mut space, &host);
+        assert!(space.undo_after_anchor.is_none());
+        assert_eq!(space.outbox.len(), 1, "the undo goes once the anchor joined the keep");
+        assert_eq!(space.outbox[0].request.kind, WriteKind::Undo(Op::KeepSource));
+        pump_ok(&mut space, &host);
+        assert_eq!(read(&card_path), card0);
+        assert_eq!(read(&own_path), saved);
+        assert_eq!(space.undo.undo_len(), 0);
+        assert_eq!(space.undo.redo_len(), 1, "the keep can be redone");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -128,6 +128,13 @@ impl UndoStack {
         true
     }
 
+    /// The last undo entry is an `op` that touched `rel`.
+    pub fn top_is(&self, op: Op, rel: &str) -> bool {
+        self.undo
+            .last()
+            .is_some_and(|top| top.op == op && top.files.iter().any(|f| f.rel == rel))
+    }
+
     /// The last undo entry.
     #[cfg(test)]
     pub fn top(&self) -> Option<&UndoEntry> {
