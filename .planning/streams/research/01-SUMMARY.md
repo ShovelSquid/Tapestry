@@ -1,6 +1,6 @@
 ---
 plan: 01
-status: done-with-open-verify
+status: done
 commits: [6fae922, 143f43c]
 ---
 
@@ -12,9 +12,8 @@ commits: [6fae922, 143f43c]
 
 ## Tests
 - `cargo test -p tapestry-research --offline`: 16 passed (derive 10, place 6), 0 failed.
-- `cargo build --workspace --offline`: **not verified**. The run failed with
-  "No space left on device" (123 MB free on the data volume). Parked, HQ #4.
-  The crate itself builds with no warnings.
+- `cargo build --workspace --offline`: first run failed with "No space left
+  on device" (HQ #4); after Kaelen freed space it passes (re-run 2026-10-22).
 
 ## Done items covered
 - 1 (topic change after idle → one query; same topic → none): derive.rs
