@@ -937,38 +937,6 @@ fn remove_link_replaces_text_and_checks_fresh_span() {
     );
 }
 
-#[test]
-fn card_events_append_without_note_writes() {
-    let root = common::temp_vault("store-card-events");
-    let before = common::snapshot(&root);
-    let mut store = store_at(&root);
-    store
-        .apply(VaultCmd::CardKept {
-            rel: "Welcome.md".into(),
-            base_hash: None,
-            anchor: None,
-        })
-        .unwrap();
-    store
-        .apply(VaultCmd::CardDismissed {
-            rel: "Welcome.md".into(),
-            base_hash: None,
-        })
-        .unwrap();
-    let after = common::snapshot(&root);
-    for (rel, stat) in before.iter().filter(|(rel, _)| rel.ends_with(".md")) {
-        assert_eq!(after.get(rel), Some(stat));
-    }
-    assert!(matches!(
-        journal::read(&root).unwrap()[0].event,
-        Event::CardKept { .. }
-    ));
-    assert!(matches!(
-        journal::read(&root).unwrap()[1].event,
-        Event::CardDismissed { .. }
-    ));
-}
-
 /// A source card as source-meta writes it (its key order and quoting),
 /// plus a user comment and an unknown key that must survive a keep.
 fn source_card(prompted_by: &str) -> String {
@@ -1180,6 +1148,79 @@ fn card_kept_twice_is_idempotent() {
     for rel in ["Card.md", "Blocks.md"] {
         assert_eq!(common::snapshot(&root).get(rel), before.get(rel));
     }
+}
+
+#[test]
+fn card_dismissed_trashes_the_source_card() {
+    let card = source_card("Topic/Notes.md");
+    let root = note_vault("store-card-dismissed", &[("Topic/Card.md", &card)]);
+    let mut store = store_at(&root);
+    let out = store
+        .apply(VaultCmd::CardDismissed {
+            rel: "Topic/Card.md".into(),
+            base_hash: Some(hash(&card)),
+        })
+        .unwrap();
+    assert!(!root.join("Topic/Card.md").exists());
+    let trash = root.join(".tapestry").join(tapestry_vault::store::TRASH_DIR);
+    let trashed: Vec<_> = fs::read_dir(&trash).unwrap().map(|e| e.unwrap()).collect();
+    assert_eq!(trashed.len(), 1);
+    let trashed_as = trashed[0].file_name().into_string().unwrap();
+    assert!(trashed_as.ends_with("Topic%2FCard.md"), "{trashed_as}");
+    assert_eq!(fs::read_to_string(trashed[0].path()).unwrap(), card);
+    let journal = events(&root);
+    assert_eq!(
+        journal[journal.len() - 2..],
+        [
+            Event::CardDismissed { path: "Topic/Card.md".into() },
+            Event::NoteDeleted {
+                path: "Topic/Card.md".into(),
+                trashed_as,
+            },
+        ]
+    );
+    assert_eq!(out.files, vec![change("Topic/Card.md", Some(&card), None)]);
+    assert_eq!(out.written, vec!["Topic/Card.md".to_owned()]);
+
+    // The existing whole-file undo brings it back byte for byte.
+    store.apply(undo_of(&out.files)).unwrap();
+    assert_eq!(read(&root, "Topic/Card.md"), card);
+    assert_eq!(
+        events(&root).last(),
+        Some(&Event::NoteRestored { path: "Topic/Card.md".into() })
+    );
+}
+
+#[test]
+fn card_dismissed_refuses_a_non_source_note() {
+    let root = common::temp_vault("store-card-dismissed-plain");
+    let before = common::snapshot(&root);
+    let mut store = store_at(&root);
+    let refused = store.apply(VaultCmd::CardDismissed {
+        rel: "Welcome.md".into(),
+        base_hash: None,
+    });
+    assert!(
+        matches!(&refused, Err(WriteError::NotFound(rel)) if rel == "Welcome.md"),
+        "{refused:?}"
+    );
+    assert_eq!(common::snapshot(&root), before);
+    assert!(events(&root).is_empty());
+    assert!(!root.join(".tapestry").exists());
+}
+
+#[test]
+fn card_dismissed_conflict_writes_nothing() {
+    let card = source_card("Topic/Notes.md");
+    let root = note_vault("store-card-dismissed-conflict", &[("Card.md", &card)]);
+    let mut store = store_at(&root);
+    let refused = store.apply(VaultCmd::CardDismissed {
+        rel: "Card.md".into(),
+        base_hash: Some(hash("changed outside")),
+    });
+    assert!(matches!(refused, Err(WriteError::Conflict { rel }) if rel == "Card.md"));
+    assert_eq!(read(&root, "Card.md"), card);
+    assert!(events(&root).is_empty());
 }
 
 fn change(rel: &str, before: Option<&str>, after: Option<&str>) -> tapestry_vault::FileChange {

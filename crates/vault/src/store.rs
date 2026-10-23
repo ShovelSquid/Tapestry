@@ -59,6 +59,8 @@ pub enum VaultCmd {
         base_hash: Option<u64>,
         anchor: Option<KeptAnchor>,
     },
+    /// Dismiss a suggested source card: it moves into the vault trash. A
+    /// note with no `source` key is refused.
     CardDismissed {
         rel: String,
         base_hash: Option<u64>,
@@ -395,7 +397,7 @@ impl Store {
                 base_hash,
                 anchor,
             } => self.card_kept(rel, base_hash, anchor),
-            VaultCmd::CardDismissed { rel, .. } => self.card_event(rel, false),
+            VaultCmd::CardDismissed { rel, base_hash } => self.card_dismissed(rel, base_hash),
             VaultCmd::WriteBody {
                 rel,
                 body,
@@ -1064,16 +1066,37 @@ impl Store {
         Ok(outcome)
     }
 
-    fn card_event(&mut self, rel: String, kept: bool) -> Result<Outcome, WriteError> {
+    /// CR-2: dismiss a source card by moving it into the vault trash. It
+    /// journals `CardDismissed` then `NoteDeleted`, and reports the file as
+    /// gone so the existing whole-file undo restores it. A note with no
+    /// `source` key is refused as `NotFound` and left alone: Dismiss can
+    /// never trash a user's own note, and nothing is ever unlinked.
+    fn card_dismissed(&mut self, rel: String, base_hash: Option<u64>) -> Result<Outcome, WriteError> {
         check_rel(&rel)?;
-        let event = if kept {
-            Event::CardKept { path: rel }
-        } else {
-            Event::CardDismissed { path: rel }
-        };
+        let path = self.existing_note(&rel)?;
+        let text = read_text(&path, &rel)?;
+        if base_hash.is_some_and(|hash| hash != fnv1a64(text.as_bytes())) {
+            return Err(WriteError::Conflict { rel });
+        }
+        if !frontmatter::is_source_card(&text) {
+            return Err(WriteError::NotFound(rel));
+        }
         let now = (self.clock)();
-        self.append_event(now, event)?;
-        Ok(Outcome::default())
+        let trashed_as = self.move_to_trash(&rel, &path, now)?;
+        self.append_event(now, Event::CardDismissed { path: rel.clone() })?;
+        self.append_event(
+            now,
+            Event::NoteDeleted {
+                path: rel.clone(),
+                trashed_as,
+            },
+        )?;
+        self.journal_link_delta(&rel, &text, "", now)?;
+        Ok(Outcome {
+            files: vec![FileChange::new(&rel, Some(&text), None)],
+            written: vec![rel],
+            ..Default::default()
+        })
     }
 
     fn estimate_before_rewrite(&mut self, rel: &str, text: &str) -> Result<(), WriteError> {
