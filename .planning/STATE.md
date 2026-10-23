@@ -2,18 +2,18 @@
 gsd_state_version: "1.0"
 current_phase: 4
 current_phase_name: Silent research
-current_plan: 4
+current_plan: 5
 status: executing
-stopped_at: Completed 04-01-PLAN.md; next is 04-04 (wave 3)
-last_updated: "2026-10-23T02:40:40.928Z"
+stopped_at: Completed 04-04-PLAN.md; next is 04-05 (wave 4)
+last_updated: "2026-10-23T02:56:30.962Z"
 last_activity: 2026-10-23
-last_activity_desc: "04-01 complete (research wired into the app: ResearchHost one worker per vault, saved card edits feed research, source cards return through the Space outbox as WriteKind::Research, env-driven providers, Embedder raw 256-d, stalled providers never stall a frame; HUMAN-QUESTIONS #39); 04-01, 04-02 and 04-03 done, next is 04-04 (wave 3), then 04-05 and 04-06"
-state_head: eb99ff8e202cb59d5e632c108a21d3c3e6e0acbf
+last_activity_desc: "04-04 complete (source card look: SourceCache per snapshot, dashed suggested cards with Suggested/Keep/Dismiss footer, kept cards with provider and date and Open link, provenance tooltip, FAINT explorer rows, provenance edges dashed or from the ^id row, never pickable; research fixture vault; HUMAN-QUESTIONS #40); 04-01 to 04-04 done, next is 04-05 (wave 4, Keep/Dismiss/Open link clicks), then 04-06"
+state_head: 626c447efdb2013e3d9cb424618dd47a250d2ef9
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 24
-  completed_plans: 21
+  completed_plans: 22
   percent: 0
 ---
 
@@ -29,10 +29,10 @@ See: .planning/PROJECT.md (updated 2026-10-21)
 ## Current Position
 
 Phase: 4 (Silent research) — EXECUTING
-Current Plan: 4
+Current Plan: 5
 Total Plans in Phase: 6
 Status: Ready to execute
-Last activity: 2026-10-23 — 04-01 complete (research wired into the app: ResearchHost one worker per vault, saved card edits feed research, source cards return through the Space outbox as WriteKind::Research, env-driven providers, Embedder raw 256-d, stalled providers never stall a frame; HUMAN-QUESTIONS #39); 04-01, 04-02 and 04-03 done, next is 04-04 (wave 3), then 04-05 and 04-06
+Last activity: 2026-10-23 — 04-04 complete (source card look: SourceCache per snapshot, dashed suggested cards with Suggested/Keep/Dismiss footer, kept cards with provider and date and Open link, provenance tooltip, FAINT explorer rows, provenance edges dashed or from the ^id row, never pickable; research fixture vault; HUMAN-QUESTIONS #40); 04-01 to 04-04 done, next is 04-05 (wave 4, Keep/Dismiss/Open link clicks), then 04-06
 
 Progress: [░░░░░░░░░░] 0% of planned plans (18/18); Phase 3: 8/8
 
@@ -81,6 +81,7 @@ Progress: [░░░░░░░░░░] 0% of planned plans (18/18); Phase 3:
 | Phase 04 P02 | 6 min | 3 tasks | 11 files |
 | Phase 04 P03 | 7min | 3 tasks | 6 files |
 | Phase 04 P01 | 11 min | 3 tasks | 8 files |
+| Phase 04 P04 | 14 min | 3 tasks | 10 files |
 
 ## Accumulated Context
 
@@ -143,6 +144,8 @@ Recent decisions affecting current work:
 - [Phase 4]: 04-01: research is on by default; off with TAPESTRY_RESEARCH=0 and for TAPESTRY_SHOT runs unless TAPESTRY_RESEARCH=1
 - [Phase 4]: 04-01: research batches return through the Space outbox as WriteKind::Research (no undo entry, notice only on non-Exists failure, never retried)
 - [Phase 4]: 04-01: one space.pump per frame, on every destination, after the research step
+- [Phase 4]: 04-04: source cards read once per snapshot pointer (SourceCache); suggested cards dashed on the full stroke ladder with a Suggested/Keep/Dismiss footer (FOOTER_LOCAL 33, buttons from 9 pt); painter and editor share body_area_with
+- [Phase 4]: 04-04: provenance edges reuse the Phase 3 End rules and edge slot but never enter self.edges (not pickable); dashed while suggested, solid from the visible ^id row with the dot once kept
 
 ### Pending Todos
 
@@ -171,6 +174,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-23T02:40:40.907Z
-Stopped at: Completed 04-01-PLAN.md; next is 04-04 (wave 3)
+Last session: 2026-10-23T02:56:30.941Z
+Stopped at: Completed 04-04-PLAN.md; next is 04-05 (wave 4)
 Resume file: None
