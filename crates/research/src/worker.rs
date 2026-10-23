@@ -77,6 +77,9 @@ pub struct Research {
 /// How often the thread looks at the clock while a note waits out its idle
 /// pause.
 const POLL: Duration = Duration::from_millis(50);
+/// How often an idle worker wakes to notice a new local day, so the chip
+/// stops showing yesterday's count and "Out of searches" after midnight.
+const DAY_CHECK: Duration = Duration::from_secs(60);
 /// The provider asked only when the others found nothing.
 const LAST_RESORT: &str = "duckduckgo";
 const HOUR_MS: i64 = 60 * 60 * 1000;
@@ -157,18 +160,13 @@ impl Worker {
         self.counters();
         self.status(self.resting_status());
         loop {
-            let msg = if self.deriver.next_deadline().is_some() {
-                match inbox.recv_timeout(POLL) {
-                    Ok(msg) => Some(msg),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
-            } else {
-                match inbox.recv() {
-                    Ok(msg) => Some(msg),
-                    Err(_) => return,
-                }
+            let wait = if self.deriver.next_deadline().is_some() { POLL } else { DAY_CHECK };
+            let msg = match inbox.recv_timeout(wait) {
+                Ok(msg) => Some(msg),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
             };
+            self.roll_day();
             match msg {
                 Some(ResearchIn::Shutdown) => return,
                 Some(ResearchIn::Edited { rel, body, now_ms }) => {
@@ -207,10 +205,7 @@ impl Worker {
             self.waiting.push_back(q);
             return;
         }
-        if self.state.roll_day(&self.clock.local_day()) {
-            self.save();
-            self.counters();
-        }
+        self.roll_day();
         if self.state.paused {
             // Searched again on the note's next edit once unpaused.
             self.deriver.forget(&q.prompting_rel);
@@ -273,12 +268,26 @@ impl Worker {
                 });
             }
         }
+        // A search that spent the last of today's cap shows it at once.
         let status = if asked > 0 && offline == asked {
             ResearchStatus::Offline
         } else {
-            self.provider_exhausted(self.clock.now_ms()).unwrap_or(ResearchStatus::Idle)
+            self.resting_status()
         };
         self.status(status);
+    }
+
+    /// Starts a new count when the local day changed: saves it and sends
+    /// the counters, and the resting status when it was out of searches.
+    fn roll_day(&mut self) {
+        let was_out = self.state.out_of_searches();
+        if self.state.roll_day(&self.clock.local_day()) {
+            self.save();
+            self.counters();
+            if was_out {
+                self.status(self.resting_status());
+            }
+        }
     }
 
     /// `ProviderExhausted(first)` when every provider but the last resort is

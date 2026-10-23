@@ -294,14 +294,25 @@ fn cap_persists_and_resets_at_local_midnight() {
     assert_eq!(r.until(settled).last(), Some(&ResearchOut::Status(ResearchStatus::OutOfSearches)));
     assert!(http.calls().is_empty());
 
-    // After local midnight the count starts again; the refused note is
-    // searched on its next edit.
+    // After local midnight the count starts again and shows at once, with
+    // no edit needed (WR-09): here a pause toggle is the next message; an
+    // idle worker also wakes once a minute to look.
     clock2.set(T0 + DAY);
+    r.research.tx.send(ResearchIn::Pause(false)).unwrap();
+    let seen = r.until(any_status);
+    assert_eq!(
+        seen,
+        [ResearchOut::Counters { today: 0, cap: 1 }, ResearchOut::Status(ResearchStatus::Idle)]
+    );
+    assert_eq!(r.until(any_status), [ResearchOut::Status(ResearchStatus::Idle)]);
+
+    // The refused note is searched on its next edit, and the search that
+    // spends the last of the cap shows Out of searches at once.
     r.write("Topic/Bees.md", BEES);
     let seen = r.until(settled);
-    assert!(seen.contains(&ResearchOut::Counters { today: 0, cap: 1 }));
     assert!(seen.contains(&ResearchOut::Counters { today: 1, cap: 1 }));
     assert_eq!(writes(&seen).len(), 1);
+    assert_eq!(seen.last(), Some(&ResearchOut::Status(ResearchStatus::OutOfSearches)));
 }
 
 #[test]
