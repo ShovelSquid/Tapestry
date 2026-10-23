@@ -10,6 +10,7 @@ use std::sync::Arc;
 use eframe::egui;
 use egui::text::{CCursor, LayoutJob, TextFormat, TextWrapping};
 use egui::{FontId, Galley, Stroke, StrokeKind, pos2, vec2};
+use tapestry_vault::blocks::BlockKind;
 use tapestry_vault::index::{NoteMeta, VaultIndex};
 
 use super::pick::{CARD_PAD, Drawn, Lod, TITLE_ROW};
@@ -17,7 +18,6 @@ use super::pick::{CARD_PAD, Drawn, Lod, TITLE_ROW};
 /// Base sizes at one px per local unit (UI-SPEC typography).
 pub const BODY_PT: f32 = 14.0;
 pub const TITLE_PT: f32 = 20.0;
-#[expect(dead_code, reason = "edge labels arrive in 03-07")]
 pub const LABEL_PT: f32 = 12.0;
 #[cfg_attr(not(test), expect(dead_code, reason = "the breadcrumb and folder headers arrive in 03-08"))]
 pub const DISPLAY_PT: f32 = 26.0;
@@ -32,6 +32,129 @@ pub const BODY_CHAR_CAP: usize = 4000;
 /// The gap between the title row and the rule, and the rule and the body,
 /// in local units.
 const RULE_GAP: f64 = 4.0;
+
+/// The line port: its painted radius and its hit radius (a 16 px target),
+/// in screen px (UI-SPEC exceptions).
+pub const PORT_RADIUS: f32 = 4.0;
+pub const PORT_HIT_PX: f32 = 8.0;
+pub const COPY_PORT_TOOLTIP: &str = "Drag to connect this line";
+
+/// One file line of a painted body: its rows on screen this frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowSpan {
+    pub line: usize,
+    /// The top of the line's first row and the bottom of its last row.
+    pub y_min: f32,
+    pub y_max: f32,
+    /// The centre of the line's first row (where ports and edges attach).
+    pub center: f32,
+    /// Non-blank and in a block AddLink accepts as a source.
+    pub linkable: bool,
+}
+
+/// The rows of a Full-LOD card's painted body, recorded as it is painted,
+/// so ports, drops and edge ends use the galley's own line positions
+/// (research Pattern 4).
+#[derive(Debug, Clone)]
+pub struct CardRows {
+    /// The card's screen rect.
+    pub card: egui::Rect,
+    /// The visible body area (rows outside it are not recorded).
+    pub body: egui::Rect,
+    pub rows: Vec<RowSpan>,
+}
+
+impl CardRows {
+    pub fn row(&self, line: usize) -> Option<&RowSpan> {
+        self.rows.iter().find(|r| r.line == line)
+    }
+
+    /// The row under the screen y `y`, if any.
+    pub fn row_at(&self, y: f32) -> Option<&RowSpan> {
+        self.rows.iter().find(|r| r.y_min <= y && y < r.y_max)
+    }
+
+    /// Where a row's port sits: the card's right edge at the row centre.
+    pub fn port_pos(&self, row: &RowSpan) -> egui::Pos2 {
+        pos2(self.card.max.x, row.center)
+    }
+
+    /// The linkable row whose port is within PORT_HIT_PX of `pos`.
+    pub fn port_at(&self, pos: egui::Pos2) -> Option<&RowSpan> {
+        self.rows
+            .iter()
+            .filter(|r| r.linkable)
+            .map(|r| (r, self.port_pos(r).distance(pos)))
+            .filter(|(_, d)| *d <= PORT_HIT_PX)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(r, _)| r)
+    }
+}
+
+/// Block kinds AddLink accepts a link on (and that take a `^id`).
+pub fn is_link_block(kind: BlockKind) -> bool {
+    matches!(
+        kind,
+        BlockKind::Paragraph
+            | BlockKind::ListItem
+            | BlockKind::Quote
+            | BlockKind::Callout
+            | BlockKind::Table
+    )
+}
+
+/// The rows of every body line of `note` painted as `galley` at `at`,
+/// keeping those whose first row centre lies inside `area`.
+pub fn card_rows(
+    note: &NoteMeta,
+    card: egui::Rect,
+    area: egui::Rect,
+    galley: &Galley,
+    at: egui::Pos2,
+) -> CardRows {
+    let text = &*note.text;
+    let end = body_end(text, note.body_start);
+    let starts = tapestry_vault::blocks::line_starts(text);
+    // Blocks of the laid-out part only: line numbers are the same.
+    let line_end = text[end..].find('\n').map_or(text.len(), |i| end + i);
+    let blocks = tapestry_vault::blocks::segment(&text[..line_end]);
+    let first = tapestry_vault::blocks::line_of(text, note.body_start);
+    let mut rows = Vec::new();
+    for (line, &start) in starts.iter().enumerate().skip(first) {
+        if start > end || start >= text.len() {
+            break;
+        }
+        let Some(center) = line_y(text, note.body_start, line, galley, at) else {
+            continue;
+        };
+        if center < area.min.y || center > area.max.y {
+            continue;
+        }
+        let content = text[start..].find('\n').map_or(text.len(), |i| start + i).min(end);
+        let chars = |byte: usize| CCursor::new(text[note.body_start..byte].chars().count());
+        let y_min = at.y + galley.pos_from_cursor(chars(start)).min.y;
+        let y_max = at.y + galley.pos_from_cursor(chars(content)).max.y;
+        let linkable = !text[start..content].trim().is_empty()
+            && blocks.iter().any(|b| b.lines.contains(&line) && is_link_block(b.kind));
+        rows.push(RowSpan {
+            line,
+            y_min,
+            y_max,
+            center,
+            linkable,
+        });
+    }
+    CardRows {
+        card,
+        body: area,
+        rows,
+    }
+}
+
+/// The hollow LINK port on a hovered linkable row.
+pub fn paint_port(painter: &egui::Painter, at: egui::Pos2) {
+    painter.circle(at, PORT_RADIUS, crate::SHEET, Stroke::new(1.2, super::LINK));
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardState {
@@ -176,7 +299,6 @@ pub fn body_layouter<'a>(
 /// The screen y of file line `line` in a body galley drawn at `galley_pos`:
 /// the centre of the row holding the line's first character. `None` for a
 /// line in the frontmatter or past the laid-out body.
-#[cfg_attr(not(test), expect(dead_code, reason = "line-anchored edges and ports arrive in 03-06 and 03-07"))]
 pub fn line_y(
     text: &str,
     body_start: usize,
@@ -426,13 +548,18 @@ mod tests {
         let shapes = Headless::new().frame(&mut space, &view, canvas(), 0.0, Vec::new());
         let body = quantize_pt(BODY_PT * 3.0).unwrap();
         let title = quantize_pt(TITLE_PT * 3.0).unwrap();
+        // Connection labels are quantized the same way.
+        let label = quantize_pt(LABEL_PT * 3.0).unwrap();
         let texts = texts(&shapes);
         assert!(!texts.is_empty());
         let mut saw_body = false;
         for t in &texts {
             for section in &t.galley.job.sections {
                 let size = section.format.font_id.size;
-                assert!(size == body || size == title, "{size} not in {{{body}, {title}}}");
+                assert!(
+                    size == body || size == title || size == label,
+                    "{size} not in {{{body}, {title}, {label}}}"
+                );
             }
             if t.galley.text().starts_with("Alpha opens") {
                 saw_body = true;

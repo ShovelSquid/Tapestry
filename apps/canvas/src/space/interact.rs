@@ -15,6 +15,8 @@ use tapestry_vault::layout::{self, CARD_H, CARD_W};
 use tapestry_vault::{LayoutPatch, VaultCmd, VaultIndex};
 
 use super::Selection;
+use super::cards::is_link_block;
+use super::describe::{DescribeMode, DescribeOutcome, DescriptionField};
 use super::pick::{CardPart, Hit};
 
 /// The resize clamp, in local units (UI-SPEC: padding, title, rule, one line).
@@ -32,7 +34,6 @@ pub enum Op {
     CreateNote,
     MoveCard,
     ResizeCard,
-    #[cfg_attr(not(test), expect(dead_code, reason = "connections arrive in 03-07"))]
     Connect,
     #[cfg_attr(not(test), expect(dead_code, reason = "connections arrive in 03-07"))]
     EditDescription,
@@ -168,6 +169,81 @@ pub trait Place {
     fn card(&self, rel: &str) -> Option<CardAt>;
     /// A screen point in `folder`'s local units.
     fn local(&self, folder: &str, pos: Pos2) -> DVec2;
+    /// What is under a screen point (the canvas's one `pick`).
+    fn hit(&self, pos: Pos2) -> Hit;
+    /// The snapshot the canvas is drawn from.
+    fn index(&self) -> &VaultIndex;
+}
+
+/// Where a link drag would connect: a note, and the first line of the
+/// anchorable block the drop snapped to (`None`: the whole note).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkTarget {
+    pub rel: String,
+    pub line: Option<usize>,
+}
+
+/// The description field of a connection being made.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Describe {
+    /// A drop being described: line `line` of `source_rel` to `target`.
+    Connect {
+        source_rel: String,
+        line: usize,
+        target: LinkTarget,
+        field: DescriptionField,
+    },
+}
+
+impl Describe {
+    pub fn field_mut(&mut self) -> &mut DescriptionField {
+        match self {
+            Describe::Connect { field, .. } => field,
+        }
+    }
+}
+
+/// The first line of the anchorable block (paragraph, list item, quote,
+/// callout or table) nearest file line `line` of `text` by line distance,
+/// ties to the earlier block; `None` when the note has none.
+pub fn anchorable_line(text: &str, line: usize) -> Option<usize> {
+    tapestry_vault::blocks::segment(text)
+        .into_iter()
+        .filter(|b| is_link_block(b.kind) && !b.lines.is_empty())
+        .min_by_key(|b| {
+            let distance = if b.lines.contains(&line) {
+                0
+            } else if line < b.lines.start {
+                b.lines.start - line
+            } else {
+                line - (b.lines.end - 1)
+            };
+            (distance, b.lines.start)
+        })
+        .map(|b| b.lines.start)
+}
+
+/// The drop target a hit names during a link drag from `source`: any other
+/// note's card; a body line snaps to its nearest anchorable block, the
+/// title or an unknown line links the whole note.
+fn link_target(hit: &Hit, source: &str, index: &VaultIndex) -> Option<LinkTarget> {
+    let Hit::Card { rel, part } = hit else {
+        return None;
+    };
+    if rel.eq_ignore_ascii_case(source) {
+        return None;
+    }
+    let note = index.notes.get(rel)?;
+    let line = match part {
+        CardPart::Body { line: Some(line) } | CardPart::Port { line } => {
+            anchorable_line(&note.text, *line)
+        }
+        CardPart::Title | CardPart::Body { line: None } | CardPart::Resize => None,
+    };
+    Some(LinkTarget {
+        rel: rel.clone(),
+        line,
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -197,6 +273,13 @@ enum Drag {
         start: layout::Rect,
         computed: bool,
     },
+    /// From the port of line `line` of `source_rel` (pressed at `from`).
+    Link {
+        source_rel: String,
+        line: usize,
+        from: Pos2,
+        over: Option<LinkTarget>,
+    },
 }
 
 /// The pointer state of the canvas and the transient card overlay.
@@ -207,6 +290,8 @@ pub struct Interaction {
     /// this changes while a card is dragged.
     pub overlay: HashMap<String, layout::Rect>,
     pointer: Option<Pos2>,
+    /// The description field of a connection being made, while open.
+    pub describe: Option<Describe>,
 }
 
 /// One decimal, as `frontmatter::format_num` writes it.
@@ -222,13 +307,26 @@ impl Interaction {
             return;
         }
         self.pointer = Some(pos);
-        self.drag = match button {
-            PointerButton::Primary | PointerButton::Middle => Drag::Pending {
+        self.drag = match (button, &hit) {
+            // A port starts a link drag at once.
+            (
+                PointerButton::Primary,
+                Hit::Card {
+                    rel,
+                    part: CardPart::Port { line },
+                },
+            ) => Drag::Link {
+                source_rel: rel.clone(),
+                line: *line,
+                from: pos,
+                over: None,
+            },
+            (PointerButton::Primary | PointerButton::Middle, _) => Drag::Pending {
                 hit,
                 start: pos,
                 button,
             },
-            PointerButton::Secondary => Drag::None,
+            (PointerButton::Secondary, _) => Drag::None,
         };
     }
 
@@ -320,6 +418,12 @@ impl Interaction {
                 }
                 Vec::new()
             }
+            Drag::Link {
+                source_rel, over, ..
+            } => {
+                *over = link_target(&place.hit(pos), source_rel, place.index());
+                Vec::new()
+            }
             Drag::None | Drag::Pending { .. } => Vec::new(),
         }
     }
@@ -387,8 +491,66 @@ impl Interaction {
                 }
                 out.push(CanvasIntent::Select(Some(Selection::Card(rel))));
             }
+            // Over another note: describe it; anywhere else: nothing.
+            Drag::Link {
+                source_rel,
+                line,
+                over,
+                ..
+            } => {
+                if let Some(target) = over {
+                    self.describe = Some(Describe::Connect {
+                        source_rel,
+                        line,
+                        target,
+                        field: DescriptionField::new(DescribeMode::Create, ""),
+                    });
+                }
+            }
         }
         out
+    }
+
+    /// What the description field gave: a valid description writes the
+    /// connection (AddLink through the Store's shared link builder, with
+    /// the source note's hash); a cancel writes nothing.
+    pub fn on_describe(&mut self, outcome: DescribeOutcome, index: &VaultIndex) -> Vec<CanvasIntent> {
+        let description = match outcome {
+            DescribeOutcome::Cancel => {
+                self.describe = None;
+                return Vec::new();
+            }
+            DescribeOutcome::Submit(description) => description,
+        };
+        // The field checks first; an invalid text keeps it open.
+        if tapestry_vault::links::validate_description(&description).is_err() {
+            return Vec::new();
+        }
+        match self.describe.take() {
+            Some(Describe::Connect {
+                source_rel,
+                line,
+                target,
+                ..
+            }) => {
+                let Some(source) = index.notes.get(&source_rel) else {
+                    return Vec::new();
+                };
+                vec![CanvasIntent::Write(WriteRequest {
+                    kind: WriteKind::Edit(Op::Connect),
+                    cmds: vec![VaultCmd::AddLink {
+                        source_rel,
+                        line,
+                        link_path: index.link_path(&target.rel),
+                        target_rel: target.rel,
+                        target_line: target.line,
+                        description,
+                        base_hash: Some(source.hash),
+                    }],
+                })]
+            }
+            None => Vec::new(),
+        }
     }
 
     /// Empty canvas or a folder frame body, in any folder: one positioned
@@ -431,14 +593,19 @@ impl Interaction {
         }
     }
 
-    /// Drops a live card move or resize and its overlay; true when one was
+    /// Esc: closes an open description field, else drops a live link
+    /// drag, or a card move or resize and its overlay; true when one was
     /// cancelled. A pending press or a pan just ends.
     pub fn cancel(&mut self) -> bool {
+        if self.describe.take().is_some() {
+            return true;
+        }
         match std::mem::take(&mut self.drag) {
             Drag::MoveCard { rel, .. } | Drag::Resize { rel, .. } => {
                 self.overlay.remove(&rel);
                 true
             }
+            Drag::Link { .. } => true,
             Drag::None | Drag::Pending { .. } | Drag::Pan { .. } => false,
         }
     }
@@ -473,6 +640,20 @@ impl Interaction {
 
     pub fn pointer(&self) -> Option<Pos2> {
         self.pointer
+    }
+
+    /// A live link drag: its source note and line, where it was pressed,
+    /// and the target under the pointer.
+    pub fn link_drag(&self) -> Option<(&str, usize, Pos2, Option<&LinkTarget>)> {
+        match &self.drag {
+            Drag::Link {
+                source_rel,
+                line,
+                from,
+                over,
+            } => Some((source_rel, *line, *from, over.as_ref())),
+            _ => None,
+        }
     }
 
     /// The card as drawn: an in-flight overlay wins over the snapshot.
@@ -562,8 +743,8 @@ mod tests {
     use tapestry_vault::frontmatter;
 
     /// One px per local unit, every folder at the screen origin; cards
-    /// from the nested fixture.
-    struct Flat(std::sync::Arc<VaultIndex>);
+    /// from the nested fixture; `.1` is what every point is over.
+    struct Flat(std::sync::Arc<VaultIndex>, Option<Hit>);
 
     impl Place for Flat {
         fn card(&self, rel: &str) -> Option<CardAt> {
@@ -577,10 +758,19 @@ mod tests {
         fn local(&self, _folder: &str, pos: Pos2) -> DVec2 {
             DVec2::new(pos.x as f64, pos.y as f64)
         }
+        fn hit(&self, pos: Pos2) -> Hit {
+            self.1.clone().unwrap_or(Hit::Empty {
+                folder: String::new(),
+                local: DVec2::new(pos.x as f64, pos.y as f64),
+            })
+        }
+        fn index(&self) -> &VaultIndex {
+            &self.0
+        }
     }
 
     fn flat() -> Flat {
-        Flat(index_of(&nested_view()))
+        Flat(index_of(&nested_view()), None)
     }
 
     fn body_hit(rel: &str) -> Hit {
@@ -907,6 +1097,144 @@ mod tests {
             press_while_editing(egui::pos2(200.0, 50.0), card),
             Some(CanvasIntent::ExitEdit)
         );
+    }
+
+    fn port(rel: &str, line: usize) -> Hit {
+        Hit::Card {
+            rel: rel.into(),
+            part: CardPart::Port { line },
+        }
+    }
+
+    fn over(rel: &str, part: CardPart) -> Option<Hit> {
+        Some(Hit::Card {
+            rel: rel.into(),
+            part,
+        })
+    }
+
+    /// Press on Alpha's line-0 port, move and release over `hit`.
+    fn link_drag_to(place: &mut Flat, hit: Option<Hit>) -> (Interaction, Vec<CanvasIntent>) {
+        let mut it = Interaction::default();
+        let p0 = egui::pos2(230.0, 40.0);
+        it.on_press(port("A/Alpha.md", 0), p0, PointerButton::Primary);
+        assert!(it.link_drag().is_some(), "a port press starts a link drag at once");
+        place.1 = hit;
+        for step in 1..=5 {
+            let out = it.on_move(p0 + egui::vec2(40.0, 20.0) * step as f32, place);
+            assert!(out.is_empty(), "{out:?}");
+        }
+        let out = it.on_release(p0 + egui::vec2(200.0, 100.0), place);
+        (it, out)
+    }
+
+    #[test]
+    fn port_drag_emits_add_link_with_link_path_and_target_line() {
+        let mut place = flat();
+        let index = place.0.clone();
+        let gamma = "A/B/C/Gamma.md";
+        let (mut it, out) = link_drag_to(&mut place, over(gamma, CardPart::Body { line: Some(0) }));
+        assert!(out.is_empty(), "{out:?}");
+        assert!(it.link_drag().is_none());
+        let Some(Describe::Connect { source_rel, line, target, field }) = &mut it.describe else {
+            panic!("the description field opens: {:?}", it.describe);
+        };
+        assert_eq!((source_rel.as_str(), *line), ("A/Alpha.md", 0));
+        assert_eq!(
+            target,
+            &LinkTarget {
+                rel: gamma.into(),
+                line: Some(0)
+            }
+        );
+        assert_eq!(field.mode, DescribeMode::Create);
+        field.text = "goes deeper".into();
+        let description = field.submit().expect("a valid description");
+        let out = it.on_describe(DescribeOutcome::Submit(description), &index);
+        assert_eq!(
+            out,
+            vec![CanvasIntent::Write(WriteRequest {
+                kind: WriteKind::Edit(Op::Connect),
+                cmds: vec![VaultCmd::AddLink {
+                    source_rel: "A/Alpha.md".into(),
+                    line: 0,
+                    target_rel: gamma.into(),
+                    target_line: Some(0),
+                    description: "goes deeper".into(),
+                    link_path: index.link_path(gamma),
+                    base_hash: Some(index.notes["A/Alpha.md"].hash),
+                }],
+            })]
+        );
+        assert_eq!(index.link_path(gamma), "Gamma");
+        assert!(it.describe.is_none());
+
+        // A drop on the title links the whole note.
+        let (mut it, _) = link_drag_to(&mut place, over(gamma, CardPart::Title));
+        let out = it.on_describe(DescribeOutcome::Submit("whole".into()), &index);
+        let [CanvasIntent::Write(WriteRequest { cmds, .. })] = &out[..] else {
+            panic!("{out:?}");
+        };
+        assert!(matches!(&cmds[..], [VaultCmd::AddLink { target_line: None, .. }]), "{cmds:?}");
+    }
+
+    #[test]
+    fn release_on_the_source_or_empty_canvas_writes_nothing() {
+        let mut place = flat();
+        let index = place.0.clone();
+        for hit in [
+            over("A/Alpha.md", CardPart::Body { line: Some(2) }),
+            over("A/Alpha.md", CardPart::Title),
+            None,
+            Some(Hit::FolderHeader { folder: "A".into() }),
+        ] {
+            let (it, out) = link_drag_to(&mut place, hit.clone());
+            assert!(out.is_empty(), "{hit:?}: {out:?}");
+            assert!(it.describe.is_none(), "{hit:?}: no description field");
+            assert!(!it.is_armed());
+        }
+
+        // An empty description does not submit; Esc writes nothing.
+        let (mut it, _) = link_drag_to(&mut place, over("A/Beta.md", CardPart::Title));
+        let field = it.describe.as_mut().unwrap().field_mut();
+        field.text = "   ".into();
+        assert_eq!(field.submit(), None);
+        assert!(it.on_describe(DescribeOutcome::Submit("  ".into()), &index).is_empty());
+        assert!(it.describe.is_some(), "an invalid description keeps the field");
+        assert!(it.on_describe(DescribeOutcome::Cancel, &index).is_empty());
+        assert!(it.describe.is_none());
+
+        // Esc mid-drag and in the field: nothing either.
+        let mut it = Interaction::default();
+        it.on_press(port("A/Alpha.md", 0), egui::pos2(230.0, 40.0), PointerButton::Primary);
+        place.1 = over("A/Beta.md", CardPart::Title);
+        it.on_move(egui::pos2(400.0, 40.0), &place);
+        assert!(it.cancel());
+        assert!(it.on_release(egui::pos2(400.0, 40.0), &place).is_empty());
+        assert!(it.describe.is_none());
+        let (mut it, _) = link_drag_to(&mut place, over("A/Beta.md", CardPart::Title));
+        assert!(it.cancel());
+        assert!(it.describe.is_none());
+    }
+
+    #[test]
+    fn drop_line_snaps_to_the_nearest_anchorable_block() {
+        let text = "# Heading\n\nPara one\npara two\n\n```\ncode\n```\n";
+        assert_eq!(anchorable_line(text, 3), Some(2));
+        assert_eq!(anchorable_line(text, 2), Some(2));
+        assert_eq!(anchorable_line(text, 0), Some(2));
+        assert_eq!(anchorable_line(text, 6), Some(2));
+        assert_eq!(anchorable_line(text, 99), Some(2));
+        assert_eq!(anchorable_line("# Only a heading\n\n```\nx\n```\n", 0), None);
+        assert_eq!(anchorable_line("", 0), None);
+        // Ties go to the earlier block; a list item and a quote count too.
+        let text = "one\n\n# H\n\n- item\n> quote\n";
+        assert_eq!(anchorable_line(text, 2), Some(0));
+        assert_eq!(anchorable_line(text, 3), Some(4));
+        assert_eq!(anchorable_line(text, 5), Some(5));
+        // Frontmatter lines are not blocks.
+        let text = "---\nx: 1\n---\nBody line.\n";
+        assert_eq!(anchorable_line(text, 1), Some(3));
     }
 
     #[test]

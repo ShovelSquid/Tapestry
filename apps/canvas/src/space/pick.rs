@@ -4,7 +4,7 @@
 //! (hover, click, drag start, double-click, drop, context menu) asks [`pick`],
 //! which walks the same list in reverse. There are no per-card widgets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use eframe::egui;
 use egui::{Pos2, Rect};
@@ -14,6 +14,8 @@ use tapestry_vault::index::NoteMeta;
 use tapestry_vault::layout::{self, Frame};
 
 use super::camera::Camera;
+use super::cards::CardRows;
+use super::edges::{self, EDGE_PICK_PX, EdgeGeom};
 use super::frames::{self, Frames, HEADER_BAND};
 
 /// Card screen height below which a card is a filled block.
@@ -48,12 +50,13 @@ pub fn lod_for_height(h: f32) -> Lod {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CardPart {
     Title,
-    /// `line` is filled from galley rows by 03-07; `None` until then.
+    /// The file line whose painted rows hold the point (last frame's
+    /// rows); `None` below Full LOD, between rows or on the edited card.
     Body {
         line: Option<usize>,
     },
     Resize,
-    #[expect(dead_code, reason = "ports arrive with edges in 03-07")]
+    /// Within PORT_HIT_PX of a linkable line's port on the right edge.
     Port {
         line: usize,
     },
@@ -65,12 +68,11 @@ pub enum Hit {
         rel: String,
         part: CardPart,
     },
-    /// Index into `VaultIndex::links`; produced by 03-07.
-    #[expect(dead_code, reason = "edges arrive in 03-07")]
+    /// Index into `VaultIndex::links` of the snapshot the edges were
+    /// built from.
     Edge {
         link: usize,
     },
-    #[expect(dead_code, reason = "edges arrive in 03-07")]
     EdgeLabel {
         link: usize,
     },
@@ -225,11 +227,42 @@ pub fn visible(
     out
 }
 
-/// What is under `pos`: the topmost item of `items` (walked in reverse draw
-/// order), or the root on bare ground.
-pub fn pick(items: &[Drawn], frames: &Frames, camera: &Camera, canvas: Rect, pos: Pos2) -> Hit {
+/// What is under `pos`, in reverse draw order: edge labels, then the
+/// cards (a card's port before its rect, the resize zone first), then
+/// edge curves within EDGE_PICK_PX, then folder headers and frames, else
+/// the root on bare ground. `rows` and `edges` are last frame's.
+pub fn pick(
+    items: &[Drawn],
+    rows: &HashMap<String, CardRows>,
+    edges: &[EdgeGeom],
+    frames: &Frames,
+    camera: &Camera,
+    canvas: Rect,
+    pos: Pos2,
+) -> Hit {
     let focus = frames.frame(&camera.focus);
+    let on_label = |e: &&EdgeGeom| e.label_rect.is_some_and(|r| r.contains(pos));
+    if let Some(e) = edges.iter().rev().find(on_label) {
+        return Hit::EdgeLabel { link: e.link };
+    }
+    let edge = || {
+        edges
+            .iter()
+            .rev()
+            .find(|e| edges::edge_hit(e, pos, EDGE_PICK_PX))
+            .map(|e| Hit::Edge { link: e.link })
+    };
     for d in items.iter().rev() {
+        if let Item::Card { rel } = &d.item
+            && let Some(port) = rows.get(rel).and_then(|r| r.port_at(pos))
+            && d.lod == Lod::Full
+            && !(pos.x >= d.rect.max.x - RESIZE_ZONE_PX && pos.y >= d.rect.max.y - RESIZE_ZONE_PX)
+        {
+            return Hit::Card {
+                rel: rel.clone(),
+                part: CardPart::Port { line: port.line },
+            };
+        }
         if !d.rect.contains(pos) {
             continue;
         }
@@ -244,26 +277,27 @@ pub fn pick(items: &[Drawn], frames: &Frames, camera: &Camera, canvas: Rect, pos
                 } else if pos.y - r.min.y <= (CARD_PAD + TITLE_ROW) as f32 * d.px_per_local {
                     CardPart::Title
                 } else {
-                    CardPart::Body { line: None }
+                    let line = rows.get(rel).and_then(|r| r.row_at(pos.y)).map(|r| r.line);
+                    CardPart::Body { line }
                 };
                 Hit::Card {
                     rel: rel.clone(),
                     part,
                 }
             }
-            Item::Header { folder } => Hit::FolderHeader {
+            Item::Header { folder } => edge().unwrap_or_else(|| Hit::FolderHeader {
                 folder: folder.clone(),
-            },
-            Item::Frame { folder } => Hit::Empty {
+            }),
+            Item::Frame { folder } => edge().unwrap_or_else(|| Hit::Empty {
                 folder: folder.clone(),
                 local: camera.from_screen(focus, frames.frame(folder), pos, canvas),
-            },
+            }),
         };
     }
-    Hit::Empty {
+    edge().unwrap_or_else(|| Hit::Empty {
         folder: String::new(),
         local: camera.from_screen(focus, Frame::ROOT, pos, canvas),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -274,6 +308,10 @@ mod tests {
 
     fn placed(n: &NoteMeta) -> layout::Rect {
         n.placed
+    }
+
+    fn none() -> HashMap<String, CardRows> {
+        HashMap::new()
     }
 
     fn card<'a>(items: &'a [Drawn], rel: &str) -> &'a Drawn {
@@ -308,7 +346,7 @@ mod tests {
         let s = camera.to_screen(g, g, local, canvas());
         let rel = "A/B/C/Gamma.md".to_owned();
         assert_eq!(
-            pick(&items, &frames, &camera, canvas(), s),
+            pick(&items, &none(), &[], &frames, &camera, canvas(), s),
             Hit::Card {
                 rel: rel.clone(),
                 part: CardPart::Body { line: None }
@@ -322,6 +360,8 @@ mod tests {
         assert_eq!(
             pick(
                 &items,
+                &none(),
+                &[],
                 &frames,
                 &camera,
                 canvas(),
@@ -335,6 +375,8 @@ mod tests {
         assert_eq!(
             pick(
                 &items,
+                &none(),
+                &[],
                 &frames,
                 &camera,
                 canvas(),
@@ -363,7 +405,7 @@ mod tests {
         let pt = egui::pos2(c.min.x + 10.0, (gamma.max.y + c.max.y) / 2.0);
         let f = frames.frame(&camera.focus);
         assert_eq!(
-            pick(&items, &frames, &camera, canvas(), pt),
+            pick(&items, &none(), &[], &frames, &camera, canvas(), pt),
             Hit::Empty {
                 folder: "A/B/C".into(),
                 local: camera.from_screen(f, frames.frame("A/B/C"), pt, canvas())
@@ -380,7 +422,7 @@ mod tests {
         let local = camera.from_screen(a, a, pt, canvas());
         assert!((local - q).length() <= 1e-2);
         assert_eq!(
-            pick(&items, &frames, &camera, canvas(), pt),
+            pick(&items, &none(), &[], &frames, &camera, canvas(), pt),
             Hit::Empty {
                 folder: "A".into(),
                 local
@@ -391,7 +433,7 @@ mod tests {
         let q = DVec2::new(b.x + b.w / 2.0, b.y + HEADER_BAND / 2.0);
         let pt = camera.to_screen(a, a, q, canvas());
         assert_eq!(
-            pick(&items, &frames, &camera, canvas(), pt),
+            pick(&items, &none(), &[], &frames, &camera, canvas(), pt),
             Hit::FolderHeader { folder: "A".into() }
         );
 
@@ -400,7 +442,7 @@ mod tests {
         let items = visible(&index, &frames, &camera, canvas(), &placed, None);
         let pt = egui::pos2(50.0, 50.0);
         assert_eq!(
-            pick(&items, &frames, &camera, canvas(), pt),
+            pick(&items, &none(), &[], &frames, &camera, canvas(), pt),
             Hit::Empty {
                 folder: String::new(),
                 local: DVec2::new(-350.0, -250.0)
@@ -408,7 +450,7 @@ mod tests {
         );
         // And the root card there is a card.
         assert!(matches!(
-            pick(&items, &frames, &camera, canvas(), egui::pos2(500.0, 400.0)),
+            pick(&items, &none(), &[], &frames, &camera, canvas(), egui::pos2(500.0, 400.0)),
             Hit::Card { rel, .. } if rel == "Welcome.md"
         ));
     }

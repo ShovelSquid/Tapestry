@@ -8,6 +8,7 @@
 pub mod camera;
 pub mod cards;
 pub mod describe;
+pub mod edges;
 pub mod edit;
 pub mod frames;
 pub mod interact;
@@ -32,6 +33,7 @@ use tapestry_vault::layout;
 use crate::shell::{NavigationKind, NavigationTarget, workspace_overlay_rects};
 use crate::vault_host::{VaultStatus, VaultView, WriteFailureKind, WriteReport};
 use camera::{Camera, Fly, WHEEL_ZOOM_RATE};
+use edges::EdgeGeom;
 use edit::{CardEditor, CompleteStage, LinkComplete};
 use frames::Frames;
 use interact::{
@@ -170,6 +172,10 @@ pub struct Space {
     parked: Vec<CardEditor>,
     /// Last frame's painted body galleys by rel, for a double-clicked cursor.
     bodies: HashMap<String, cards::BodyGalley>,
+    /// Last frame's painted body rows by rel: ports, drops and edge ends.
+    rows: HashMap<String, cards::CardRows>,
+    /// Last frame's drawn connections, for hover and picking.
+    edges: Vec<EdgeGeom>,
 }
 
 impl Default for Space {
@@ -200,6 +206,8 @@ impl Default for Space {
             complete: None,
             parked: Vec::new(),
             bodies: HashMap::new(),
+            rows: HashMap::new(),
+            edges: Vec::new(),
         }
     }
 }
@@ -278,6 +286,8 @@ impl Space {
             self.complete = None;
             self.parked.clear();
             self.bodies.clear();
+            self.rows.clear();
+            self.edges.clear();
             self.root = Some(snapshot.root.clone());
             self.index = None;
         }
@@ -525,7 +535,7 @@ impl Space {
     }
 
     fn pick(&self, pos: egui::Pos2) -> Hit {
-        pick::pick(&self.items, &self.frames, &self.camera, self.canvas, pos)
+        pick::pick(&self.items, &self.rows, &self.edges, &self.frames, &self.camera, self.canvas, pos)
     }
 
     /// Feeds one pointer gesture to the state machine, picking against the
@@ -551,23 +561,26 @@ impl Space {
             camera: &self.camera,
             canvas: self.canvas,
             memo: &self.memo,
+            items: &self.items,
+            rows: &self.rows,
+            edges: &self.edges,
         };
         let intents = match gesture {
             Gesture::Press { pos, button, .. } => {
                 self.fly = None;
-                let hit = pick::pick(&self.items, &self.frames, &self.camera, self.canvas, pos);
+                let hit = place.hit(pos);
                 self.interaction.on_press(hit, pos, button);
                 Vec::new()
             }
             Gesture::Move { pos, .. } => self.interaction.on_move(pos, &place),
             Gesture::Release { pos, .. } => self.interaction.on_release(pos, &place),
             Gesture::Click { pos } => {
-                let hit = pick::pick(&self.items, &self.frames, &self.camera, self.canvas, pos);
+                let hit = place.hit(pos);
                 self.interaction.on_press(hit, pos, interact::PointerButton::Primary);
                 self.interaction.on_release(pos, &place)
             }
             Gesture::DoubleClick { pos } => {
-                let hit = pick::pick(&self.items, &self.frames, &self.camera, self.canvas, pos);
+                let hit = place.hit(pos);
                 // The char under the pointer in last frame's painted body.
                 let body_char = match &hit {
                     Hit::Card {
@@ -608,7 +621,6 @@ impl Space {
     }
 
     /// The note being written in, if any (its ports are not offered).
-    #[cfg_attr(not(test), expect(dead_code, reason = "connections read it from 03-07"))]
     pub fn editing(&self) -> Option<&str> {
         self.editor.as_ref().map(|e| e.rel.as_str())
     }
@@ -751,14 +763,19 @@ impl Space {
             camera: &self.camera,
             canvas: self.canvas,
             memo: &self.memo,
+            items: &self.items,
+            rows: &self.rows,
+            edges: &self.edges,
         };
         self.interaction.refresh(&place);
     }
 
-    /// One auto-pan step at `now` while a card drag sits in the edge band.
+    /// One auto-pan step at `now` while a card or link drag sits in the
+    /// edge band.
     fn auto_pan(&mut self, now: f64) -> bool {
-        let pos = match (self.interaction.dragged(), self.interaction.pointer()) {
-            (Some(_), Some(pos)) => pos,
+        let dragging = self.interaction.dragged().is_some() || self.interaction.link_drag().is_some();
+        let pos = match (dragging, self.interaction.pointer()) {
+            (true, Some(pos)) => pos,
             _ => {
                 self.last_tick = None;
                 return false;
@@ -975,6 +992,7 @@ impl Space {
         }
         // Enter with the keyboard free edits the selected card.
         if self.editor.is_none()
+            && self.interaction.describe.is_none()
             && !ui.ctx().egui_wants_keyboard_input()
             && let Some(index) = self.index.clone()
         {
@@ -1079,6 +1097,8 @@ impl Space {
             .map(|p| self.pick(p));
         let cursor = if self.interaction.is_resizing() {
             Some(egui::CursorIcon::ResizeNwSe)
+        } else if self.interaction.link_drag().is_some() {
+            Some(egui::CursorIcon::Crosshair)
         } else if self.interaction.is_panning() || self.interaction.dragged().is_some() {
             Some(egui::CursorIcon::Grabbing)
         } else {
@@ -1087,6 +1107,10 @@ impl Space {
                     part: CardPart::Resize,
                     ..
                 }) => Some(egui::CursorIcon::ResizeNwSe),
+                Some(Hit::Card {
+                    part: CardPart::Port { .. },
+                    ..
+                }) => Some(egui::CursorIcon::Crosshair),
                 Some(Hit::Card { .. }) => Some(egui::CursorIcon::Grab),
                 _ => None,
             }
@@ -1102,8 +1126,13 @@ impl Space {
             response.clone().on_hover_text_at_pointer(&note.title);
         }
 
+        // Draw order (research Pattern 2): frames, edges, cards, ports and
+        // labels, the editor. The edges' slot is filled once the cards have
+        // recorded this frame's rows.
         let painter = ui.painter_at(canvas);
+        let edge_slot = painter.add(egui::Shape::Noop);
         self.bodies.clear();
+        self.rows.clear();
         let editing = self.editor.as_ref().map(|e| e.rel.clone());
         if let Some(index) = &self.index
             && view.snapshot.is_some()
@@ -1128,13 +1157,29 @@ impl Space {
                 };
                 let edited = editing.as_deref() == Some(rel.as_str());
                 if let Some(body) = cards::paint_card(&painter, d, note, index, state, edited) {
+                    if let Some(area) = cards::body_area(d) {
+                        let area = area.intersect(canvas);
+                        let rows = cards::card_rows(note, d.rect, area, &body.0, body.1);
+                        self.rows.insert(rel.clone(), rows);
+                    }
                     self.bodies.insert(rel.clone(), body);
                 }
             }
         }
+        self.paint_edges(&painter, edge_slot);
+        self.paint_link_feedback(&painter, hover.as_ref());
+        if let Some(Hit::Card {
+            part: CardPart::Port { .. },
+            ..
+        }) = &hover
+            && !self.interaction.is_armed()
+        {
+            response.clone().on_hover_text_at_pointer(cards::COPY_PORT_TOOLTIP);
+        }
         // The editor over its card's body, after every card so it gets the
         // pointer (research Pattern 2 draw order).
         self.show_editor(ui, view, now);
+        self.show_describe(ui);
 
         // The Phase 2 status lines.
         match &view.status {
@@ -1305,6 +1350,201 @@ impl Space {
     }
 }
 
+impl Space {
+    /// The geometry the edges of this frame are built against.
+    fn scene<'a>(
+        &'a self,
+        index: &'a VaultIndex,
+        rect_of: &'a dyn Fn(&NoteMeta) -> layout::Rect,
+    ) -> edges::Scene<'a> {
+        edges::Scene {
+            index,
+            items: &self.items,
+            rows: &self.rows,
+            frames: &self.frames,
+            camera: &self.camera,
+            canvas: self.canvas,
+            rect_of,
+        }
+    }
+
+    /// Connections not written yet: a drop being described and Connect
+    /// writes in flight, as (source, line, target, target line).
+    fn pending_connects(&self) -> Vec<(String, usize, String, Option<usize>)> {
+        let mut out = Vec::new();
+        if let Some(interact::Describe::Connect {
+            source_rel,
+            line,
+            target,
+            ..
+        }) = &self.interaction.describe
+        {
+            out.push((source_rel.clone(), *line, target.rel.clone(), target.line));
+        }
+        let sent = self.outbox.iter().chain(self.in_flight.values());
+        for cmd in sent.flat_map(|s| &s.request.cmds) {
+            if let VaultCmd::AddLink {
+                source_rel,
+                line,
+                target_rel,
+                target_line,
+                ..
+            } = cmd
+            {
+                out.push((source_rel.clone(), *line, target_rel.clone(), *target_line));
+            }
+        }
+        out
+    }
+
+    /// Builds this frame's edges from the rows the cards just recorded and
+    /// fills the edge slot under the cards; labels and source dots go on
+    /// top of the cards.
+    fn paint_edges(&mut self, painter: &egui::Painter, slot: egui::layers::ShapeIdx) {
+        let Some(index) = self.index.clone() else {
+            self.edges.clear();
+            return;
+        };
+        let (overlay, memo) = (&self.interaction.overlay, &self.memo);
+        let rect_of = |n: &NoteMeta| drawn_rect(overlay, memo, n);
+        let scene = self.scene(&index, &rect_of);
+        let measure = |text: &str, q: f32| {
+            painter
+                .layout_no_wrap(text.to_owned(), egui::FontId::proportional(q), crate::MUTED)
+                .size()
+        };
+        let built = edges::build_edges(&scene, &measure);
+        let pending: Vec<[egui::Pos2; 4]> = self
+            .pending_connects()
+            .into_iter()
+            .filter_map(|(source, line, target, target_line)| {
+                scene.pending(&source, line, &target, target_line)
+            })
+            .collect();
+        let mut curves = Vec::new();
+        for e in &built {
+            curves.push(egui::Shape::from(edges::curve(e.points, e.stroke, e.alpha)));
+        }
+        for points in &pending {
+            curves.push(egui::Shape::from(edges::curve(*points, edges::IDLE_PX, edges::IN_FLIGHT_ALPHA)));
+        }
+        painter.set(slot, egui::Shape::Vec(curves));
+        for e in &built {
+            edges::paint_dot(painter, e.points[0], e.alpha);
+        }
+        for points in &pending {
+            edges::paint_dot(painter, points[0], edges::IN_FLIGHT_ALPHA);
+        }
+        for e in &built {
+            edges::paint_label(painter, e, false, e.alpha);
+        }
+        self.edges = built;
+    }
+
+    /// The port on the hovered line, and while a link drag is live: the
+    /// source row tint, the curve to the pointer, the target outline and
+    /// the bar beside the snapped block.
+    fn paint_link_feedback(&self, painter: &egui::Painter, hover: Option<&Hit>) {
+        let link = self.interaction.link_drag();
+        if link.is_none()
+            && !self.interaction.is_armed()
+            && let Some(Hit::Card {
+                rel,
+                part: CardPart::Port { line } | CardPart::Body { line: Some(line) },
+            }) = hover
+            && self.editing() != Some(rel.as_str())
+            && let Some(rows) = self.rows.get(rel)
+            && let Some(row) = rows.row(*line).filter(|r| r.linkable)
+        {
+            cards::paint_port(painter, rows.port_pos(row));
+        }
+        let Some((source, line, from, over)) = link else {
+            return;
+        };
+        let start = match self.rows.get(source).and_then(|r| Some((r, r.row(line)?))) {
+            Some((rows, row)) => {
+                let tint = egui::Rect::from_x_y_ranges(rows.body.x_range(), row.y_min..=row.y_max);
+                painter.rect_filled(tint, 0.0, LINK.gamma_multiply(0.12));
+                rows.port_pos(row)
+            }
+            None => self.card_screen_rect(source).map_or(from, |r| r.center()),
+        };
+        if let Some(pointer) = self.interaction.pointer() {
+            painter.add(edges::curve(edges::edge_points(start, pointer), edges::IDLE_PX, 1.0));
+        }
+        cards::paint_port(painter, start);
+        let Some(target) = over else {
+            return;
+        };
+        let target_card = |d: &&Drawn| matches!(&d.item, Item::Card { rel } if *rel == target.rel);
+        let Some(d) = self.items.iter().find(target_card) else {
+            return;
+        };
+        let radius = (12.0 * d.px_per_local).clamp(2.0, 14.0);
+        painter.rect_stroke(d.rect, radius, egui::Stroke::new(2.0, LINK), egui::StrokeKind::Inside);
+        let (Some(first), Some(rows), Some(note)) = (
+            target.line,
+            self.rows.get(&target.rel),
+            self.index.as_ref().and_then(|i| i.notes.get(&target.rel)),
+        ) else {
+            return;
+        };
+        let block = tapestry_vault::blocks::segment(&note.text)
+            .into_iter()
+            .find(|b| b.lines.contains(&first));
+        let spans: Vec<_> = block
+            .iter()
+            .flat_map(|b| b.lines.clone())
+            .filter_map(|l| rows.row(l))
+            .collect();
+        if let (Some(top), Some(bottom)) = (
+            spans.iter().map(|r| r.y_min).reduce(f32::min),
+            spans.iter().map(|r| r.y_max).reduce(f32::max),
+        ) {
+            let x = d.rect.min.x + 2.0;
+            let bar = egui::Rect::from_x_y_ranges(x..=x + 3.0, top..=bottom);
+            painter.rect_filled(bar, 0.0, LINK);
+        }
+    }
+
+    /// The description field of a connection being made, at its curve's
+    /// midpoint; Enter writes it, Esc closes it.
+    fn show_describe(&mut self, ui: &egui::Ui) {
+        let Some(index) = self.index.clone() else {
+            return;
+        };
+        let at = match &self.interaction.describe {
+            None => return,
+            Some(interact::Describe::Connect {
+                source_rel,
+                line,
+                target,
+                ..
+            }) => {
+                let (overlay, memo) = (&self.interaction.overlay, &self.memo);
+                let rect_of = |n: &NoteMeta| drawn_rect(overlay, memo, n);
+                self.scene(&index, &rect_of)
+                    .pending(source_rel, *line, &target.rel, target.line)
+                    .map(|p| edges::curve(p, 1.0, 1.0).sample(0.5))
+            }
+        };
+        let at = at
+            .or(self.interaction.pointer())
+            .unwrap_or(self.canvas.center());
+        let id = egui::Id::new("space-link-describe");
+        let Some(describe) = &mut self.interaction.describe else {
+            return;
+        };
+        let outcome = describe.field_mut().show(ui.ctx(), id, at);
+        if let Some(outcome) = outcome {
+            for intent in self.interaction.on_describe(outcome, &index) {
+                self.apply_intent(&index, intent);
+            }
+        }
+        ui.ctx().request_repaint();
+    }
+}
+
 /// The empty-vault heading and hint, centred on the canvas.
 fn paint_empty_state(painter: &egui::Painter, canvas: egui::Rect) {
     let c = canvas.center();
@@ -1331,6 +1571,9 @@ struct SpacePlace<'a> {
     camera: &'a Camera,
     canvas: egui::Rect,
     memo: &'a HashMap<String, layout::Rect>,
+    items: &'a [Drawn],
+    rows: &'a HashMap<String, cards::CardRows>,
+    edges: &'a [EdgeGeom],
 }
 
 impl Place for SpacePlace<'_> {
@@ -1346,6 +1589,14 @@ impl Place for SpacePlace<'_> {
     fn local(&self, folder: &str, pos: egui::Pos2) -> DVec2 {
         let f = self.frames.frame(&self.camera.focus);
         self.camera.from_screen(f, self.frames.frame(folder), pos, self.canvas)
+    }
+
+    fn hit(&self, pos: egui::Pos2) -> Hit {
+        pick::pick(self.items, self.rows, self.edges, self.frames, self.camera, self.canvas, pos)
+    }
+
+    fn index(&self) -> &VaultIndex {
+        self.index
     }
 }
 
@@ -1378,6 +1629,61 @@ mod tests {
                 self.frames.frame(folder),
             )
         }
+
+        /// Where the port of file line `line` of `rel` was last painted.
+        pub fn port_pos(&self, rel: &str, line: usize) -> Option<egui::Pos2> {
+            let rows = self.rows.get(rel)?;
+            Some(rows.port_pos(rows.row(line)?))
+        }
+
+        /// The middle of the body at the centre of file line `line`'s row.
+        pub fn line_row_center(&self, rel: &str, line: usize) -> Option<egui::Pos2> {
+            let rows = self.rows.get(rel)?;
+            Some(egui::pos2(rows.body.center().x, rows.row(line)?.center))
+        }
+    }
+
+    fn pointer(pos: egui::Pos2, pressed: Option<bool>) -> Vec<egui::Event> {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some(pressed) = pressed {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        events
+    }
+
+    fn beziers(shapes: &[egui::epaint::Shape]) -> Vec<egui::epaint::CubicBezierShape> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::CubicBezier(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn link_dots(shapes: &[egui::epaint::Shape]) -> Vec<egui::Pos2> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::Circle(c) if c.fill == LINK && c.radius == edges::DOT_RADIUS => {
+                    Some(c.center)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Folder A/B/C at two px per local unit, centred on Gamma, from the
+    /// next frame.
+    fn at_gamma(space: &mut Space, view: &VaultView) {
+        let index = index_of(view);
+        let gamma = center_of(placed_rect(&space.memo, &index.notes["A/B/C/Gamma.md"]));
+        space.camera = Camera::centered_on(&space.frames, "A/B/C", gamma, 2.0);
     }
 
     /// Where a point of `folder` (local units) is on screen now.
@@ -1546,6 +1852,113 @@ mod tests {
         let report = pump_until_report(space, host);
         assert_eq!(report.failure, None, "{report:?}");
         report
+    }
+
+    #[test]
+    fn link_drag_across_folders_writes_a_described_block_link_end_to_end() {
+        let (root, host, view) = host_on_copy("space-link-drag");
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        let mut h = Headless::new();
+        let mut t = 1.0;
+        let mut frame = |space: &mut Space, view: &VaultView, events: Vec<egui::Event>| {
+            t += 0.05;
+            h.frame(space, view, canvas(), t, events)
+        };
+        // Paint once so the rows exist; hovering line 0 shows its port.
+        frame(&mut space, &view, Vec::new());
+        let line0 = space.line_row_center("A/Alpha.md", 0);
+        frame(&mut space, &view, pointer(line0.expect("Alpha's line 0 row"), None));
+        let port = space.port_pos("A/Alpha.md", 0).expect("a port on Alpha's line 0");
+        let alpha = space.card_screen_rect("A/Alpha.md").unwrap();
+        assert_eq!(port.x, alpha.max.x);
+        let shapes = frame(&mut space, &view, pointer(port, None));
+        assert!(
+            shapes.iter().any(|s| matches!(s, egui::epaint::Shape::Circle(c)
+                if c.center == port && c.radius == cards::PORT_RADIUS && c.fill == crate::SHEET)),
+            "the hollow port is painted"
+        );
+        assert_eq!(
+            space.pick(port),
+            Hit::Card {
+                rel: "A/Alpha.md".into(),
+                part: CardPart::Port { line: 0 }
+            }
+        );
+
+        // Press on the port and drag; then the camera goes down to Gamma,
+        // two folders deeper, while the button is held.
+        frame(&mut space, &view, pointer(port, Some(true)));
+        assert!(space.interaction.link_drag().is_some());
+        let shapes = frame(&mut space, &view, pointer(port + egui::vec2(60.0, 40.0), None));
+        assert!(!beziers(&shapes).is_empty(), "the live curve follows the pointer");
+        at_gamma(&mut space, &view);
+        frame(&mut space, &view, pointer(egui::pos2(20.0, 20.0), None));
+        assert!(space.interaction.link_drag().is_some(), "still dragging");
+        let drop = space.line_row_center("A/B/C/Gamma.md", 0).expect("Gamma's line 0 row");
+        frame(&mut space, &view, pointer(drop, None));
+        let (_, _, _, over) = space.interaction.link_drag().unwrap();
+        assert_eq!(
+            over,
+            Some(&interact::LinkTarget {
+                rel: "A/B/C/Gamma.md".into(),
+                line: Some(0)
+            })
+        );
+        frame(&mut space, &view, pointer(drop, Some(false)));
+        assert!(space.interaction.link_drag().is_none());
+        assert!(space.interaction.describe.is_some(), "the description field opens");
+        assert!(space.outbox.is_empty(), "nothing is written before the description");
+
+        // Describe it: the field has the keyboard from its second frame.
+        frame(&mut space, &view, Vec::new());
+        frame(&mut space, &view, vec![egui::Event::Text("goes deeper".into())]);
+        frame(&mut space, &view, vec![key(egui::Key::Enter)]);
+        assert!(space.interaction.describe.is_none());
+        assert_eq!(space.outbox.len(), 1, "one AddLink");
+        let gamma_before = read(&root.join("A/B/C/Gamma.md"));
+        pump_ok(&mut space, &host);
+        let alpha_text = read(&root.join("A/Alpha.md"));
+        assert_eq!(
+            alpha_text.lines().next(),
+            Some("Alpha opens the A folder. [[Gamma#^g1|goes deeper]]"),
+            "{alpha_text}"
+        );
+        assert_eq!(read(&root.join("A/B/C/Gamma.md")), gamma_before, "the existing ^g1 is reused");
+        let view = wait_snapshot(&host, |v| {
+            v.snapshot.as_ref().is_some_and(|s| {
+                s.index.links.iter().any(|l| {
+                    l.source == "A/Alpha.md"
+                        && l.source_line == 0
+                        && l.target.target() == Some("A/B/C/Gamma.md")
+                        && l.description.as_deref() == Some("goes deeper")
+                })
+            })
+        });
+
+        // Back at Alpha: the curve leaves Alpha's right edge at line 0's
+        // row, with a LINK dot there and the label at the midpoint.
+        space.camera = Camera {
+            focus: "A".into(),
+            center: DVec2::new(415.0, 75.0),
+            zoom: 1.0,
+        };
+        frame(&mut space, &view, Vec::new());
+        let shapes = frame(&mut space, &view, Vec::new());
+        let row = space.port_pos("A/Alpha.md", 0).unwrap();
+        let curve = beziers(&shapes)
+            .into_iter()
+            .find(|c| (c.points[0] - row).length() <= 0.5)
+            .expect("a curve from Alpha's line 0");
+        assert_eq!(curve.points[0].x, space.card_screen_rect("A/Alpha.md").unwrap().max.x);
+        assert!(link_dots(&shapes).iter().any(|d| (*d - row).length() <= 0.5), "a LINK dot");
+        let mid = curve.sample(0.5);
+        let (_, label) = text_shapes(&shapes)
+            .into_iter()
+            .find(|(t, _)| t.galley.text() == "goes deeper")
+            .expect("the label is painted");
+        assert!((label.center() - mid).length() < 1.0, "{label:?} vs {mid:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
