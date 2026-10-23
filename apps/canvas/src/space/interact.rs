@@ -146,8 +146,9 @@ pub enum Gesture {
     DoubleClick {
         pos: Pos2,
     },
-    /// A press and release in place.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Space::show sends presses and releases; tests click"))]
+    /// A press and release in place (tests; `Space::show` sends presses
+    /// and releases).
+    #[cfg(test)]
     Click {
         pos: Pos2,
     },

@@ -1,9 +1,11 @@
-//! Folder frame chrome: the rounded region every non-root folder draws
-//! behind its cards, with its name in the header band.
+//! Folder frame chrome and the breadcrumb.
 //!
-//! Frames are the quietest layer (UI-SPEC Color): a tinted ground, a
-//! hairline outline that follows the folder frame ladder, and the folder's
-//! name. They are painted before the edges and the cards.
+//! Every non-root folder draws a rounded region behind its cards, with its
+//! name in the header band. Frames are the quietest layer (UI-SPEC Color):
+//! a tinted ground, a hairline outline that follows the folder frame
+//! ladder, and the folder's name. They are painted before the edges and
+//! the cards. The breadcrumb names the camera's focus path in the Phase 2
+//! title slot.
 
 use eframe::egui;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -17,6 +19,15 @@ use super::pick::Drawn;
 /// The hint inside a folder with no cards and no subfolders (UI-SPEC
 /// Copywriting).
 pub const COPY_EMPTY_FOLDER: &str = "Empty folder. Double-click here to add a note.";
+
+/// A breadcrumb segment longer than this many characters is cut with `…`.
+pub const CRUMB_MAX_CHARS: usize = 24;
+/// Between breadcrumb segments, in FAINT.
+pub const CRUMB_SEPARATOR: &str = " › ";
+/// Breadcrumb segments and separators, in points.
+pub const CRUMB_PT: f32 = 14.0;
+/// The one segment that stands for the collapsed middle of a long path.
+pub const CRUMB_COLLAPSED: &str = "…";
 
 /// The frame's corner radius in local units; on screen it is clamped to
 /// [FRAME_RADIUS_MIN_PX, FRAME_RADIUS_MAX_PX].
@@ -72,7 +83,7 @@ pub fn paint_frame(painter: &egui::Painter, d: &Drawn, frame: &FolderFrame, stat
     let r = d.rect;
     let ppl = d.px_per_local;
     let radius = (FRAME_RADIUS * ppl).clamp(FRAME_RADIUS_MIN_PX, FRAME_RADIUS_MAX_PX);
-    painter.rect(r, radius, frame_fill(frame.depth), outline(state), StrokeKind::Inside);
+    painter.rect(r, radius, frame_fill(d.depth), outline(state), StrokeKind::Inside);
     if r.height() < FRAME_LOD_PX {
         return;
     }
@@ -137,6 +148,140 @@ fn paint_empty_hint(painter: &egui::Painter, r: egui::Rect, ppl: f32) {
         egui::FontId::proportional(q),
         crate::FAINT,
     );
+}
+
+/// One breadcrumb segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Crumb {
+    pub label: String,
+    /// The folder a click flies to (`""` the vault root); `None` for the
+    /// collapsed middle.
+    pub target: Option<String>,
+    /// The full name of a cut segment, or the hidden path of the collapsed one.
+    pub tooltip: Option<String>,
+    /// The camera's focus folder.
+    pub current: bool,
+}
+
+/// `name` cut to CRUMB_MAX_CHARS characters (the last one `…`), and the
+/// full name when it was cut.
+fn cut_name(name: &str) -> (String, Option<String>) {
+    if name.chars().count() <= CRUMB_MAX_CHARS {
+        return (name.to_owned(), None);
+    }
+    let mut label: String = name.chars().take(CRUMB_MAX_CHARS - 1).collect();
+    label.push('…');
+    (label, Some(name.to_owned()))
+}
+
+/// The breadcrumb for a camera focused on `focus` in the vault folder named
+/// `vault_name`: the vault, then each folder from the root down to the
+/// focus, the last one current. Segments over CRUMB_MAX_CHARS are cut. When
+/// the row (labels and separators by `measure`) is wider than `max_width`,
+/// the middle segments nearest the vault collapse, as few as needed, into
+/// one `…` segment whose tooltip lists them; the vault and the current
+/// segment always stay.
+pub fn breadcrumb_segments(
+    vault_name: &str,
+    focus: &str,
+    max_width: f32,
+    measure: &dyn Fn(&str) -> f32,
+) -> Vec<Crumb> {
+    let mut path: Vec<(&str, String)> = vec![(vault_name, String::new())];
+    let mut rel = String::new();
+    for part in focus.split('/').filter(|p| !p.is_empty()) {
+        rel = if rel.is_empty() {
+            part.to_owned()
+        } else {
+            format!("{rel}/{part}")
+        };
+        path.push((part, rel.clone()));
+    }
+    let last = path.len() - 1;
+    let full: Vec<Crumb> = path
+        .iter()
+        .enumerate()
+        .map(|(i, (name, target))| {
+            let (label, tooltip) = cut_name(name);
+            Crumb {
+                label,
+                target: Some(target.clone()),
+                tooltip,
+                current: i == last,
+            }
+        })
+        .collect();
+    let width = |crumbs: &[Crumb]| {
+        let labels: f32 = crumbs.iter().map(|c| measure(&c.label)).sum();
+        labels + measure(CRUMB_SEPARATOR) * crumbs.len().saturating_sub(1) as f32
+    };
+    if full.len() <= 2 || width(&full) <= max_width {
+        return full;
+    }
+    let mut collapsed = full.clone();
+    for k in 1..=full.len() - 2 {
+        let hidden: Vec<&str> = path[1..=k].iter().map(|(name, _)| *name).collect();
+        collapsed = vec![full[0].clone()];
+        collapsed.push(Crumb {
+            label: CRUMB_COLLAPSED.to_owned(),
+            target: None,
+            tooltip: Some(hidden.join(CRUMB_SEPARATOR)),
+            current: false,
+        });
+        collapsed.extend(full[k + 1..].iter().cloned());
+        if width(&collapsed) <= max_width {
+            break;
+        }
+    }
+    collapsed
+}
+
+/// The breadcrumb row at `rect`, over the canvas in its own foreground
+/// layer (so canvas gestures never see its clicks): 14 pt text buttons,
+/// the current segment INK, the others MUTED and underlined on hover,
+/// FAINT separators, tooltips on cut segments. Returns the target of a
+/// clicked segment.
+pub fn show_breadcrumb(ui: &mut egui::Ui, rect: egui::Rect, crumbs: &[Crumb]) -> Option<String> {
+    let mut clicked = None;
+    egui::Area::new(egui::Id::new("space-breadcrumb"))
+        .order(egui::Order::Foreground)
+        .movable(false)
+        .fixed_pos(rect.min)
+        .constrain(false)
+        .show(ui.ctx(), |ui| {
+            ui.set_max_width(rect.width());
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            ui.horizontal(|ui| {
+                for (i, crumb) in crumbs.iter().enumerate() {
+                    if i > 0 {
+                        let sep = egui::RichText::new(CRUMB_SEPARATOR).size(CRUMB_PT).color(crate::FAINT);
+                        ui.add(egui::Label::new(sep).selectable(false));
+                    }
+                    let color = if crumb.current { crate::INK } else { crate::MUTED };
+                    let text = egui::RichText::new(&crumb.label).size(CRUMB_PT).color(color);
+                    let mut response = ui.add(
+                        egui::Label::new(text)
+                            .selectable(false)
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .sense(egui::Sense::click()),
+                    );
+                    if crumb.target.is_some() && response.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        if !crumb.current {
+                            let r = response.rect;
+                            ui.painter().hline(r.x_range(), r.max.y - 1.0, Stroke::new(1.0, crate::MUTED));
+                        }
+                    }
+                    if let Some(tooltip) = &crumb.tooltip {
+                        response = response.on_hover_text(tooltip);
+                    }
+                    if response.clicked() && crumb.target.is_some() {
+                        clicked.clone_from(&crumb.target);
+                    }
+                }
+            });
+        });
+    clicked
 }
 
 #[cfg(test)]
@@ -297,6 +442,79 @@ mod tests {
         assert_eq!(name.galley.rows.len(), 1);
         assert_eq!(name.galley.rows[0].glyphs.last().map(|g| g.chr), Some('…'));
         assert!(rect.max.x <= r.max.x, "{rect:?} past {r:?}");
+    }
+
+    #[test]
+    fn breadcrumb_lists_vault_then_folders_to_the_focus() {
+        let wide = |_: &str| 10.0;
+        let crumbs = breadcrumb_segments("nested-vault", "A/B/C", 1000.0, &wide);
+        let labels: Vec<&str> = crumbs.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["nested-vault", "A", "B", "C"]);
+        let targets: Vec<Option<&str>> = crumbs.iter().map(|c| c.target.as_deref()).collect();
+        assert_eq!(targets, [Some(""), Some("A"), Some("A/B"), Some("A/B/C")]);
+        let current: Vec<bool> = crumbs.iter().map(|c| c.current).collect();
+        assert_eq!(current, [false, false, false, true]);
+        assert!(crumbs.iter().all(|c| c.tooltip.is_none()));
+
+        let root = breadcrumb_segments("nested-vault", "", 1000.0, &wide);
+        assert_eq!(
+            root,
+            vec![Crumb {
+                label: "nested-vault".into(),
+                target: Some(String::new()),
+                tooltip: None,
+                current: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn breadcrumb_cuts_long_segments_and_collapses_the_middle() {
+        let long = "abcdefghij".repeat(4);
+        assert_eq!(long.chars().count(), 40);
+        let wide = |_: &str| 10.0;
+        let crumbs = breadcrumb_segments("vault", &format!("A/{long}"), 1000.0, &wide);
+        let cut = &crumbs[2];
+        assert_eq!(cut.label.chars().count(), 24);
+        assert_eq!(cut.label, format!("{}…", &long[..23]));
+        assert_eq!(cut.tooltip.as_deref(), Some(long.as_str()));
+        assert_eq!(cut.target.as_deref(), Some(format!("A/{long}").as_str()));
+        // Exactly 24 characters stay whole.
+        let twenty_four = &long[..24];
+        let crumbs = breadcrumb_segments("vault", twenty_four, 1000.0, &wide);
+        assert_eq!((crumbs[1].label.as_str(), crumbs[1].tooltip.as_deref()), (twenty_four, None));
+
+        // 8 px per character: the full row is far wider than 200 px.
+        let measure = |t: &str| 8.0 * t.chars().count() as f32;
+        let focus = "Research/Reading notes/Papers/2026/October/Spatial memory";
+        let full = breadcrumb_segments("My vault", focus, f32::INFINITY, &measure);
+        assert_eq!(full.len(), 7);
+        let row = |crumbs: &[Crumb]| {
+            crumbs.iter().map(|c| measure(&c.label)).sum::<f32>()
+                + measure(CRUMB_SEPARATOR) * (crumbs.len() - 1) as f32
+        };
+        assert!(row(&full) > 320.0);
+        let crumbs = breadcrumb_segments("My vault", focus, 320.0, &measure);
+        assert!(row(&crumbs) <= 320.0, "{crumbs:?}");
+        assert_eq!(crumbs.len(), 4, "October still fits: {crumbs:?}");
+        assert_eq!(crumbs.first(), full.first());
+        assert_eq!(crumbs.last(), full.last());
+        assert!(crumbs.last().unwrap().current);
+        let middle: Vec<&Crumb> = crumbs.iter().filter(|c| c.label == CRUMB_COLLAPSED).collect();
+        assert_eq!(middle.len(), 1);
+        assert_eq!(crumbs[1].label, CRUMB_COLLAPSED);
+        assert_eq!(crumbs[1].target, None);
+        // The tooltip lists exactly the hidden folders, in order.
+        let shown: Vec<&str> = crumbs[2..].iter().map(|c| c.label.as_str()).collect();
+        let parts: Vec<&str> = focus.split('/').collect();
+        let hidden = &parts[..parts.len() - shown.len()];
+        assert_eq!(crumbs[1].tooltip.as_deref(), Some(hidden.join(" › ").as_str()));
+        assert_eq!(shown, parts[parts.len() - shown.len()..]);
+        // Far too narrow: only the vault, the collapsed middle and the current.
+        let tight = breadcrumb_segments("My vault", focus, 10.0, &measure);
+        let labels: Vec<&str> = tight.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["My vault", "…", "Spatial memory"]);
+        assert_eq!(tight[1].tooltip.as_deref(), Some(parts[..5].join(" › ").as_str()));
     }
 
     #[test]

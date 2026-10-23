@@ -108,12 +108,12 @@ impl UndoStack {
         self.redo.clear();
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "tests read the stack depth"))]
+    #[cfg(test)]
     pub fn undo_len(&self) -> usize {
         self.undo.len()
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "tests read the stack depth"))]
+    #[cfg(test)]
     pub fn redo_len(&self) -> usize {
         self.redo.len()
     }

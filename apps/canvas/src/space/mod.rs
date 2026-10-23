@@ -541,7 +541,7 @@ impl Space {
         self.selection = None;
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "the inspector and in-card editing read it from 03-05 on"))]
+    #[cfg(test)]
     pub fn selection(&self) -> Option<&Selection> {
         self.selection.as_ref()
     }
@@ -590,9 +590,13 @@ impl Space {
         };
         // While a card is edited, a press inside it is the editor's, and one
         // outside ends edit mode before the canvas handles it.
-        if let (Gesture::Press { pos, .. } | Gesture::Click { pos } | Gesture::DoubleClick { pos }, Some(edited)) =
-            (gesture, self.edited_rect())
-        {
+        let pressed_at = match gesture {
+            Gesture::Press { pos, .. } | Gesture::DoubleClick { pos } => Some(pos),
+            #[cfg(test)]
+            Gesture::Click { pos } => Some(pos),
+            Gesture::Move { .. } | Gesture::Release { .. } => None,
+        };
+        if let (Some(pos), Some(edited)) = (pressed_at, self.edited_rect()) {
             match interact::press_while_editing(pos, edited) {
                 None => return,
                 Some(intent) => self.apply_intent(&index, intent),
@@ -631,6 +635,7 @@ impl Space {
             }
             Gesture::Move { pos, .. } => self.interaction.on_move(pos, &place),
             Gesture::Release { pos, .. } => self.interaction.on_release(pos, &place),
+            #[cfg(test)]
             Gesture::Click { pos } => {
                 let hit = place.hit(pos);
                 self.interaction.on_press(hit, pos, interact::PointerButton::Primary);
@@ -1430,6 +1435,27 @@ impl Space {
             paint_empty_state(&painter, canvas);
         }
 
+        // The breadcrumb takes the Phase 2 title slot, below the
+        // partial-error line when that shows; a click flies to its folder.
+        if let Some(snapshot) = &view.snapshot {
+            let partial = matches!(view.status, VaultStatus::Error(_));
+            if let (_, Some(slot)) = workspace_overlay_rects(canvas, partial, true) {
+                let vault = snapshot.root.file_name().map_or_else(
+                    || snapshot.root.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                let font = egui::FontId::proportional(folders::CRUMB_PT);
+                let measure = |text: &str| {
+                    painter.layout_no_wrap(text.to_owned(), font.clone(), crate::INK).size().x
+                };
+                let crumbs = folders::breadcrumb_segments(&vault, &self.camera.focus, slot.width(), &measure);
+                if let Some(target) = folders::show_breadcrumb(ui, slot, &crumbs) {
+                    self.fly_fit(&target);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+
         // The notice, over the canvas; its Undo button undoes.
         if self.notice.as_ref().is_some_and(|n| n.expired(now)) {
             self.notice = None;
@@ -1452,9 +1478,10 @@ impl Space {
     fn paint_frames(&self, painter: &egui::Painter, hover: Option<&Hit>) {
         let dragged = self.interaction.dragged_folder();
         for d in &self.items {
-            let Item::Frame { folder } = &d.item else {
+            if !matches!(d.item, Item::Frame { .. }) {
                 continue;
-            };
+            }
+            let folder = &d.folder;
             let Some(frame) = self.frames.get(folder) else {
                 continue;
             };
@@ -2576,6 +2603,87 @@ mod tests {
         assert_eq!(read(&topic), fixture_topic);
         assert_eq!(space.notice_text(), Some("Undid move folder."));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The painted breadcrumb segment `label` in the title slot.
+    fn crumb_at(shapes: &[egui::epaint::Shape], slot: egui::Rect, label: &str) -> egui::Rect {
+        text_shapes(shapes)
+            .into_iter()
+            .find(|(t, r)| t.galley.text() == label && slot.expand(2.0).contains_rect(*r))
+            .map(|(_, r)| r)
+            .unwrap_or_else(|| panic!("no breadcrumb segment {label:?}"))
+    }
+
+    fn click_at(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        pointer(pos, Some(pressed))
+    }
+
+    #[test]
+    fn breadcrumb_click_flies_to_that_folder() {
+        let view = nested_view();
+        let mut space = Space::default();
+        space.prepare(&view, canvas(), 0.0);
+        at_gamma(&mut space, &view);
+        space.prepare(&view, canvas(), 0.0);
+        assert_eq!(space.camera.focus, "A/B/C");
+        let (_, slot) = workspace_overlay_rects(canvas(), false, true);
+        let slot = slot.unwrap();
+        let mut h = Headless::new();
+        h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        let shapes = h.frame(&mut space, &view, canvas(), 0.02, Vec::new());
+        for label in ["nested-vault", "A", "B", "C"] {
+            crumb_at(&shapes, slot, label);
+        }
+        let a = crumb_at(&shapes, slot, "A").center();
+        h.frame(&mut space, &view, canvas(), 0.04, click_at(a, true));
+        h.frame(&mut space, &view, canvas(), 0.06, click_at(a, false));
+        let fly = space.fly.clone().expect("a fly to A");
+        assert_eq!(fly.to, Camera::fit_folder(&space.frames, "A", canvas(), 0.9));
+        assert!(space.outbox.is_empty() && space.selection().is_none(), "the canvas saw no click");
+
+        // The vault segment fits the root bounds.
+        let shapes = h.frame(&mut space, &view, canvas(), 0.08, Vec::new());
+        let vault = crumb_at(&shapes, slot, "nested-vault").center();
+        h.frame(&mut space, &view, canvas(), 0.10, click_at(vault, true));
+        h.frame(&mut space, &view, canvas(), 0.12, click_at(vault, false));
+        let fly = space.fly.clone().expect("a fly to the root");
+        assert_eq!(fly.to, Camera::fit_folder(&space.frames, "", canvas(), 0.9));
+    }
+
+    #[test]
+    fn breadcrumb_sits_in_the_title_slot_below_the_error_line() {
+        let ready = nested_view();
+        let partial = VaultView {
+            status: VaultStatus::Error("a partial scan".into()),
+            snapshot: ready.snapshot.clone(),
+        };
+        let place = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 600.0));
+        let first = |view: &VaultView| {
+            let mut space = Space::default();
+            let mut h = Headless::new();
+            h.frame(&mut space, view, place, 0.0, Vec::new());
+            let shapes = h.frame(&mut space, view, place, 0.02, Vec::new());
+            text_shapes(&shapes)
+                .into_iter()
+                .find(|(t, _)| t.galley.text() == "nested-vault")
+                .map(|(_, r)| r)
+                .expect("the breadcrumb names the vault")
+        };
+        let (error, _) = workspace_overlay_rects(place, true, true);
+        let below = first(&partial);
+        assert!(below.min.y >= error.unwrap().max.y, "{below:?} overlaps {error:?}");
+        let alone = first(&ready);
+        assert_near(alone.min, place.left_top() + egui::vec2(16.0, 16.0), 1.0);
+        // No snapshot, no breadcrumb.
+        let loading = VaultView {
+            status: VaultStatus::Loading,
+            snapshot: None,
+        };
+        let mut space = Space::default();
+        let mut h = Headless::new();
+        h.frame(&mut space, &loading, place, 0.0, Vec::new());
+        let shapes = h.frame(&mut space, &loading, place, 0.02, Vec::new());
+        assert!(!text_shapes(&shapes).iter().any(|(t, _)| t.galley.text() == "nested-vault"));
     }
 
     #[test]

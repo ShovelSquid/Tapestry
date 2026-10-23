@@ -100,9 +100,8 @@ pub struct Drawn {
     pub rect: egui::Rect,
     pub item: Item,
     /// The folder the item belongs to (its own folder for frames and headers).
-    #[expect(dead_code, reason = "frame painting reads these from 03-05 on")]
     pub folder: String,
-    #[expect(dead_code, reason = "frame painting reads these from 03-05 on")]
+    /// That folder's depth below the root.
     pub depth: usize,
     pub lod: Lod,
     pub px_per_local: f32,
