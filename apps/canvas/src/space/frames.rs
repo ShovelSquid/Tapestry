@@ -10,7 +10,7 @@ use eframe::egui;
 use glam::DVec2;
 use tapestry_vault::VaultIndex;
 use tapestry_vault::index::NoteMeta;
-use tapestry_vault::layout::{Frame, Rect};
+use tapestry_vault::layout::{self, Frame, Rect};
 
 use super::camera::Camera;
 
@@ -35,6 +35,8 @@ pub struct FolderFrame {
     pub children: Vec<String>,
     /// Cards and child frames, padded, in this folder's own local units.
     pub bounds: Rect,
+    /// At least one card (not its `Folder.md`) is drawn in it.
+    pub has_cards: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -95,8 +97,26 @@ fn rect_between(child: Frame, parent: Frame, r: Rect) -> Rect {
 impl Frames {
     /// `rect_of` gives each note's folder-local rect: `n.placed` here, the
     /// session placement memo and drag overlay later (03-05).
+    #[cfg(test)]
     pub fn build(index: &VaultIndex, rect_of: &dyn Fn(&NoteMeta) -> Rect) -> Frames {
-        let raw = index.folder_frames();
+        Frames::build_with(index, rect_of, &|_| None)
+    }
+
+    /// Like [`Frames::build`], with `folder_xy` overriding a folder's stored
+    /// `world-x`/`world-y` (its origin in its parent's local units) before
+    /// the vault's frame chain is computed, so a dragged folder's children
+    /// move with it.
+    pub fn build_with(
+        index: &VaultIndex,
+        rect_of: &dyn Fn(&NoteMeta) -> Rect,
+        folder_xy: &dyn Fn(&str) -> Option<(f64, f64)>,
+    ) -> Frames {
+        let raw = layout::folder_frames(index.folders.values().map(|f| {
+            let xy = folder_xy(&f.rel)
+                .filter(|(x, y)| x.is_finite() && y.is_finite())
+                .or(f.world_xy);
+            (f.rel.as_str(), xy, f.world_scale)
+        }));
         let mut by_rel: BTreeMap<String, FolderFrame> = BTreeMap::new();
         // Key order puts every ancestor before its descendants.
         for (rel, frame) in &raw {
@@ -129,6 +149,7 @@ impl Frames {
                         w: EMPTY_W,
                         h: EMPTY_H,
                     },
+                    has_cards: false,
                 },
             );
         }
@@ -171,7 +192,10 @@ impl Frames {
                     h: inner.h + 2.0 * FRAME_PAD + HEADER_BAND,
                 }
             };
-            by_rel.get_mut(&rel).unwrap().bounds = bounds;
+            let has_cards = content.contains_key(&rel);
+            let ff = by_rel.get_mut(&rel).unwrap();
+            ff.bounds = bounds;
+            ff.has_cards = has_cards;
         }
         Frames { by_rel }
     }
@@ -186,11 +210,32 @@ impl Frames {
     }
 
     /// The folder's bounds in its parent's local units.
-    #[cfg_attr(not(test), expect(dead_code, reason = "folder frames are drawn and dragged from 03-05 on"))]
+    #[cfg(test)]
     pub fn rect_in_parent(&self, rel: &str) -> Option<Rect> {
         let ff = self.get(rel)?;
         let parent = self.get(ff.parent.as_deref()?)?;
         Some(rect_between(ff.frame, parent.frame, ff.bounds))
+    }
+
+    /// The folder's origin in its parent's local units: what `world-x` and
+    /// `world-y` in its `Folder.md` hold. `None` for the root or an unknown
+    /// folder.
+    pub fn origin_in_parent(&self, rel: &str) -> Option<(f64, f64)> {
+        let ff = self.get(rel)?;
+        let parent = self.get(ff.parent.as_deref()?)?;
+        let (x, y) = parent.frame.from_root((ff.frame.x, ff.frame.y));
+        (x.is_finite() && y.is_finite()).then_some((x, y))
+    }
+
+    /// The folder's scale relative to its parent: what `world-scale` holds
+    /// (1 for the root or an unknown folder).
+    pub fn level_scale(&self, rel: &str) -> f64 {
+        let Some(ff) = self.get(rel) else {
+            return 1.0;
+        };
+        let parent = ff.parent.as_deref().map_or(Frame::ROOT, |p| self.frame(p));
+        let k = ff.frame.scale / parent.scale;
+        if k.is_finite() && k > 0.0 { k } else { 1.0 }
     }
 
     /// The nearest folder in `frames` at or above `rel` (the root at worst).
@@ -244,6 +289,44 @@ mod tests {
             && outer.y <= inner.y
             && inner.x + inner.w <= outer.x + outer.w
             && inner.y + inner.h <= outer.y + outer.h
+    }
+
+    #[test]
+    fn override_moves_a_folder_and_its_children() {
+        let index = index_of(&nested_view());
+        let before = Frames::build(&index, &|n| n.placed);
+        let moved = Frames::build_with(&index, &|n| n.placed, &|rel| {
+            (rel == "A").then_some((500.0, 700.0))
+        });
+        let a = moved.frame("A");
+        assert_eq!((a.x, a.y), (500.0, 700.0));
+        assert_eq!(a.scale, before.frame("A").scale);
+        assert_eq!(moved.origin_in_parent("A"), Some((500.0, 700.0)));
+        // A/B and A/B/C keep their slots relative to the new origin.
+        for rel in ["A/B", "A/B/C"] {
+            assert_eq!(moved.origin_in_parent(rel), before.origin_in_parent(rel), "{rel}");
+            assert_eq!(moved.frame(rel).scale, before.frame(rel).scale, "{rel}");
+            assert_eq!(moved.get(rel).unwrap().bounds, before.get(rel).unwrap().bounds);
+        }
+        let ab = moved.frame("A/B");
+        let (sx, sy) = before.origin_in_parent("A/B").unwrap();
+        assert_eq!(a.to_root((sx, sy)), (ab.x, ab.y));
+        let abc = moved.frame("A/B/C");
+        let (cx, cy) = before.origin_in_parent("A/B/C").unwrap();
+        assert_eq!(ab.to_root((cx, cy)), (abc.x, abc.y));
+        // Other folders stay where they were.
+        assert_eq!(moved.frame("Topic"), before.frame("Topic"));
+        assert_eq!(moved.frame("Empty"), before.frame("Empty"));
+        // Level scales: A at 1, A/B at its stored 0.5, A/B/C at SUB_SCALE.
+        assert_eq!(moved.level_scale("A"), 1.0);
+        assert_eq!(moved.level_scale("A/B"), 0.5);
+        assert_eq!(moved.level_scale("A/B/C"), layout::SUB_SCALE);
+        assert_eq!(moved.level_scale(""), 1.0);
+        assert_eq!(moved.origin_in_parent(""), None);
+        // Topic's stored origin is what origin_in_parent reads back.
+        assert_eq!(before.origin_in_parent("Topic"), Some((12000.0, -6000.0)));
+        assert!(before.get("A").unwrap().has_cards);
+        assert!(!before.get("Empty").unwrap().has_cards);
     }
 
     #[test]

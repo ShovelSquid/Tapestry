@@ -37,7 +37,6 @@ pub enum Op {
     Connect,
     EditDescription,
     RemoveConnection,
-    #[cfg_attr(not(test), expect(dead_code, reason = "folder moves arrive in 03-08"))]
     MoveFolder,
 }
 
@@ -162,9 +161,22 @@ pub struct CardAt {
     pub computed: bool,
 }
 
+/// A folder as a header drag sees it at drag start.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FolderAt {
+    /// The folder its `world-x`/`world-y` are measured in.
+    pub parent: String,
+    /// Its origin in `parent`'s local units (drag overlay included).
+    pub origin: (f64, f64),
+    /// Its scale relative to `parent`, written back as `world-scale`.
+    pub level_scale: f64,
+}
+
 /// What the state machine needs to know about the canvas.
 pub trait Place {
     fn card(&self, rel: &str) -> Option<CardAt>;
+    /// A non-root folder's place in its parent.
+    fn folder(&self, rel: &str) -> Option<FolderAt>;
     /// A screen point in `folder`'s local units.
     fn local(&self, folder: &str, pos: Pos2) -> DVec2;
     /// What is under a screen point (the canvas's one `pick`).
@@ -314,6 +326,15 @@ enum Drag {
         start: layout::Rect,
         computed: bool,
     },
+    /// A folder region dragged by its header.
+    MoveFolder {
+        folder: String,
+        parent: String,
+        /// The pressed point minus the folder's origin, in parent-local units.
+        grab: DVec2,
+        start: (f64, f64),
+        level_scale: f64,
+    },
     /// From the port of line `line` of `source_rel` (pressed at `from`).
     Link {
         source_rel: String,
@@ -330,6 +351,9 @@ pub struct Interaction {
     /// Live and in-flight card rects in folder-local units, by rel. Only
     /// this changes while a card is dragged.
     pub overlay: HashMap<String, layout::Rect>,
+    /// Live and in-flight folder origins in their parent's local units, by
+    /// folder rel (the same rules as `overlay`).
+    pub folder_overlay: HashMap<String, (f64, f64)>,
     pointer: Option<Pos2>,
     /// The description field of a connection being made, while open.
     pub describe: Option<Describe>,
@@ -398,6 +422,19 @@ impl Interaction {
                         None => Drag::None,
                     }
                 }
+                (_, Hit::FolderHeader { folder }) => match self.folder(folder, place) {
+                    Some(at) => {
+                        let p = place.local(&at.parent, start);
+                        Drag::MoveFolder {
+                            folder: folder.clone(),
+                            grab: p - DVec2::new(at.origin.0, at.origin.1),
+                            parent: at.parent,
+                            start: at.origin,
+                            level_scale: at.level_scale,
+                        }
+                    }
+                    None => Drag::Pan { last: start },
+                },
                 (_, Hit::Card { rel, part: CardPart::Resize }) => match self.card(rel, place) {
                     Some(card) => Drag::Resize {
                         rel: rel.clone(),
@@ -408,14 +445,10 @@ impl Interaction {
                     },
                     None => Drag::None,
                 },
-                // Dragging empty canvas, a header or a connection pans.
-                (
-                    _,
-                    Hit::Empty { .. }
-                    | Hit::FolderHeader { .. }
-                    | Hit::Edge { .. }
-                    | Hit::EdgeLabel { .. },
-                ) => Drag::Pan { last: start },
+                // Dragging empty canvas, a frame body or a connection pans.
+                (_, Hit::Empty { .. } | Hit::Edge { .. } | Hit::EdgeLabel { .. }) => {
+                    Drag::Pan { last: start }
+                }
                 _ => Drag::None,
             };
         }
@@ -465,6 +498,18 @@ impl Interaction {
                 }
                 Vec::new()
             }
+            Drag::MoveFolder {
+                folder,
+                parent,
+                grab,
+                ..
+            } => {
+                let p = place.local(parent, pos) - *grab;
+                if p.is_finite() {
+                    self.folder_overlay.insert(folder.clone(), (p.x, p.y));
+                }
+                Vec::new()
+            }
             Drag::Link {
                 source_rel, over, ..
             } => {
@@ -489,6 +534,9 @@ impl Interaction {
                             out.push(CanvasIntent::Select(Some(Selection::Card(rel))))
                         }
                         Hit::Empty { .. } => out.push(CanvasIntent::Select(None)),
+                        Hit::FolderHeader { folder } => {
+                            out.push(CanvasIntent::Select(Some(Selection::Folder(folder))))
+                        }
                         // A click on a curve or its label selects it.
                         Hit::Edge { link } | Hit::EdgeLabel { link } => {
                             if let Some(edge) = place.edge(link) {
@@ -498,7 +546,6 @@ impl Interaction {
                                 })));
                             }
                         }
-                        _ => {}
                     }
                 }
             }
@@ -546,6 +593,32 @@ impl Interaction {
                     out.push(layout_write(Op::ResizeCard, &rel, patch));
                 }
                 out.push(CanvasIntent::Select(Some(Selection::Card(rel))));
+            }
+            // One SetFolderWorld when the rounded origin changed, at the
+            // folder's current level scale.
+            Drag::MoveFolder {
+                folder,
+                start,
+                level_scale,
+                ..
+            } => {
+                let now = self.folder_overlay.get(&folder).copied().unwrap_or(start);
+                let (x, y) = (round1(now.0), round1(now.1));
+                if x == round1(start.0) && y == round1(start.1) {
+                    self.folder_overlay.remove(&folder);
+                } else {
+                    self.folder_overlay.insert(folder.clone(), (x, y));
+                    out.push(CanvasIntent::Write(WriteRequest {
+                        kind: WriteKind::Edit(Op::MoveFolder),
+                        cmds: vec![VaultCmd::SetFolderWorld {
+                            folder: folder.clone(),
+                            x,
+                            y,
+                            scale: level_scale,
+                        }],
+                    }));
+                }
+                out.push(CanvasIntent::Select(Some(Selection::Folder(folder))));
             }
             // Over another note: describe it; anywhere else: nothing.
             Drag::Link {
@@ -710,6 +783,10 @@ impl Interaction {
                 self.overlay.remove(&rel);
                 true
             }
+            Drag::MoveFolder { folder, .. } => {
+                self.folder_overlay.remove(&folder);
+                true
+            }
             Drag::Link { .. } => true,
             Drag::None | Drag::Pending { .. } | Drag::Pan { .. } => false,
         }
@@ -743,6 +820,14 @@ impl Interaction {
         }
     }
 
+    /// The folder being moved by its header.
+    pub fn dragged_folder(&self) -> Option<&str> {
+        match &self.drag {
+            Drag::MoveFolder { folder, .. } => Some(folder),
+            _ => None,
+        }
+    }
+
     pub fn pointer(&self) -> Option<Pos2> {
         self.pointer
     }
@@ -768,6 +853,15 @@ impl Interaction {
             card.rect = *r;
         }
         Some(card)
+    }
+
+    /// The folder as drawn: an in-flight origin wins over the snapshot.
+    fn folder(&self, rel: &str, place: &dyn Place) -> Option<FolderAt> {
+        let mut at = place.folder(rel)?;
+        if let Some(xy) = self.folder_overlay.get(rel) {
+            at.origin = *xy;
+        }
+        Some(at)
     }
 }
 
@@ -858,6 +952,14 @@ mod tests {
                 folder: n.folder.clone(),
                 rect: n.placed,
                 computed: n.rect.is_none(),
+            })
+        }
+        fn folder(&self, rel: &str) -> Option<FolderAt> {
+            let frames = crate::space::frames::Frames::build(&self.0, &|n| n.placed);
+            Some(FolderAt {
+                parent: frames.get(rel)?.parent.clone()?,
+                origin: frames.origin_in_parent(rel)?,
+                level_scale: frames.level_scale(rel),
             })
         }
         fn local(&self, _folder: &str, pos: Pos2) -> DVec2 {
@@ -1021,6 +1123,78 @@ mod tests {
         // The overlay holds the written rect until a snapshot shows it.
         assert_eq!(it.overlay["A/Beta.md"].x, 360.0);
         assert!(!it.is_armed());
+    }
+
+    #[test]
+    fn folder_header_drag_writes_once_on_release() {
+        let place = flat();
+        let start = place.folder("A").expect("A is a folder").origin;
+        let header = || Hit::FolderHeader { folder: "A".into() };
+        let p0 = egui::pos2(100.0, 50.0);
+        let mut it = Interaction::default();
+        it.on_press(header(), p0, PointerButton::Primary);
+        for step in 1..=15 {
+            let pos = p0 + egui::vec2(200.0 * step as f32 / 15.0, 100.0 * step as f32 / 15.0);
+            let out = it.on_move(pos, &place);
+            assert!(writes(&out).is_empty(), "move {step}: {out:?}");
+        }
+        assert_eq!(it.dragged_folder(), Some("A"));
+        let live = it.folder_overlay["A"];
+        assert!((live.0 - (start.0 + 200.0)).abs() < 1e-3, "{live:?}");
+        let out = it.on_release(p0 + egui::vec2(200.0, 100.0), &place);
+        let w = writes(&out);
+        assert_eq!(w.len(), 1, "{out:?}");
+        assert_eq!(w[0].kind, WriteKind::Edit(Op::MoveFolder));
+        assert_eq!(
+            w[0].cmds,
+            vec![VaultCmd::SetFolderWorld {
+                folder: "A".into(),
+                x: round1(start.0 + 200.0),
+                y: round1(start.1 + 100.0),
+                scale: 1.0,
+            }]
+        );
+        assert!(out.contains(&CanvasIntent::Select(Some(Selection::Folder("A".into())))));
+        // The overlay holds the written origin until a snapshot shows it.
+        assert_eq!(it.folder_overlay["A"], (round1(start.0 + 200.0), round1(start.1 + 100.0)));
+        assert!(!it.is_armed());
+
+        // A press and release under 6 px selects the folder and writes nothing.
+        let mut it = Interaction::default();
+        it.on_press(header(), p0, PointerButton::Primary);
+        assert!(it.on_move(p0 + egui::vec2(3.0, 2.0), &place).is_empty());
+        let out = it.on_release(p0 + egui::vec2(4.0, 3.0), &place);
+        assert_eq!(out, vec![CanvasIntent::Select(Some(Selection::Folder("A".into())))]);
+        assert!(it.folder_overlay.is_empty());
+
+        // A drag back to the start writes nothing.
+        let mut it = Interaction::default();
+        it.on_press(header(), p0, PointerButton::Primary);
+        for step in 1..=10 {
+            it.on_move(p0 + egui::vec2(20.0 * step as f32, 0.0), &place);
+        }
+        for step in (0..10).rev() {
+            it.on_move(p0 + egui::vec2(20.0 * step as f32, 0.0), &place);
+        }
+        let out = it.on_release(p0 + egui::vec2(0.04, -0.04), &place);
+        assert!(writes(&out).is_empty(), "{out:?}");
+        assert!(it.folder_overlay.is_empty());
+
+        // A/B writes its stored level scale; Esc drops a live folder move.
+        let mut it = Interaction::default();
+        let ab = Hit::FolderHeader { folder: "A/B".into() };
+        it.on_press(ab, p0, PointerButton::Primary);
+        it.on_move(p0 + egui::vec2(50.0, 0.0), &place);
+        assert!(it.folder_overlay.contains_key("A/B"));
+        assert!(it.cancel());
+        assert!(it.folder_overlay.is_empty() && !it.is_armed());
+        let mut it = Interaction::default();
+        it.on_press(Hit::FolderHeader { folder: "A/B".into() }, p0, PointerButton::Primary);
+        let out = it.on_release(p0 + egui::vec2(50.0, 0.0), &place);
+        let [VaultCmd::SetFolderWorld { folder, scale, .. }] = &writes(&out)[0].cmds[..] else {
+            panic!("{out:?}");
+        };
+        assert_eq!((folder.as_str(), *scale), ("A/B", 0.5));
     }
 
     #[test]

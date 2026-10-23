@@ -10,6 +10,7 @@ pub mod cards;
 pub mod describe;
 pub mod edges;
 pub mod edit;
+pub mod folders;
 pub mod frames;
 pub mod interact;
 pub mod notice;
@@ -37,8 +38,8 @@ use edges::EdgeGeom;
 use edit::{CardEditor, CompleteStage, LinkComplete};
 use frames::Frames;
 use interact::{
-    CanvasIntent, CardAt, EditCursor, EdgeAction, EdgeRef, Gesture, Interaction, Op, Place,
-    WriteKind, WriteRequest,
+    CanvasIntent, CardAt, EditCursor, EdgeAction, EdgeRef, FolderAt, Gesture, Interaction, Op,
+    Place, WriteKind, WriteRequest,
 };
 use notice::{Notice, NoticeAction};
 use pick::{CardPart, Drawn, Hit, Item};
@@ -47,7 +48,7 @@ use undo::{UndoEntry, UndoStack};
 
 /// Connection elements only (UI-SPEC accent).
 pub const LINK: Color32 = Color32::from_rgb(0x4a, 0x7f, 0xc1);
-/// Odd-depth folder frame fill (frames from 03-08) and the conflict strip.
+/// Odd-depth folder frame fill and the conflict strip.
 pub const FRAME_FILL: Color32 = Color32::from_rgb(0xf6, 0xf4, 0xee);
 /// The armed second click of a conflict action.
 pub const DESTRUCTIVE: Color32 = Color32::from_rgb(0xb4, 0x23, 0x18);
@@ -332,6 +333,17 @@ impl Space {
                         .get(rel)
                         .is_some_and(|n| !same_rect(placed_rect(memo, n), *r))
             });
+            // A folder origin clears the same way, once the snapshot's
+            // Folder.md holds it (or the folder is gone).
+            let live = self.interaction.dragged_folder().map(str::to_owned);
+            self.interaction.folder_overlay.retain(|rel, xy| {
+                live.as_deref() == Some(rel.as_str())
+                    || index.folders.get(rel).is_some_and(|f| {
+                        f.world_xy.is_none_or(|(x, y)| {
+                            (x - xy.0).abs() > 1e-6 || (y - xy.1).abs() > 1e-6
+                        })
+                    })
+            });
             self.frames = self.build_frames(index);
             let kept = match &self.selection {
                 Some(Selection::Card(rel)) => {
@@ -374,9 +386,18 @@ impl Space {
     }
 
     fn build_frames(&mut self, index: &VaultIndex) -> Frames {
-        self.overlaid = !self.interaction.overlay.is_empty();
+        self.overlaid = self.has_overlay();
         let (overlay, memo) = (&self.interaction.overlay, &self.memo);
-        Frames::build(index, &|n| drawn_rect(overlay, memo, n))
+        let folders = &self.interaction.folder_overlay;
+        Frames::build_with(
+            index,
+            &|n| drawn_rect(overlay, memo, n),
+            &|rel| folders.get(rel).copied(),
+        )
+    }
+
+    fn has_overlay(&self) -> bool {
+        !self.interaction.overlay.is_empty() || !self.interaction.folder_overlay.is_empty()
     }
 
     /// The pure per-frame step: follow the snapshot, resolve a pending
@@ -393,8 +414,9 @@ impl Space {
             self.items.clear();
             return;
         }
-        // A moving card can grow its folder's frame.
-        if self.overlaid || !self.interaction.overlay.is_empty() {
+        // A moving card can grow its folder's frame; a moving folder moves
+        // its whole subtree.
+        if self.overlaid || self.has_overlay() {
             self.frames = self.build_frames(&index);
         }
         if let Some((target, animate)) = self.pending.take()
@@ -430,7 +452,9 @@ impl Space {
         {
             self.open_editor(note, cursor);
         }
-        if self.fly.is_none() {
+        // Never during a fly, and not while a folder is dragged: its
+        // subtree must not become the focus it moves.
+        if self.fly.is_none() && self.interaction.dragged_folder().is_none() {
             self.camera.update_focus(&self.frames, canvas);
         }
         // The dragged card, else the selected one, is drawn last in its folder.
@@ -643,13 +667,35 @@ impl Space {
         for intent in intents {
             self.apply_intent(&index, intent);
         }
+        self.focus_out_of_dragged_folder();
+    }
+
+    /// A folder dragged by its header must not hold the camera focus (the
+    /// focus frame would move with it and nothing would appear to move):
+    /// the focus goes up to the folder's parent, with nothing redrawn.
+    fn focus_out_of_dragged_folder(&mut self) {
+        let Some(folder) = self.interaction.dragged_folder() else {
+            return;
+        };
+        let focus = &self.camera.focus;
+        let inside = focus == folder || focus.starts_with(&format!("{folder}/"));
+        if !inside {
+            return;
+        }
+        let parent = self
+            .frames
+            .get(folder)
+            .and_then(|f| f.parent.clone())
+            .unwrap_or_default();
+        let (f, g) = (self.frames.frame(focus), self.frames.frame(&parent));
+        self.camera.reparent(f, g, &parent);
     }
 
     fn apply_intent(&mut self, index: &VaultIndex, intent: CanvasIntent) {
         match intent {
             CanvasIntent::Write(request) => self.outbox.push(Sent::new(request)),
             CanvasIntent::Select(selection) => {
-                if let Some(Selection::Card(rel)) = &selection {
+                if let Some(Selection::Card(rel) | Selection::Folder(rel)) = &selection {
                     self.explorer_sync = Some(rel.clone());
                 }
                 self.selection = selection;
@@ -818,7 +864,9 @@ impl Space {
     /// One auto-pan step at `now` while a card or link drag sits in the
     /// edge band.
     fn auto_pan(&mut self, now: f64) -> bool {
-        let dragging = self.interaction.dragged().is_some() || self.interaction.link_drag().is_some();
+        let dragging = self.interaction.dragged().is_some()
+            || self.interaction.dragged_folder().is_some()
+            || self.interaction.link_drag().is_some();
         let pos = match (dragging, self.interaction.pointer()) {
             (true, Some(pos)) => pos,
             _ => {
@@ -989,8 +1037,14 @@ impl Space {
     /// last written rect.
     fn snap_back(&mut self, request: &WriteRequest) {
         for cmd in &request.cmds {
-            if let VaultCmd::SetLayout { rel, .. } = cmd {
-                self.interaction.overlay.remove(rel);
+            match cmd {
+                VaultCmd::SetLayout { rel, .. } => {
+                    self.interaction.overlay.remove(rel);
+                }
+                VaultCmd::SetFolderWorld { folder, .. } => {
+                    self.interaction.folder_overlay.remove(folder);
+                }
+                _ => {}
             }
         }
     }
@@ -998,6 +1052,11 @@ impl Space {
     fn clear_overlays(&mut self, entry: &UndoEntry) {
         for file in &entry.files {
             self.interaction.overlay.remove(&file.rel);
+            if frames::is_folder_note(&file.rel)
+                && let Some((folder, _)) = file.rel.rsplit_once('/')
+            {
+                self.interaction.folder_overlay.remove(folder);
+            }
         }
     }
 
@@ -1216,7 +1275,10 @@ impl Space {
             Some(egui::CursorIcon::ResizeNwSe)
         } else if self.interaction.link_drag().is_some() {
             Some(egui::CursorIcon::Crosshair)
-        } else if self.interaction.is_panning() || self.interaction.dragged().is_some() {
+        } else if self.interaction.is_panning()
+            || self.interaction.dragged().is_some()
+            || self.interaction.dragged_folder().is_some()
+        {
             Some(egui::CursorIcon::Grabbing)
         } else {
             match &hover {
@@ -1228,7 +1290,7 @@ impl Space {
                     part: CardPart::Port { .. },
                     ..
                 }) => Some(egui::CursorIcon::Crosshair),
-                Some(Hit::Card { .. }) => Some(egui::CursorIcon::Grab),
+                Some(Hit::Card { .. } | Hit::FolderHeader { .. }) => Some(egui::CursorIcon::Grab),
                 _ => None,
             }
         };
@@ -1247,6 +1309,9 @@ impl Space {
         // labels, the editor. The edges' slot is filled once the cards have
         // recorded this frame's rows.
         let painter = ui.painter_at(canvas);
+        if view.snapshot.is_some() {
+            self.paint_frames(&painter, hover.as_ref());
+        }
         let edge_slot = painter.add(egui::Shape::Noop);
         self.bodies.clear();
         self.rows.clear();
@@ -1364,6 +1429,30 @@ impl Space {
 }
 
 impl Space {
+    /// Every drawn folder frame, parents before children, under the edges
+    /// and cards. A selected or dragged folder is drawn heavier, a hovered
+    /// header lighter.
+    fn paint_frames(&self, painter: &egui::Painter, hover: Option<&Hit>) {
+        let dragged = self.interaction.dragged_folder();
+        for d in &self.items {
+            let Item::Frame { folder } = &d.item else {
+                continue;
+            };
+            let Some(frame) = self.frames.get(folder) else {
+                continue;
+            };
+            let selected = self.selection.as_ref() == Some(&Selection::Folder(folder.clone()));
+            let state = if selected || dragged == Some(folder.as_str()) {
+                folders::FrameState::Selected
+            } else if matches!(hover, Some(Hit::FolderHeader { folder: f }) if f == folder) {
+                folders::FrameState::HeaderHover
+            } else {
+                folders::FrameState::Idle
+            };
+            folders::paint_frame(painter, d, frame, state);
+        }
+    }
+
     /// The in-card editor of the edited card, when its body is on screen
     /// at a drawable size, with its conflict strip and `[[` autocomplete.
     fn show_editor(&mut self, ui: &mut egui::Ui, view: &VaultView, now: f64) {
@@ -1802,6 +1891,14 @@ impl Place for SpacePlace<'_> {
         })
     }
 
+    fn folder(&self, rel: &str) -> Option<FolderAt> {
+        Some(FolderAt {
+            parent: self.frames.get(rel)?.parent.clone()?,
+            origin: self.frames.origin_in_parent(rel)?,
+            level_scale: self.frames.level_scale(rel),
+        })
+    }
+
     fn local(&self, folder: &str, pos: egui::Pos2) -> DVec2 {
         let f = self.frames.frame(&self.camera.focus);
         self.camera.from_screen(f, self.frames.frame(folder), pos, self.canvas)
@@ -2083,6 +2180,175 @@ mod tests {
         let report = pump_until_report(space, host);
         assert_eq!(report.failure, None, "{report:?}");
         report
+    }
+
+    /// A root camera at `zoom` on `folder`'s frame: centred across, its
+    /// top (the header) 40 px below the canvas top.
+    fn root_on(space: &mut Space, view: &VaultView, folder: &str, zoom: f64) {
+        space.prepare(view, canvas(), 0.0);
+        let ff = space.frames.get(folder).unwrap();
+        let b = ff.bounds;
+        let (x, top) = ff.frame.to_root((b.x + b.w / 2.0, b.y));
+        space.camera = Camera {
+            focus: String::new(),
+            center: DVec2::new(x, top + (canvas().center().y as f64 - 40.0) / zoom),
+            zoom,
+        };
+        space.prepare(view, canvas(), 0.0);
+        assert_eq!(space.camera.focus, "", "the root keeps the focus");
+    }
+
+    /// The drawn header band of `folder`.
+    fn header_of(space: &Space, folder: &str) -> egui::Rect {
+        space
+            .items
+            .iter()
+            .find_map(|d| match &d.item {
+                Item::Header { folder: f } if f == folder => Some(d.rect),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{folder}'s header is not drawn"))
+    }
+
+    /// Where every card and frame of `folder`'s subtree is on screen now
+    /// (drawn or culled), by item.
+    fn subtree_rects(space: &Space, view: &VaultView, folder: &str) -> Vec<(Item, egui::Rect)> {
+        let prefix = format!("{folder}/");
+        let index = index_of(view);
+        let f = space.frames.frame(&space.camera.focus);
+        let mut out = Vec::new();
+        for ff in space.frames.by_rel.values() {
+            if ff.rel == folder || ff.rel.starts_with(&prefix) {
+                let r = space.frames.screen_rect(&space.camera, &ff.rel, canvas()).unwrap();
+                out.push((Item::Frame { folder: ff.rel.clone() }, r));
+            }
+        }
+        for note in index.notes.values() {
+            if note.rel.starts_with(&prefix) && !frames::is_folder_note(&note.rel) {
+                let local = drawn_rect(&space.interaction.overlay, &space.memo, note);
+                let g = space.frames.frame(&note.folder);
+                let r = frames::local_rect_on_screen(&space.camera, f, g, local, canvas()).unwrap();
+                out.push((Item::Card { rel: note.rel.clone() }, r));
+            }
+        }
+        out
+    }
+
+    /// Press on `folder`'s header, move by `by` in ten steps (no write),
+    /// and check the subtree moved exactly `by` on screen before release.
+    fn drag_header(space: &mut Space, view: &VaultView, folder: &str, by: egui::Vec2) {
+        let from = header_of(space, folder).center();
+        assert!(canvas().contains(from), "{from:?}");
+        let before = subtree_rects(space, view, folder);
+        assert!(before.len() >= 2, "{before:?}");
+        let press = Gesture::Press {
+            pos: from,
+            button: PointerButton::Primary,
+            time: 0.0,
+        };
+        space.apply_gesture(view, press, 0.0);
+        for step in 1..=10 {
+            let t = step as f64 * 0.016;
+            let pos = from + by * (step as f32 / 10.0);
+            space.apply_gesture(view, Gesture::Move { pos, time: t }, t);
+            assert!(space.outbox.is_empty(), "a write during the drag");
+        }
+        space.prepare(view, canvas(), 0.17);
+        let during = subtree_rects(space, view, folder);
+        assert_eq!(during.len(), before.len(), "{during:?}");
+        for ((item, was), (now_item, now)) in before.iter().zip(&during) {
+            assert_eq!(item, now_item);
+            assert_near(now.min, was.min + by, 1e-3);
+            assert_near(now.max, was.max + by, 1e-3);
+        }
+        space.apply_gesture(view, Gesture::Release { pos: from + by, time: 0.2 }, 0.2);
+        assert_eq!(space.outbox.len(), 1, "one write on release");
+    }
+
+    #[test]
+    fn moving_a_folder_region_writes_folder_md_end_to_end() {
+        let (root, host, view) = host_on_copy("space-move-folder");
+        let mut space = Space::default();
+        root_on(&mut space, &view, "A", 0.1);
+        let old = space.frames.frame("A");
+        assert!(!root.join("A/A.md").exists());
+        drag_header(&mut space, &view, "A", egui::vec2(200.0, 100.0));
+        let report = pump_ok(&mut space, &host);
+        assert_eq!(report.outcomes[0].files.len(), 1);
+        let text = read(&root.join("A/A.md"));
+        let layout = frontmatter::read_layout(&frontmatter::split(&text));
+        let (x, y) = (round1(old.x + 2000.0), round1(old.y + 1000.0));
+        assert_eq!(
+            (layout.world_x, layout.world_y, layout.world_scale),
+            (Some(x), Some(y), Some(1.0)),
+            "{text}"
+        );
+        assert!(layout.created.is_some(), "{text}");
+        assert_eq!(space.selection(), Some(&Selection::Folder("A".into())));
+        // The rebuilt frame sits at the written point; the overlay is gone.
+        let view = wait_snapshot(&host, |v| {
+            v.snapshot
+                .as_ref()
+                .is_some_and(|s| s.index.folders["A"].world_xy == Some((x, y)))
+        });
+        space.prepare(&view, canvas(), 1.0);
+        assert!(space.interaction.folder_overlay.is_empty());
+        let a = space.frames.frame("A");
+        assert_eq!((a.x, a.y, a.scale), (x, y, 1.0));
+
+        // Topic.md has world-x/world-y only: those change, world-scale is
+        // added, and every other byte stays.
+        let fixture_topic = read(&fixture_root().join("Topic/Topic.md"));
+        root_on(&mut space, &view, "Topic", 0.1);
+        drag_header(&mut space, &view, "Topic", egui::vec2(200.0, 100.0));
+        pump_ok(&mut space, &host);
+        let expected = fixture_topic
+            .replace("world-x: 12000", "world-x: 14000")
+            .replace("world-y: -6000\n", "world-y: -5000\nworld-scale: 1\n");
+        assert_ne!(expected, fixture_topic);
+        assert_eq!(read(&root.join("Topic/Topic.md")), expected);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dragging_the_focus_folder_moves_it_and_not_the_rest() {
+        let view = nested_view();
+        let mut space = Space::default();
+        space.prepare(&view, canvas(), 0.0);
+        // A/B over-fills the canvas, its header 40 px below the top.
+        let b = space.frames.get("A/B").unwrap().bounds;
+        let zoom = 1.2 * (canvas().width() as f64 / b.w).max(canvas().height() as f64 / b.h);
+        space.camera = Camera {
+            focus: "A/B".into(),
+            center: DVec2::new(b.x + b.w / 2.0, b.y + 260.0 / zoom),
+            zoom,
+        };
+        space.prepare(&view, canvas(), 0.0);
+        assert_eq!(space.camera.focus, "A/B");
+        let header = header_of(&space, "A/B").center();
+        let before = space.frames.screen_rect(&space.camera, "A/B", canvas()).unwrap();
+        let parent = space.frames.screen_rect(&space.camera, "A", canvas()).unwrap();
+        let press = Gesture::Press {
+            pos: header,
+            button: PointerButton::Primary,
+            time: 0.0,
+        };
+        space.apply_gesture(&view, press, 0.0);
+        let by = egui::vec2(50.0, 30.0);
+        space.apply_gesture(&view, Gesture::Move { pos: header + by, time: 0.1 }, 0.1);
+        space.prepare(&view, canvas(), 0.1);
+        // The focus went up to A without a visual change; A/B moved, A did not.
+        assert_eq!(space.camera.focus, "A");
+        let now = space.frames.screen_rect(&space.camera, "A/B", canvas()).unwrap();
+        assert_near(now.min, before.min + by, 1e-3);
+        let parent_now = space.frames.screen_rect(&space.camera, "A", canvas()).unwrap();
+        assert_near(parent_now.min, parent.min, 1e-3);
+        // Esc snaps it back with no write.
+        space.cancel();
+        space.prepare(&view, canvas(), 0.2);
+        assert!(space.outbox.is_empty() && space.interaction.folder_overlay.is_empty());
+        let back = space.frames.screen_rect(&space.camera, "A/B", canvas()).unwrap();
+        assert_near(back.min, before.min, 1e-3);
     }
 
     #[test]
@@ -3397,8 +3663,9 @@ mod tests {
         let beta_shape = rects.iter().find(|r| r.rect == beta).expect("Beta is painted");
         assert_eq!(beta_shape.stroke.width, 1.2);
         assert_eq!(beta_shape.stroke.color, crate::MUTED);
+        // Cards are SHEET; folder frames have their own ladder.
         for r in &rects {
-            if r.stroke.width > 0.0 && r.rect != selected[0].rect {
+            if r.fill == crate::SHEET && r.stroke.width > 0.0 && r.rect != selected[0].rect {
                 assert_eq!((r.stroke.width, r.stroke.color), (1.2, crate::MUTED), "{r:?}");
             }
         }

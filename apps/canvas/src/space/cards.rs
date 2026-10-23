@@ -19,7 +19,6 @@ use super::pick::{CARD_PAD, Drawn, Lod, TITLE_ROW};
 pub const BODY_PT: f32 = 14.0;
 pub const TITLE_PT: f32 = 20.0;
 pub const LABEL_PT: f32 = 12.0;
-#[cfg_attr(not(test), expect(dead_code, reason = "the breadcrumb and folder headers arrive in 03-08"))]
 pub const DISPLAY_PT: f32 = 26.0;
 /// Text quantized below this is not drawn.
 pub const TEXT_FLOOR_PT: f32 = 6.0;
@@ -550,8 +549,9 @@ mod tests {
         let shapes = Headless::new().frame(&mut space, &view, canvas(), 0.0, Vec::new());
         let body = quantize_pt(BODY_PT * 3.0).unwrap();
         let title = quantize_pt(TITLE_PT * 3.0).unwrap();
-        // Connection labels are quantized the same way.
+        // Connection labels and folder headers are quantized the same way.
         let label = quantize_pt(LABEL_PT * 3.0).unwrap();
+        let display = quantize_pt(DISPLAY_PT * 3.0).unwrap();
         let texts = texts(&shapes);
         assert!(!texts.is_empty());
         let mut saw_body = false;
@@ -559,8 +559,8 @@ mod tests {
             for section in &t.galley.job.sections {
                 let size = section.format.font_id.size;
                 assert!(
-                    size == body || size == title || size == label,
-                    "{size} not in {{{body}, {title}, {label}}}"
+                    [body, title, label, display].contains(&size),
+                    "{size} not in {{{body}, {title}, {label}, {display}}}"
                 );
             }
             if t.galley.text().starts_with("Alpha opens") {
