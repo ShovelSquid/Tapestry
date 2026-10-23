@@ -1631,6 +1631,8 @@ impl eframe::App for App {
 
         let top = egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         self.marks.keep_clear(top.response.rect);
+        // The research chip shows the worker's last status and counters.
+        self.space.set_research(self.research.ui());
         if self.destination.is_hosted() {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1706,6 +1708,16 @@ impl eframe::App for App {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             }
             self.marks.keep_clear(out.canvas);
+        }
+        // The chip's popover asked to pause or set the daily cap; the worker
+        // saves it to state.json and answers with its status and counters.
+        for intent in self.space.take_research_intents() {
+            match intent {
+                space::chip::ResearchIntent::Pause(paused) => self.research.pause(paused),
+                space::chip::ResearchIntent::SetCap(cap) => self.research.set_cap(cap),
+                // Show is the space's own fly.
+                space::chip::ResearchIntent::ShowLatest => {}
+            }
         }
         // On every destination: research batches, statuses and saved
         // bodies move without waiting, then the one pump of the frame (the

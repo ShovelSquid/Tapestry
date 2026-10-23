@@ -235,7 +235,7 @@ const MONTHS: [&str; 12] = [
 
 /// The card's found time in UTC ms: `YYYY-MM-DDTHH:MM:SS`, with or without
 /// a trailing `Z` and fractional seconds; `None` when unreadable.
-fn found_ms(found: &str) -> Option<i64> {
+pub fn found_ms(found: &str) -> Option<i64> {
     let found = found.trim();
     let found = found.strip_suffix('Z').unwrap_or(found);
     let found = match found.split_once('.') {

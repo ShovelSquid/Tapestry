@@ -17,6 +17,7 @@ use tapestry_research::{Clock, Provider, Research, ResearchConfig, ResearchIn, R
 use tapestry_source_meta as source_meta;
 use tapestry_vault::{VaultCmd, VaultIndex};
 
+use crate::space::chip::ResearchUi;
 use crate::vault_host::VaultView;
 
 /// Source-card writes research asked for, prompted by one note.
@@ -256,37 +257,42 @@ impl ResearchHost {
         batches
     }
 
-    #[allow(dead_code)] // the research chip and popover (04-06)
     pub fn status(&self) -> Option<&ResearchStatus> {
         self.status.as_ref()
     }
 
     /// Searches made today and the daily cap.
-    #[allow(dead_code)] // the research chip and popover (04-06)
     pub fn counters(&self) -> (u32, u32) {
         self.counters
     }
 
     /// A worker is running for the open vault.
-    #[allow(dead_code)] // the research chip and popover (04-06)
     pub fn running(&self) -> bool {
         self.research.is_some()
     }
 
-    #[allow(dead_code)] // the research chip and popover (04-06)
     pub fn pause(&self, paused: bool) {
         self.send(ResearchIn::Pause(paused));
     }
 
-    #[allow(dead_code)] // the research chip and popover (04-06)
     pub fn set_cap(&self, cap: u32) {
         self.send(ResearchIn::SetDailyCap(cap));
     }
 
     /// Tavily is asked (the user set a Tavily key), for the disclosure.
-    #[allow(dead_code)] // the research chip and popover (04-06)
     pub fn tavily(&self) -> bool {
         self.tavily
+    }
+
+    /// What the research chip and popover show this frame.
+    pub fn ui(&self) -> ResearchUi {
+        let (today, cap) = self.counters();
+        ResearchUi {
+            status: self.status().cloned(),
+            today,
+            cap,
+            tavily: self.tavily(),
+        }
     }
 
     /// Sends to the worker, if one runs; a stopped worker is ignored.

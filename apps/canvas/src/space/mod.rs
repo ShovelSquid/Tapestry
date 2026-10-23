@@ -7,6 +7,7 @@
 
 pub mod camera;
 pub mod cards;
+pub mod chip;
 pub mod describe;
 pub mod edges;
 pub mod edit;
@@ -36,6 +37,7 @@ use crate::research_host::ResearchBatch;
 use crate::shell::{NavigationKind, NavigationTarget, workspace_overlay_rects};
 use crate::vault_host::{VaultStatus, VaultView, WriteFailureKind, WriteReport};
 use camera::{Camera, Fly, WHEEL_ZOOM_RATE};
+use chip::{ResearchIntent, ResearchUi};
 use edges::EdgeGeom;
 use edit::{CardEditor, CompleteStage, LinkComplete};
 use frames::Frames;
@@ -240,6 +242,21 @@ pub struct Space {
     close_menu: bool,
     /// An Open link to hand the app, until `show` returns it.
     open_url: Option<String>,
+    /// What the research chip shows, set by the app each frame.
+    research_ui: ResearchUi,
+    /// The research popover is open.
+    popover_open: bool,
+    /// Last frame's chip, popover and daily-cap field rects.
+    chip_at: Option<egui::Rect>,
+    popover_rect: Option<egui::Rect>,
+    cap_field: Option<egui::Rect>,
+    /// The cap being dragged or typed in the popover.
+    cap_draft: Option<u32>,
+    /// A cap and a pause sent to the worker, shown until it answers.
+    cap_sent: Option<u32>,
+    pause_sent: Option<bool>,
+    /// Pause and cap requests for the app to forward, in order.
+    intents: Vec<ResearchIntent>,
 }
 
 impl Default for Space {
@@ -284,6 +301,15 @@ impl Default for Space {
             menu_card: None,
             close_menu: false,
             open_url: None,
+            research_ui: ResearchUi::default(),
+            popover_open: false,
+            chip_at: None,
+            popover_rect: None,
+            cap_field: None,
+            cap_draft: None,
+            cap_sent: None,
+            pause_sent: None,
+            intents: Vec::new(),
         }
     }
 }
@@ -373,6 +399,13 @@ impl Space {
             self.menu_edge = None;
             self.menu_open = false;
             self.saved.clear();
+            self.popover_open = false;
+            self.popover_rect = None;
+            self.cap_field = None;
+            self.cap_draft = None;
+            self.cap_sent = None;
+            self.pause_sent = None;
+            self.intents.clear();
             self.root = Some(snapshot.root.clone());
             self.index = None;
         }
@@ -607,7 +640,13 @@ impl Space {
     pub fn cancel(&mut self) {
         // Esc precedence (UI-SPEC): the `[[` popup or description field
         // (the typed text stays), a live move or resize, then edit mode
-        // (the save is flushed), then the selection.
+        // (the save is flushed), then the selection. The research popover
+        // closes first, like the other chrome at that level.
+        if self.popover_open {
+            self.popover_open = false;
+            self.cap_draft = None;
+            return;
+        }
         if self.complete.take().is_some() {
             if let Some(editor) = &mut self.editor {
                 editor.refocus();
@@ -826,7 +865,6 @@ impl Space {
 
     /// Keep, Dismiss or Open link on the source card `rel`: the one entry
     /// point of the footer, the card menu and the palette.
-    #[allow(dead_code)] // the Cmd-K palette's Keep, Dismiss and Open source link (04-06)
     pub fn source_action(&mut self, view: &VaultView, rel: &str, action: SourceAction) {
         let Some(index) = self.sync(view) else {
             return;
@@ -1482,9 +1520,153 @@ impl Space {
     }
 
     /// The count and time of the last research batch that created cards.
-    #[allow(dead_code)] // the research chip's Found label (04-06)
+    #[cfg(test)]
     pub fn research_found(&self) -> Option<(usize, f64)> {
         self.found
+    }
+
+    /// What the research chip and popover show: the worker's last status
+    /// and counters, in arrival order. A pause or cap sent from the popover
+    /// shows until the worker's answer matches it.
+    pub fn set_research(&mut self, ui: ResearchUi) {
+        if let (Some(sent), Some(status)) = (self.pause_sent, &ui.status)
+            && (*status == tapestry_research::ResearchStatus::Paused) == sent
+        {
+            self.pause_sent = None;
+        }
+        if self.cap_sent == Some(ui.cap) {
+            self.cap_sent = None;
+        }
+        self.research_ui = ui;
+    }
+
+    /// The pause and cap requests made since the last call, for the app to
+    /// send to the research worker.
+    pub fn take_research_intents(&mut self) -> Vec<ResearchIntent> {
+        std::mem::take(&mut self.intents)
+    }
+
+    /// Cmd-K Research settings…: opens the popover (while the chip shows).
+    pub fn open_research_popover(&mut self) {
+        self.popover_open = true;
+    }
+
+    /// The selected source card, for the palette: its rel, look, and
+    /// whether it has an http(s) link to open.
+    pub fn selected_source(&self) -> Option<(String, CardLook, bool)> {
+        let Some(Selection::Card(rel)) = &self.selection else {
+            return None;
+        };
+        let look = self.look_of(rel);
+        if !look.is_source() || self.source_overlay.get(rel) == Some(&SourceOverlay::Dismissed) {
+            return None;
+        }
+        let openable = self.sources.get(rel).and_then(sources::openable_url).is_some();
+        Some((rel.clone(), look, openable))
+    }
+
+    /// The suggested source cards of the snapshot (a dismiss on its way
+    /// excluded), with their found times.
+    fn suggested_sources(&self) -> Vec<(&str, Option<i64>)> {
+        let Some(index) = &self.index else {
+            return Vec::new();
+        };
+        self.sources
+            .iter()
+            .filter(|(rel, _)| {
+                index.notes.contains_key(*rel)
+                    && self.look_of(rel) == CardLook::Suggested
+                    && self.source_overlay.get(*rel) != Some(&SourceOverlay::Dismissed)
+            })
+            .map(|(rel, meta)| (rel.as_str(), sources::found_ms(&meta.found)))
+            .collect()
+    }
+
+    /// Show: flies to the suggested card found last, and selects it.
+    fn show_latest(&mut self, view: &VaultView) {
+        let latest = self
+            .suggested_sources()
+            .into_iter()
+            .max_by_key(|(rel, found)| (*found, *rel))
+            .map(|(rel, _)| rel.to_owned());
+        if let Some(rel) = latest {
+            self.navigate(view, NavigationTarget::new(NavigationKind::Note, &rel));
+        }
+    }
+
+    /// The research chip and, while open, its popover. A press outside
+    /// both closes the popover; a press on them never reaches the canvas
+    /// (their own foreground layer) and leaves the in-card editor its
+    /// keyboard unless it lands in the cap field.
+    fn show_research(&mut self, ui: &egui::Ui, view: &VaultView, canvas: egui::Rect, face: &(chip::Dot, String, Color32), counter: &str) {
+        let buttons: Vec<(egui::Pos2, bool)> = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::PointerButton { pos, pressed, .. } => Some((*pos, *pressed)),
+                    _ => None,
+                })
+                .collect()
+        });
+        let presses: Vec<egui::Pos2> = buttons.iter().filter(|(_, down)| *down).map(|(p, _)| *p).collect();
+        let chip_rect = chip::chip_rect(canvas, chip::chip_width(ui.painter(), &face.1, counter));
+        let popover = self.popover_rect.filter(|_| self.popover_open);
+        let field = self.cap_field.filter(|_| self.popover_open);
+        let in_chrome = |p: &egui::Pos2| chip_rect.contains(*p) || popover.is_some_and(|r| r.contains(*p));
+        if self.popover_open && presses.iter().any(|p| !in_chrome(p)) {
+            self.popover_open = false;
+            self.cap_draft = None;
+        }
+        // egui gives up the editor's focus on a press or click elsewhere; one
+        // on the chip or popover gives it straight back.
+        if buttons.iter().any(|(p, _)| in_chrome(p) && field.is_none_or(|f| !f.contains(*p)))
+            && let Some(editor) = &mut self.editor
+        {
+            editor.refocus();
+        }
+        let (rect, clicked) = chip::show_chip(ui, canvas, face, counter, self.popover_open);
+        self.chip_at = Some(rect);
+        if clicked {
+            self.popover_open = !self.popover_open;
+            self.cap_draft = None;
+        }
+        if !self.popover_open {
+            self.popover_rect = None;
+            self.cap_field = None;
+            return;
+        }
+        let Some(status) = self.research_ui.status.clone() else {
+            return;
+        };
+        let model = chip::PopoverModel {
+            status: &status,
+            today: self.research_ui.today,
+            cap: self.cap_sent.unwrap_or(self.research_ui.cap),
+            paused: self
+                .pause_sent
+                .unwrap_or(status == tapestry_research::ResearchStatus::Paused),
+            waiting: self.suggested_sources().len(),
+            tavily: self.research_ui.tavily,
+        };
+        let out = chip::show_popover(ui.ctx(), rect, &model, &mut self.cap_draft);
+        self.popover_rect = Some(out.rect);
+        self.cap_field = Some(out.field);
+        for intent in out.intents {
+            match intent {
+                ResearchIntent::ShowLatest => {
+                    self.show_latest(view);
+                    self.popover_open = false;
+                }
+                ResearchIntent::Pause(paused) => {
+                    self.pause_sent = Some(paused);
+                    self.intents.push(intent);
+                }
+                ResearchIntent::SetCap(cap) => {
+                    self.cap_sent = Some(cap);
+                    self.intents.push(intent);
+                }
+            }
+        }
     }
 
     /// Queues the source cards research found for the one vault writer.
@@ -1904,11 +2086,33 @@ impl Space {
             paint_empty_state(&painter, canvas);
         }
 
+        // The research chip, once the vault has a snapshot and the worker
+        // has reported (never while loading, with no vault, or research off).
+        let chip = match (&view.snapshot, &self.research_ui.status) {
+            (Some(_), Some(status)) => {
+                let face = chip::chip_face(status, self.found, now);
+                let counter = chip::counter(self.research_ui.today, self.research_ui.cap);
+                let width = chip::chip_width(&painter, &face.1, &counter);
+                Some((face, counter, width))
+            }
+            _ => None,
+        };
+        if chip.is_none() {
+            self.popover_open = false;
+            self.chip_at = None;
+            self.popover_rect = None;
+            self.cap_field = None;
+            self.cap_draft = None;
+        }
+
         // The breadcrumb takes the Phase 2 title slot, below the
         // partial-error line when that shows; a click flies to its folder.
+        // While the chip shows it stops 16 short of it.
         if let Some(snapshot) = &view.snapshot {
             let partial = matches!(view.status, VaultStatus::Error(_));
             if let (_, Some(slot)) = workspace_overlay_rects(canvas, partial, true) {
+                let room = chip.as_ref().map_or(0.0, |(_, _, w)| w + chip::CRUMB_CLEARANCE);
+                let slot = egui::Rect::from_min_size(slot.min, egui::vec2((slot.width() - room).max(0.0), slot.height()));
                 let vault = snapshot.root.file_name().map_or_else(
                     || snapshot.root.display().to_string(),
                     |name| name.to_string_lossy().into_owned(),
@@ -1923,6 +2127,9 @@ impl Space {
                     ui.ctx().request_repaint();
                 }
             }
+        }
+        if let Some((face, counter, _)) = &chip {
+            self.show_research(ui, view, canvas, face, counter);
         }
 
         // The notice, over the canvas; its Undo button undoes.
@@ -6327,5 +6534,206 @@ mod tests {
         let texts = texts_in(&shapes, card);
         assert!(!texts.iter().any(|(t, _)| t == "Open link"), "{texts:?}");
         assert!(space.footers[rel].buttons.is_empty());
+    }
+
+    // ---- 04-06: the research chip and its popover ----
+
+    /// The chip's SHEET pill in `shapes`: 28 tall, radius 14.
+    fn chip_of(shapes: &[egui::epaint::Shape]) -> Option<egui::Rect> {
+        rects(shapes)
+            .into_iter()
+            .find(|r| {
+                r.fill == crate::SHEET
+                    && (r.rect.height() - chip::CHIP_H).abs() < 0.01
+                    && r.corner_radius == egui::CornerRadius::same(14)
+            })
+            .map(|r| r.rect)
+    }
+
+    /// The texts painted inside the chip.
+    fn chip_texts(shapes: &[egui::epaint::Shape]) -> Vec<(String, Color32)> {
+        chip_of(shapes).map_or_else(Vec::new, |chip| texts_in(shapes, chip))
+    }
+
+    /// The centre of the painted text `label`.
+    fn text_center(shapes: &[egui::epaint::Shape], label: &str) -> egui::Pos2 {
+        text_shapes(shapes)
+            .into_iter()
+            .find(|(t, _)| t.galley.text() == label)
+            .map(|(_, r)| r.center())
+            .unwrap_or_else(|| panic!("no text {label:?}"))
+    }
+
+    fn idle_ui() -> ResearchUi {
+        ResearchUi {
+            status: Some(tapestry_research::ResearchStatus::Idle),
+            ..ResearchUi::default()
+        }
+    }
+
+    /// One frame as the app runs it: research synced and polled (batches
+    /// queued), the chip set from it, then the space drawn.
+    fn research_frame(
+        h: &mut Headless,
+        space: &mut Space,
+        view: &VaultView,
+        research: &mut crate::research_host::ResearchHost,
+        now: f64,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::Shape> {
+        research.sync(view);
+        for batch in research.poll() {
+            space.queue_research(view, batch, now);
+        }
+        space.set_research(research.ui());
+        h.frame(space, view, canvas(), now, events)
+    }
+
+    /// The app's forwarding of the popover's requests.
+    fn forward(research: &crate::research_host::ResearchHost, intents: Vec<ResearchIntent>) {
+        for intent in intents {
+            match intent {
+                ResearchIntent::Pause(p) => research.pause(p),
+                ResearchIntent::SetCap(n) => research.set_cap(n),
+                ResearchIntent::ShowLatest => {}
+            }
+        }
+    }
+
+    /// Polls `research` until `want` holds for its status (5 s deadline).
+    fn poll_until(
+        research: &mut crate::research_host::ResearchHost,
+        view: &VaultView,
+        want: impl Fn(&crate::research_host::ResearchHost) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            research.sync(view);
+            let _ = research.poll();
+            if want(research) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "research never reached the state: {:?}", research.ui());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn chip_is_hidden_until_research_reports() {
+        let view = test_support::research_view();
+        let mut space = sources_at(&view, 1.0);
+        let mut h = Headless::new();
+        h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        let shapes = h.frame(&mut space, &view, canvas(), 0.02, Vec::new());
+        assert_eq!(chip_of(&shapes), None, "no status, no chip");
+        assert!(!text_shapes(&shapes).iter().any(|(t, _)| t.galley.text() == "Research idle"));
+
+        space.set_research(idle_ui());
+        h.frame(&mut space, &view, canvas(), 0.04, Vec::new());
+        let shapes = h.frame(&mut space, &view, canvas(), 0.06, Vec::new());
+        let chip = chip_of(&shapes).expect("the chip");
+        assert_near(chip.right_top(), canvas().right_top() + egui::vec2(-16.0, 16.0), 0.01);
+        assert_eq!(chip.height(), 28.0);
+        let pill = rects(&shapes).into_iter().find(|r| r.rect == chip).unwrap();
+        assert_eq!(pill.stroke, egui::Stroke::new(1.0, crate::RULE_LINE), "the idle outline");
+        let texts = chip_texts(&shapes);
+        assert!(texts.contains(&("Research idle".into(), crate::MUTED)), "{texts:?}");
+        assert!(texts.contains(&("0/30".into(), crate::FAINT)), "{texts:?}");
+        // The idle ring: a 1.2 MUTED circle inside the chip's left padding.
+        let ring = shapes.iter().any(|s| match s {
+            egui::epaint::Shape::Circle(c) => {
+                c.fill == Color32::TRANSPARENT
+                    && c.stroke == egui::Stroke::new(1.2, crate::MUTED)
+                    && (c.center.x - (chip.left() + 12.0)).abs() < 0.01
+                    && (c.center.y - chip.center().y).abs() < 0.01
+            }
+            _ => false,
+        });
+        assert!(ring, "the hollow ring");
+
+        // Hidden while the vault loads, whatever research says.
+        let loading = VaultView { status: VaultStatus::Loading, snapshot: None };
+        let mut space = Space::default();
+        space.set_research(idle_ui());
+        let mut h = Headless::new();
+        h.frame(&mut space, &loading, canvas(), 0.0, Vec::new());
+        let shapes = h.frame(&mut space, &loading, canvas(), 0.02, Vec::new());
+        assert_eq!(chip_of(&shapes), None);
+    }
+
+    #[test]
+    fn pause_from_the_chip_reaches_the_worker_and_back() {
+        use crate::research_host::test_support::{RouteHttp, fake_host, keyless};
+        use tapestry_research::{FakeClock, ResearchStatus};
+
+        let (root, _host, view) = research_host("chip-pause");
+        let clock = Arc::new(FakeClock::new(RESEARCH_T0, 0));
+        let mut research = fake_host(clock.clone(), RouteHttp::good(), keyless);
+        poll_until(&mut research, &view, |r| r.status().is_some());
+        let mut space = sources_at(&view, 1.0);
+        // Writing in the user's note, with it selected.
+        space.selection = Some(Selection::Card(OWN.into()));
+        let index = index_of(&view);
+        space.request_edit(&index, OWN, EditCursor::End);
+        assert_eq!(space.editing(), Some(OWN));
+        let mut h = Headless::new();
+        research_frame(&mut h, &mut space, &view, &mut research, 0.0, Vec::new());
+        let shapes = research_frame(&mut h, &mut space, &view, &mut research, 0.02, Vec::new());
+        assert!(chip_texts(&shapes).iter().any(|(t, _)| t == "Research idle"), "{:?}", chip_texts(&shapes));
+        assert!(h.ctx.memory(|m| m.has_focus(edit::editor_id(OWN))), "the editor has the keys");
+
+        // A click on the chip opens the popover; the canvas sees nothing.
+        let at = chip_of(&shapes).unwrap().center();
+        research_frame(&mut h, &mut space, &view, &mut research, 0.04, click_at(at, true));
+        research_frame(&mut h, &mut space, &view, &mut research, 0.06, click_at(at, false));
+        assert!(space.popover_open);
+        let shapes = research_frame(&mut h, &mut space, &view, &mut research, 0.08, Vec::new());
+        let still = |space: &Space| {
+            assert_eq!(space.editing(), Some(OWN), "edit mode stays");
+            assert_eq!(space.selection(), Some(&Selection::Card(OWN.into())), "the selection stays");
+            assert!(space.outbox.is_empty(), "the canvas saw no click");
+        };
+        still(&space);
+        let pill = rects(&shapes).into_iter().find(|r| Some(r.rect) == chip_of(&shapes)).unwrap();
+        assert_eq!(pill.stroke, egui::Stroke::new(1.6, crate::INK), "the open outline");
+        research_frame(&mut h, &mut space, &view, &mut research, 0.10, Vec::new());
+        assert!(h.ctx.memory(|m| m.has_focus(edit::editor_id(OWN))), "opening never takes the editor's keys");
+
+        // Pause research: exactly one Pause(true).
+        let pause = text_center(&shapes, chip::COPY_PAUSE);
+        research_frame(&mut h, &mut space, &view, &mut research, 0.12, click_at(pause, true));
+        research_frame(&mut h, &mut space, &view, &mut research, 0.14, click_at(pause, false));
+        assert_eq!(space.take_research_intents(), vec![ResearchIntent::Pause(true)]);
+        still(&space);
+        research_frame(&mut h, &mut space, &view, &mut research, 0.16, Vec::new());
+        assert!(space.take_research_intents().is_empty(), "one per change");
+        research.pause(true);
+        poll_until(&mut research, &view, |r| r.status() == Some(&ResearchStatus::Paused));
+        let shapes = research_frame(&mut h, &mut space, &view, &mut research, 0.18, Vec::new());
+        let chip = chip_of(&shapes).unwrap();
+        assert!(chip_texts(&shapes).contains(&("Paused".into(), crate::MUTED)), "{:?}", chip_texts(&shapes));
+        let bars: Vec<egui::Rect> = rects(&shapes)
+            .into_iter()
+            .filter(|r| r.fill == crate::MUTED && chip.contains_rect(r.rect))
+            .map(|r| r.rect)
+            .collect();
+        assert_eq!(bars.len(), 2, "the pause bars: {bars:?}");
+        assert!(bars.iter().all(|b| b.size() == egui::vec2(2.0, 8.0)));
+        assert!((bars[1].left() - bars[0].right() - 2.0).abs() < 0.01, "2 apart");
+        still(&space);
+        assert!(tapestry_research::state::State::load(&root).paused, "state.json holds the pause");
+
+        // A new worker over the same vault starts paused.
+        drop(research);
+        let mut again = fake_host(clock.clone(), RouteHttp::good(), keyless);
+        poll_until(&mut again, &view, |r| r.status().is_some());
+        assert_eq!(again.status(), Some(&ResearchStatus::Paused));
+        let mut fresh = sources_at(&view, 1.0);
+        let mut h = Headless::new();
+        research_frame(&mut h, &mut fresh, &view, &mut again, 0.0, Vec::new());
+        let shapes = research_frame(&mut h, &mut fresh, &view, &mut again, 0.02, Vec::new());
+        assert!(chip_texts(&shapes).iter().any(|(t, _)| t == "Paused"));
+        drop(again);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
