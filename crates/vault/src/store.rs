@@ -997,8 +997,8 @@ impl Store {
     /// id (or keeps the one its block has) and `prompted-by` records it as
     /// `"{prompting_rel}#^{id}"`. Both new texts are computed and verified
     /// before either is written; the outcome reports every file written
-    /// (prompting note first, then the card) so whole-file undo reverses the
-    /// keep. A note that is not a source card is only journaled.
+    /// (the card first, then the prompting note) so whole-file undo reverses
+    /// the keep. A note that is not a source card is only journaled.
     fn card_kept(
         &mut self,
         rel: String,
@@ -1049,33 +1049,42 @@ impl Store {
             }
         };
 
+        // The card (research's own file) is written first and the user's
+        // prompting note last, so a failure part way never leaves a stray
+        // `^id` in the user's note: a failed note write rolls the card back,
+        // and if even that fails only the card is off.
         let mut outcome = Outcome {
             id,
             ..Default::default()
         };
-        if let Some((prompting_rel, prompting_path, before, after)) = &prompting {
+        if let Some((prompting_rel, _, before, _)) = &prompting {
             self.estimate_before_rewrite(prompting_rel, before)?;
-            self.write_atomic(prompting_rel, prompting_path, after.as_bytes())?;
+        }
+        if let Some(card_new) = &card_new {
+            self.estimate_before_rewrite(&rel, &text)?;
+            self.write_atomic(&rel, &path, card_new.as_bytes())?;
+            outcome.written.push(rel.clone());
+            outcome
+                .files
+                .push(FileChange::new(&rel, Some(&text), Some(card_new)));
+        }
+        if let Some((prompting_rel, prompting_path, before, after)) = &prompting {
+            if let Err(error) = self.write_atomic(prompting_rel, prompting_path, after.as_bytes()) {
+                if card_new.is_some()
+                    && let Err(rollback) = self.write_atomic(&rel, &path, text.as_bytes())
+                {
+                    // The keep is left half done on the card only; the error
+                    // names both failures.
+                    return Err(WriteError::Io(std::io::Error::other(format!(
+                        "{error}; and putting {rel} back failed: {rollback}"
+                    ))));
+                }
+                return Err(error);
+            }
             outcome.written.push(prompting_rel.clone());
             outcome
                 .files
                 .push(FileChange::new(prompting_rel, Some(before), Some(after)));
-        }
-        if let Some(card_new) = card_new {
-            let written = self
-                .estimate_before_rewrite(&rel, &text)
-                .and_then(|()| self.write_atomic(&rel, &path, card_new.as_bytes()));
-            if let Err(error) = written {
-                // A failed keep leaves no stray `^id` behind.
-                if let Some((prompting_rel, prompting_path, before, _)) = &prompting {
-                    let _ = self.write_atomic(prompting_rel, prompting_path, before.as_bytes());
-                }
-                return Err(error);
-            }
-            outcome.written.push(rel.clone());
-            outcome
-                .files
-                .push(FileChange::new(&rel, Some(&text), Some(&card_new)));
         }
         let now = (self.clock)();
         let journaled = self.append_event(now, Event::CardKept { path: rel });

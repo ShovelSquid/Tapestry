@@ -1060,11 +1060,11 @@ fn card_kept_inserts_an_anchor_and_records_it() {
     assert_eq!(
         out.files,
         vec![
-            change("Blocks.md", Some(&blocks), Some(&blocks_after)),
             change("Card.md", Some(&card), Some(&card_after)),
+            change("Blocks.md", Some(&blocks), Some(&blocks_after)),
         ]
     );
-    assert_eq!(out.written, vec!["Blocks.md".to_owned(), "Card.md".to_owned()]);
+    assert_eq!(out.written, vec!["Card.md".to_owned(), "Blocks.md".to_owned()]);
     let kept: Vec<Event> = events(&root)
         .into_iter()
         .filter(|e| matches!(e, Event::CardKept { .. }))
@@ -1075,6 +1075,36 @@ fn card_kept_inserts_an_anchor_and_records_it() {
     store.apply(undo_of(&out.files)).unwrap();
     assert_eq!(read(&root, "Blocks.md"), blocks);
     assert_eq!(read(&root, "Card.md"), card);
+}
+
+/// WR-03: the card is written before the user's prompting note, and a
+/// failed note write puts the card back, so no stray `^id` is left in the
+/// user's note and nothing is half kept.
+#[cfg(unix)]
+#[test]
+fn card_kept_failing_on_the_prompting_note_leaves_both_files_as_they_were() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = common::temp_vault("store-card-kept-rollback");
+    fs::create_dir_all(root.join("Sub")).unwrap();
+    let notes = "A paragraph about graphs.\n";
+    fs::write(root.join("Sub/Notes.md"), notes).unwrap();
+    let card = source_card("Sub/Notes.md");
+    fs::write(root.join("Card.md"), &card).unwrap();
+    let mut store = with_scripted(&root, &["k1"]);
+    fs::set_permissions(root.join("Sub"), fs::Permissions::from_mode(0o555)).unwrap();
+    let result = store.apply(VaultCmd::CardKept {
+        rel: "Card.md".into(),
+        base_hash: Some(hash(&card)),
+        anchor: Some(KeptAnchor {
+            prompting_rel: "Sub/Notes.md".into(),
+            line: 0,
+            base_hash: Some(hash(notes)),
+        }),
+    });
+    fs::set_permissions(root.join("Sub"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(read(&root, "Sub/Notes.md"), notes, "no stray ^id");
+    assert_eq!(read(&root, "Card.md"), card, "the card is put back");
 }
 
 #[test]
