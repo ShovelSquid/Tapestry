@@ -97,3 +97,24 @@ pub fn utc_iso(ms: i64) -> String {
     let secs = ms.div_euclid(1000).rem_euclid(86_400);
     format!("{}T{:02}:{:02}:{:02}Z", utc_day(ms), secs / 3600, secs / 60 % 60, secs % 60)
 }
+
+/// Days since the Unix epoch of a civil UTC date (inverse of [`utc_day`]).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Midnight UTC on the first day of the month after `ms` (Tavily's free
+/// credits renew monthly).
+pub fn next_month_start_ms(ms: i64) -> i64 {
+    let day = utc_day(ms);
+    let y: i64 = day[..4].parse().unwrap_or(1970);
+    let m: i64 = day[5..7].parse().unwrap_or(1);
+    let (y, m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    days_from_civil(y, m, 1) * 86_400_000
+}

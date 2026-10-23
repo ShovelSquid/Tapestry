@@ -5,6 +5,7 @@
 
 pub mod cache;
 pub mod clock;
+pub mod dismissed;
 mod hit;
 pub mod http;
 pub mod pace;
@@ -13,6 +14,7 @@ mod provider;
 pub mod providers;
 mod query;
 pub mod state;
+mod worker;
 
 pub use cache::Cache;
 pub use clock::{Clock, FakeClock, SystemClock};
@@ -28,3 +30,4 @@ pub use providers::tavily::tavily;
 pub use providers::wikipedia::wikipedia;
 pub use place::{CARDS_PER_TRIGGER, plan_sources};
 pub use query::{Deriver, Query, QueryConfig, keywords};
+pub use worker::{Research, ResearchConfig, ResearchIn, ResearchOut, ResearchStatus, start};
