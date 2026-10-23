@@ -227,6 +227,9 @@ struct App {
     chords: shell_input::ShellChords,
     /// The graph destination: cards on a pannable, zoomable canvas.
     space: space::Space,
+    /// Silent research for the open vault: saved bodies in, source cards
+    /// out through `space`'s outbox.
+    research: research_host::ResearchHost,
     /// `TAPESTRY_GOTO=<folder-or-note>`: applied once, with no animation,
     /// when the first snapshot arrives.
     goto: Option<String>,
@@ -330,6 +333,13 @@ impl App {
                 cc.egui_ctx.clone(),
             ),
         };
+        let embedder = embed::Embedder::new();
+        let env = |k: &str| std::env::var(k).ok();
+        let research = research_host::for_app(&cc.egui_ctx, Arc::new(embedder.clone()), &env);
+        if research_host::research_enabled(&env) {
+            // Research compares notes by meaning once the model is ready.
+            embedder.start(&cc.egui_ctx);
+        }
         Self {
             timeline: Timeline::new(rules),
             // `TAPESTRY_FILL=files` (or canvas, rules…) opens with that pane's
@@ -348,6 +358,7 @@ impl App {
             palette: shell::PaletteState::default(),
             chords: shell_input::ShellChords::default(),
             space: space::Space::default(),
+            research,
             goto: std::env::var("TAPESTRY_GOTO").ok(),
             notebook: notes::Notes::new(&world),
             highlights: highlight::Highlights::new(&cc.egui_ctx),
@@ -364,7 +375,7 @@ impl App {
             clock: 0.0,
             painting: None,
             holding: None,
-            embedder: embed::Embedder::new(),
+            embedder,
             // `TAPESTRY_VIEW=yaw,pitch` (radians) opens with the canvas turned.
             view: std::env::var("TAPESTRY_VIEW")
                 .ok()
@@ -1686,14 +1697,24 @@ impl eframe::App for App {
             }
             // Marks don't follow pan and zoom, so they never start over the canvas.
             let out = self.space.show(ui, &view);
-            // The space only queues writes; the worker's Store makes them.
-            self.space.pump(&self.vault_host);
             // A clicked card selects its explorer row; the camera stays put.
             if let Some(rel) = out.select_in_explorer {
                 self.explorer.selected = Some(rel);
             }
             self.marks.keep_clear(out.canvas);
         }
+        // On every destination: research batches, statuses and saved
+        // bodies move without waiting, then the one pump of the frame (the
+        // space only queues writes; the worker's Store makes them).
+        let view = self.vault_host.view();
+        self.research.sync(&view);
+        for batch in self.research.poll() {
+            self.space.queue_research(&view, batch, now);
+        }
+        for (rel, body) in self.space.take_saved() {
+            self.research.edited(rel, body);
+        }
+        self.space.pump(&self.vault_host);
         let explorer_shows = !self.destination.is_hosted();
         self.take_ide_handoffs();
 

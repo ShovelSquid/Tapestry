@@ -31,6 +31,8 @@ enum Status {
     Failed(String),
 }
 
+/// One shared status: clones see the same model as it gets ready.
+#[derive(Clone)]
 pub struct Embedder {
     status: Arc<Mutex<Status>>,
 }
@@ -106,6 +108,31 @@ impl Embedder {
         };
         Some(project(&model.encode_single(text)))
     }
+
+    /// A text's vector as the model gives it: its own 256 numbers, not the
+    /// swarm's projection. `None` until the model is ready.
+    pub fn raw(&self, text: &str) -> Option<Vec<f32>> {
+        let model = match &*self.status.lock().unwrap() {
+            Status::Ready(m) => m.clone(),
+            _ => return None,
+        };
+        Some(model.encode_single(text))
+    }
+}
+
+/// The length of the model's own vectors (potion-base-8M).
+pub const RAW_DIMS: usize = 256;
+
+/// Research compares notes by the model's own numbers; until the model is
+/// ready it falls back to keywords.
+impl tapestry_embed::Embed for Embedder {
+    fn embed(&self, text: &str) -> Option<Vec<f32>> {
+        self.raw(text)
+    }
+
+    fn dims(&self) -> usize {
+        RAW_DIMS
+    }
 }
 
 /// The model's numbers as the swarm's: each of ours a fixed ±1 mix of all
@@ -175,6 +202,32 @@ fn fetch() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_is_none_until_the_model_is_ready() {
+        let embedder = Embedder::new();
+        assert_eq!(embedder.raw("graphs"), None);
+        assert_eq!(tapestry_embed::Embed::embed(&embedder, "graphs"), None);
+        assert_eq!(tapestry_embed::Embed::dims(&embedder), 256);
+        let clone = embedder.clone();
+        assert_eq!(clone.ready(), embedder.ready());
+        assert!(Arc::ptr_eq(&clone.status, &embedder.status), "one shared status");
+    }
+
+    /// Needs the cached potion-base-8M files.
+    #[test]
+    #[ignore]
+    fn raw_gives_the_models_256_numbers() {
+        let embedder = Embedder::new();
+        let clone = embedder.clone();
+        embedder.start(&eframe::egui::Context::default());
+        assert!(embedder.wait(30.0), "{}", embedder.describe());
+        assert!(clone.ready(), "a clone sees the model too");
+        let v = embedder.raw("force directed graphs").expect("the model is ready");
+        assert_eq!(v.len(), 256);
+        assert!(v.iter().all(|x| x.is_finite()));
+        assert_eq!(tapestry_embed::Embed::embed(&clone, "force directed graphs"), Some(v));
+    }
 
     /// How well the model tells the demo's topics apart. Needs the model
     /// (downloads it the first time): `cargo test -p tapestry-canvas-app -- --ignored`.

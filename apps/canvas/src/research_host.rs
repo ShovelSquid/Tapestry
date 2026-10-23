@@ -10,7 +10,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tapestry_research::{Clock, Research, ResearchIn, ResearchOut, ResearchStatus};
+use eframe::egui;
+use tapestry_embed::Embed;
+use tapestry_research::{Clock, Provider, Research, ResearchConfig, ResearchIn, ResearchOut, ResearchStatus};
 use tapestry_vault::VaultCmd;
 
 use crate::vault_host::VaultView;
@@ -38,6 +40,91 @@ pub struct ResearchHost {
     /// `None` until the worker's first status, so the chip stays hidden.
     status: Option<ResearchStatus>,
     counters: (u32, u32),
+    /// A Tavily key was set, so Tavily is among the providers.
+    tavily: bool,
+}
+
+/// The providers research asks, in their fixed order: OpenAlex (with the
+/// user's free key when `OPENALEX_API_KEY` is set), arXiv, Wikipedia,
+/// Tavily only when `TAVILY_API_KEY` is set, and DuckDuckGo last. An empty
+/// key counts as unset. Keys stay inside the provider values.
+pub fn providers_from_env(get: &dyn Fn(&str) -> Option<String>) -> Vec<Box<dyn Provider>> {
+    let key = |name: &str| get(name).filter(|v| !v.is_empty());
+    let mut providers: Vec<Box<dyn Provider>> = vec![
+        Box::new(tapestry_research::openalex(key("OPENALEX_API_KEY"))),
+        Box::new(tapestry_research::arxiv()),
+        Box::new(tapestry_research::wikipedia()),
+    ];
+    if let Some(tavily) = key("TAVILY_API_KEY") {
+        providers.push(Box::new(tapestry_research::tavily(tavily)));
+    }
+    providers.push(Box::new(tapestry_research::duckduckgo()));
+    providers
+}
+
+/// Research runs unless `TAPESTRY_RESEARCH=0`, and never for a
+/// `TAPESTRY_SHOT` run unless `TAPESTRY_RESEARCH=1` (screenshot and fixture
+/// runs stay offline and add no cards).
+pub fn research_enabled(get: &dyn Fn(&str) -> Option<String>) -> bool {
+    match get("TAPESTRY_RESEARCH").as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => get("TAPESTRY_SHOT").is_none(),
+    }
+}
+
+/// Where research keeps its response cache: `$XDG_CACHE_HOME`, else
+/// `$HOME/.cache`, else the temp dir, then `tapestry/research` (beside the
+/// embedding model's cache).
+pub fn cache_dir(get: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    let base = get("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| get("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("tapestry").join("research")
+}
+
+/// The app's research host: off when [`research_enabled`] says so; else a
+/// worker per vault on the system clock, the real HTTP client, the
+/// providers from the environment and `embed`, waking the UI on each
+/// message.
+pub fn for_app(ctx: &egui::Context, embed: Arc<dyn Embed>, get: &dyn Fn(&str) -> Option<String>) -> ResearchHost {
+    if !research_enabled(get) {
+        return ResearchHost::off();
+    }
+    // Only the two keys are read now and kept, in memory only.
+    let keys: Vec<(&'static str, String)> = ["OPENALEX_API_KEY", "TAVILY_API_KEY"]
+        .into_iter()
+        .filter_map(|k| get(k).map(|v| (k, v)))
+        .collect();
+    let env = move |k: &str| keys.iter().find(|(name, _)| *name == k).map(|(_, v)| v.clone());
+    let tavily = env("TAVILY_API_KEY").is_some_and(|v| !v.is_empty());
+    let cache = cache_dir(get);
+    let clock: Arc<dyn Clock> = Arc::new(tapestry_research::SystemClock);
+    let worker_clock = clock.clone();
+    let http: Arc<dyn tapestry_research::Http> = Arc::new(tapestry_research::UreqHttp::new());
+    let ctx = ctx.clone();
+    let mut host = ResearchHost::new(
+        clock,
+        Box::new(move |root| {
+            let ctx = ctx.clone();
+            tapestry_research::start(
+                ResearchConfig {
+                    clock: worker_clock.clone(),
+                    ..ResearchConfig::default()
+                },
+                embed.clone(),
+                http.clone(),
+                providers_from_env(&env),
+                root.to_path_buf(),
+                cache.clone(),
+                Box::new(move || ctx.request_repaint()),
+            )
+        }),
+    );
+    host.tavily = tavily;
+    host
 }
 
 impl ResearchHost {
@@ -50,6 +137,7 @@ impl ResearchHost {
             sent_generation: None,
             status: None,
             counters: (0, tapestry_research::state::DEFAULT_CAP),
+            tavily: false,
         }
     }
 
@@ -63,6 +151,7 @@ impl ResearchHost {
             sent_generation: None,
             status: None,
             counters: (0, tapestry_research::state::DEFAULT_CAP),
+            tavily: false,
         }
     }
 
@@ -123,26 +212,37 @@ impl ResearchHost {
         batches
     }
 
+    #[allow(dead_code)] // the research chip and popover (04-06)
     pub fn status(&self) -> Option<&ResearchStatus> {
         self.status.as_ref()
     }
 
     /// Searches made today and the daily cap.
+    #[allow(dead_code)] // the research chip and popover (04-06)
     pub fn counters(&self) -> (u32, u32) {
         self.counters
     }
 
     /// A worker is running for the open vault.
+    #[allow(dead_code)] // the research chip and popover (04-06)
     pub fn running(&self) -> bool {
         self.research.is_some()
     }
 
+    #[allow(dead_code)] // the research chip and popover (04-06)
     pub fn pause(&self, paused: bool) {
         self.send(ResearchIn::Pause(paused));
     }
 
+    #[allow(dead_code)] // the research chip and popover (04-06)
     pub fn set_cap(&self, cap: u32) {
         self.send(ResearchIn::SetDailyCap(cap));
+    }
+
+    /// Tavily is asked (the user set a Tavily key), for the disclosure.
+    #[allow(dead_code)] // the research chip and popover (04-06)
+    pub fn tavily(&self) -> bool {
+        self.tavily
     }
 
     /// Sends to the worker, if one runs; a stopped worker is ignored.
@@ -326,5 +426,225 @@ pub mod test_support {
                 )
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::{Duration, Instant};
+
+    use tapestry_research::{FakeClock, Research, ResearchIn, ResearchOut};
+    use tapestry_vault::VaultIndex;
+
+    use super::test_support::{RouteHttp, fake_host_with_cache, temp_cache};
+    use super::*;
+    use crate::space::Space;
+    use crate::space::test_support::{pump_until_report, temp_nested_vault, view_of, wait_snapshot};
+    use crate::vault_host::{VaultHost, VaultSnapshot, VaultStatus};
+
+    const T0: i64 = 1_792_670_400_000;
+    const GRAPHS: &str = "Force directed graph drawing places graph nodes with spring forces. \
+        Graph layout algorithms balance spring forces against node repulsion.\n";
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |k| map.get(k).cloned()
+    }
+
+    fn names(providers: &[Box<dyn Provider>]) -> Vec<&'static str> {
+        providers.iter().map(|p| p.name()).collect()
+    }
+
+    #[test]
+    fn providers_follow_env() {
+        let none = providers_from_env(&env(&[]));
+        assert_eq!(names(&none), ["openalex", "arxiv", "wikipedia", "duckduckgo"]);
+        let tv = providers_from_env(&env(&[("TAVILY_API_KEY", "tv-k")]));
+        assert_eq!(names(&tv), ["openalex", "arxiv", "wikipedia", "tavily", "duckduckgo"]);
+        let empty = providers_from_env(&env(&[("TAVILY_API_KEY", "")]));
+        assert_eq!(names(&empty), ["openalex", "arxiv", "wikipedia", "duckduckgo"]);
+        // The same environment always gives the same order.
+        assert_eq!(names(&providers_from_env(&env(&[("TAVILY_API_KEY", "tv-k")]))), names(&tv));
+
+        let key_sent = |pairs: &[(&str, &str)]| {
+            let http = RouteHttp::good();
+            let providers = providers_from_env(&env(pairs));
+            assert_eq!(providers[0].name(), "openalex");
+            providers[0].search("force directed graphs", http.as_ref()).expect("recorded hits");
+            let calls = http.calls();
+            assert_eq!(calls.len(), 1);
+            calls[0].param("api_key").map(str::to_owned)
+        };
+        assert_eq!(key_sent(&[("OPENALEX_API_KEY", "oa-k")]).as_deref(), Some("oa-k"));
+        assert_eq!(key_sent(&[]), None);
+        assert_eq!(key_sent(&[("OPENALEX_API_KEY", "")]), None, "an empty key is unset");
+    }
+
+    #[test]
+    fn research_runs_unless_turned_off() {
+        assert!(research_enabled(&env(&[])));
+        assert!(!research_enabled(&env(&[("TAPESTRY_RESEARCH", "0")])));
+        assert!(!research_enabled(&env(&[("TAPESTRY_SHOT", "x.png:1")])));
+        assert!(research_enabled(&env(&[("TAPESTRY_SHOT", "x.png:1"), ("TAPESTRY_RESEARCH", "1")])));
+        assert!(!research_enabled(&env(&[("TAPESTRY_SHOT", "x.png:1"), ("TAPESTRY_RESEARCH", "0")])));
+    }
+
+    #[test]
+    fn cache_dir_sits_beside_the_model_cache() {
+        let xdg = cache_dir(&env(&[("XDG_CACHE_HOME", "/c"), ("HOME", "/h")]));
+        assert_eq!(xdg, PathBuf::from("/c/tapestry/research"));
+        assert_eq!(cache_dir(&env(&[("HOME", "/h")])), PathBuf::from("/h/.cache/tapestry/research"));
+        assert_eq!(cache_dir(&env(&[])), std::env::temp_dir().join("tapestry/research"));
+    }
+
+    /// A ready view of `root` whose index has `generation`.
+    fn view_at(root: &str, generation: u64) -> VaultView {
+        let base = view_of(&["A"], vec![("A/Alpha.md", "Alpha.\n")]);
+        let mut index: VaultIndex = (*base.snapshot.unwrap().index).clone();
+        index.generation = generation;
+        VaultView {
+            status: VaultStatus::Ready,
+            snapshot: Some(VaultSnapshot {
+                root: PathBuf::from(root),
+                index: Arc::new(index),
+            }),
+        }
+    }
+
+    /// The worker side of a hand-made research channel pair.
+    struct Side {
+        root: PathBuf,
+        inbox: Receiver<ResearchIn>,
+        outbox: Sender<ResearchOut>,
+    }
+
+    fn snapshots(side: &Side) -> Vec<u64> {
+        let mut out = Vec::new();
+        while let Ok(msg) = side.inbox.try_recv() {
+            match msg {
+                ResearchIn::Snapshot(index) => out.push(index.generation),
+                ResearchIn::Shutdown => out.push(u64::MAX),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn one_worker_per_root_and_one_snapshot_per_generation() {
+        let sides: Rc<RefCell<Vec<Side>>> = Rc::default();
+        let kept = sides.clone();
+        let mut host = ResearchHost::new(
+            Arc::new(FakeClock::new(T0, 0)),
+            Box::new(move |root: &Path| {
+                let (tx, inbox) = channel();
+                let (outbox, rx) = channel();
+                kept.borrow_mut().push(Side { root: root.to_path_buf(), inbox, outbox });
+                Research { tx, rx }
+            }),
+        );
+        assert!(!host.running());
+        host.sync(&VaultView { status: VaultStatus::Loading, snapshot: None });
+        assert_eq!(sides.borrow().len(), 0, "no snapshot, no worker");
+
+        host.sync(&view_at("/one", 5));
+        host.sync(&view_at("/one", 5));
+        assert!(host.running());
+        assert_eq!(sides.borrow().len(), 1, "one start");
+        assert_eq!(snapshots(&sides.borrow()[0]), [5], "one snapshot");
+        host.sync(&view_at("/one", 6));
+        assert_eq!(snapshots(&sides.borrow()[0]), [6], "a new generation is sent");
+
+        // A status from the first worker shows; then the vault switches.
+        sides.borrow()[0].outbox.send(ResearchOut::Status(ResearchStatus::Idle)).unwrap();
+        assert!(host.poll().is_empty());
+        assert_eq!(host.status(), Some(&ResearchStatus::Idle));
+        host.sync(&view_at("/two", 1));
+        assert_eq!(sides.borrow().len(), 2, "a second start");
+        assert_eq!(sides.borrow()[1].root, PathBuf::from("/two"));
+        assert_eq!(snapshots(&sides.borrow()[0]), [u64::MAX], "the old worker is told to stop");
+        assert_eq!(snapshots(&sides.borrow()[1]), [1]);
+        assert_eq!(host.status(), None, "the new worker has said nothing yet");
+        let late = ResearchOut::Write { prompting_rel: "A/Alpha.md".into(), cmds: Vec::new() };
+        let _ = sides.borrow()[0].outbox.send(late);
+        assert!(host.poll().is_empty(), "the old worker's batch never comes out");
+
+        drop(host);
+        assert_eq!(snapshots(&sides.borrow()[1]), [u64::MAX], "dropping the host stops its worker");
+    }
+
+    fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files_under(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Polls `research` against the host's view until a batch arrives.
+    fn wait_batch(research: &mut ResearchHost, host: &VaultHost) -> (VaultView, ResearchBatch) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let view = host.view();
+            research.sync(&view);
+            if let Some(batch) = research.poll().into_iter().next() {
+                return (view, batch);
+            }
+            assert!(Instant::now() < deadline, "no research batch arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn api_keys_never_reach_disk() {
+        let root = temp_nested_vault("research-keys");
+        let host = VaultHost::start_at(root.clone(), egui::Context::default());
+        let view = wait_snapshot(&host, |v| v.status == VaultStatus::Ready && v.snapshot.is_some());
+        let clock = Arc::new(FakeClock::new(T0, 0));
+        let http = RouteHttp::good();
+        let cache = temp_cache("keys");
+        let get = env(&[("TAVILY_API_KEY", "secret-tv"), ("OPENALEX_API_KEY", "secret-oa")]);
+        let mut research = fake_host_with_cache(clock.clone(), http.clone(), move || providers_from_env(&get), cache.clone());
+        research.sync(&view);
+        research.edited("A/Alpha.md".into(), GRAPHS.into());
+        clock.advance(3000);
+        let (view, batch) = wait_batch(&mut research, &host);
+        let mut space = Space::default();
+        space.queue_research(&view, batch, 1.0);
+        let report = pump_until_report(&mut space, &host);
+        assert_eq!(report.failure, None, "{report:?}");
+        drop(research);
+
+        let hosts: Vec<String> = http.calls().iter().map(|r| r.url.clone()).collect();
+        assert!(hosts.iter().any(|u| u.contains("api.tavily.com")), "Tavily was asked: {hosts:?}");
+        assert!(hosts.iter().any(|u| u.contains("api.openalex.org")), "{hosts:?}");
+        let mut files = Vec::new();
+        files_under(&root, &mut files);
+        files_under(&cache, &mut files);
+        assert!(files.iter().any(|f| f.starts_with(root.join(".tapestry"))), "{files:?}");
+        assert!(files.iter().any(|f| f.starts_with(&cache)), "the cache was written: {files:?}");
+        for file in &files {
+            let bytes = std::fs::read(file).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            let name = file.to_string_lossy();
+            for secret in ["secret-tv", "secret-oa"] {
+                assert!(!text.contains(secret), "{secret} in {}", file.display());
+                assert!(!name.contains(secret), "{secret} in a file name");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cache);
     }
 }
