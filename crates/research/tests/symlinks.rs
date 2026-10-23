@@ -108,3 +108,99 @@ fn cache_put_never_writes_through_a_planted_temp() {
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), SECRET);
     assert_eq!(cache.get("arxiv", "graph drawing", 1001), Some(vec![]));
 }
+
+/// Runs `f` on its own thread and fails the test if it takes more than a
+/// few seconds, so a read that would hang or eat memory fails cleanly.
+fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or_else(|_| panic!("{what} did not return: it read through the planted file"))
+}
+
+/// A FIFO outside the vault with no writer: opening it to read blocks.
+fn outside_fifo(name: &str) -> PathBuf {
+    let fifo = temp_dir(name).join("fifo");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+    fifo
+}
+
+#[test]
+fn state_load_refuses_a_state_json_linked_to_dev_zero_or_a_fifo() {
+    let vault = temp_dir("read-state-zero");
+    research_dir(&vault);
+    symlink("/dev/zero", state::path(&vault)).unwrap();
+    let v = vault.clone();
+    assert_eq!(within("State::load on /dev/zero", move || State::load(&v)), State::default());
+
+    let vault = temp_dir("read-state-fifo");
+    research_dir(&vault);
+    symlink(outside_fifo("read-state-fifo-target"), state::path(&vault)).unwrap();
+    let v = vault.clone();
+    assert_eq!(within("State::load on a FIFO", move || State::load(&v)), State::default());
+
+    // A FIFO planted as state.json itself (a tar can carry one).
+    let vault = temp_dir("read-state-own-fifo");
+    research_dir(&vault);
+    let c = std::ffi::CString::new(state::path(&vault).as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+    let v = vault.clone();
+    assert_eq!(within("State::load on its own FIFO", move || State::load(&v)), State::default());
+}
+
+#[test]
+fn state_load_ignores_a_symlinked_folder_and_an_oversized_file() {
+    let vault = temp_dir("read-state-dir");
+    let elsewhere = temp_dir("read-state-dir-target");
+    let paused = State { paused: true, ..State::default() };
+    std::fs::write(elsewhere.join("state.json"), serde_json::to_string(&paused).unwrap()).unwrap();
+    std::fs::create_dir_all(vault.join(".tapestry")).unwrap();
+    symlink(&elsewhere, vault.join(".tapestry").join("research")).unwrap();
+    assert_eq!(State::load(&vault), State::default(), "state outside the vault is not read");
+
+    let vault = temp_dir("read-state-big");
+    research_dir(&vault);
+    let json = serde_json::to_string(&paused).unwrap();
+    let padded = format!("{json}{}", " ".repeat(state::MAX_BYTES as usize));
+    std::fs::write(state::path(&vault), padded).unwrap();
+    assert_eq!(State::load(&vault), State::default());
+    std::fs::write(state::path(&vault), json).unwrap();
+    assert_eq!(State::load(&vault), paused, "a normal state.json still loads");
+}
+
+#[test]
+fn dismissed_reads_refuse_a_ledger_linked_to_dev_zero_or_a_fifo() {
+    let vault = temp_dir("read-dismissed-zero");
+    symlink("/dev/zero", research_dir(&vault).join("dismissed.jsonl")).unwrap();
+    let v = vault.clone();
+    assert!(within("dismissed::load on /dev/zero", move || dismissed::load(&v)).is_empty());
+    let v = vault.clone();
+    assert!(within("dismissed::remove on /dev/zero", move || dismissed::remove(&v, "doi:10.1/a")).is_err());
+    let v = vault.clone();
+    assert!(within("dismissed::append on /dev/zero", move || dismissed::append(&v, "doi:10.1/a")).is_err());
+
+    let vault = temp_dir("read-dismissed-fifo");
+    symlink(outside_fifo("read-dismissed-fifo-target"), research_dir(&vault).join("dismissed.jsonl")).unwrap();
+    let v = vault.clone();
+    assert!(within("dismissed::load on a FIFO", move || dismissed::load(&v)).is_empty());
+    let v = vault.clone();
+    assert!(within("dismissed::remove on a FIFO", move || dismissed::remove(&v, "doi:10.1/a")).is_err());
+}
+
+#[test]
+fn dismissed_remove_leaves_an_oversized_ledger_whole() {
+    let vault = temp_dir("read-dismissed-big");
+    let ledger = research_dir(&vault).join("dismissed.jsonl");
+    let line = "{\"key\":\"doi:10.1/a\"}\n";
+    let big = line.repeat(dismissed::MAX_BYTES as usize / line.len() + 1);
+    std::fs::write(&ledger, &big).unwrap();
+    assert!(dismissed::load(&vault).is_empty(), "past the cap the ledger is not read");
+    assert!(dismissed::remove(&vault, "doi:10.1/a").is_err(), "a ledger read in part is never rewritten");
+    assert_eq!(std::fs::read_to_string(&ledger).unwrap(), big);
+
+    std::fs::write(&ledger, line).unwrap();
+    assert_eq!(dismissed::load(&vault), ["doi:10.1/a".to_owned()].into(), "a normal ledger still loads");
+}

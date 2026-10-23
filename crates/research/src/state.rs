@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CAP: u32 = 30;
 
+/// The most of `state.json` that is read. A real one is well under 1 KiB.
+pub const MAX_BYTES: u64 = 64 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -39,9 +42,11 @@ pub fn path(vault_root: &Path) -> PathBuf {
 }
 
 impl State {
-    /// The saved state, or defaults when the file is missing or unreadable.
+    /// The saved state, or defaults when the file is missing, unreadable,
+    /// longer than `MAX_BYTES`, or reached through a symlink (see
+    /// `safe_fs::read_small`).
     pub fn load(vault_root: &Path) -> State {
-        std::fs::read_to_string(path(vault_root))
+        crate::safe_fs::read_small(vault_root, &path(vault_root), MAX_BYTES)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
