@@ -70,17 +70,34 @@ pub struct Entry {
     pub event: Event,
 }
 
-/// Appends one line and flushes it to disk.
+/// Appends one line and flushes it to disk. Refuses a journal that is a
+/// symlink or anything but a regular file (a FIFO swapped in after the
+/// store opened would otherwise block the open forever), checked before the
+/// open and again on the opened file.
 pub fn append(root: &Path, entry: &Entry) -> std::io::Result<()> {
     fs::create_dir_all(root.join(DIR))?;
     let mut line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
     line.push('\n');
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path(root))?;
+    let at = path(root);
+    match fs::symlink_metadata(&at) {
+        Ok(meta) if !meta.file_type().is_file() => return Err(not_regular(&at)),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(&at)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(not_regular(&at));
+    }
     file.write_all(line.as_bytes())?;
     file.sync_data()
+}
+
+fn not_regular(at: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("refusing to append to {}: it is not a regular file", at.display()),
+    )
 }
 
 /// Every entry that parses, in file order; empty when there is no journal.

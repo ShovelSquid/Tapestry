@@ -257,6 +257,34 @@ fn open_refuses_a_journal_that_is_a_fifo() {
     assert_eq!(opened.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_write_refuses_a_journal_swapped_for_a_fifo_after_open() {
+    let root = common::temp_vault("store-journal-fifo-later");
+    let mut store = store_at(&root);
+    let _ = fs::remove_file(journal::path(&root));
+    fs::create_dir_all(root.join(journal::DIR)).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(journal::path(&root)).status().unwrap();
+    assert!(made.success(), "mkfifo");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(
+            store
+                .apply(VaultCmd::CreateNote {
+                    rel: "Later.md".into(),
+                    body: "later\n".into(),
+                })
+                .map(|_| ()),
+        );
+    });
+    let written = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("a write blocked opening a FIFO journal");
+    assert!(written.is_err(), "the journal append refuses a FIFO: {written:?}");
+    let kind = fs::symlink_metadata(journal::path(&root)).unwrap().file_type();
+    assert!(std::os::unix::fs::FileTypeExt::is_fifo(&kind), "the FIFO is left as it is");
+}
+
 #[test]
 fn journal_tolerates_torn_tail() {
     let root = common::temp_vault("store-torn");
