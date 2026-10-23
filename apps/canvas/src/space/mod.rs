@@ -703,7 +703,18 @@ impl Space {
             CanvasIntent::PanBy(delta) => self.apply_view_input(ViewInput::PanBy(delta)),
             CanvasIntent::Edit { rel, cursor } => self.request_edit(index, &rel, cursor),
             CanvasIntent::ExitEdit => self.exit_edit(),
+            CanvasIntent::FlyFit { folder } => self.fly_fit(&folder),
         }
+    }
+
+    /// Flies to `folder` fitted to FOLDER_FIT of the canvas (the root fits
+    /// all top-level content).
+    fn fly_fit(&mut self, folder: &str) {
+        if self.frames.get(folder).is_none() || !self.canvas.is_finite() {
+            return;
+        }
+        let to = Camera::fit_folder(&self.frames, folder, self.canvas, FOLDER_FIT);
+        self.fly = Some(Fly::new(&self.frames, &self.camera, to, self.now));
     }
 
     /// The edited card's screen rect in the last prepared visible list.
@@ -1298,6 +1309,12 @@ impl Space {
             ui.ctx().set_cursor_icon(cursor);
         }
 
+        // A header shows its folder's full name.
+        if let Some(Hit::FolderHeader { folder }) = &hover
+            && !self.interaction.is_armed()
+        {
+            response.clone().on_hover_text_at_pointer(folders::folder_name(folder));
+        }
         // The title row holds one ellipsized line; its tooltip has the rest.
         if let Some(Hit::Card { rel, part: CardPart::Title }) = &hover
             && let Some(note) = self.index.as_ref().and_then(|i| i.notes.get(rel))
@@ -2349,6 +2366,216 @@ mod tests {
         assert!(space.outbox.is_empty() && space.interaction.folder_overlay.is_empty());
         let back = space.frames.screen_rect(&space.camera, "A/B", canvas()).unwrap();
         assert_near(back.min, before.min, 1e-3);
+    }
+
+    #[test]
+    fn subfolders_draw_inside_their_parent_at_their_slot() {
+        let view = nested_view();
+        let mut space = Space::default();
+        space.prepare(&view, canvas(), 0.0);
+        space.camera = Camera::fit_folder(&space.frames, "A", canvas(), 0.9);
+        space.prepare(&view, canvas(), 0.0);
+        let a = space.frames.screen_rect(&space.camera, "A", canvas()).unwrap();
+        let ab = space.frames.screen_rect(&space.camera, "A/B", canvas()).unwrap();
+        assert!(a.contains_rect(ab), "{ab:?} not inside {a:?}");
+        assert!(space.items.iter().any(|d| d.item == Item::Frame { folder: "A/B".into() }));
+        // B.md's world-scale 0.5: half A's px per local.
+        assert!((space.ppl("A/B") - 0.5 * space.ppl("A")).abs() < 1e-12);
+        // In A-local units the slot clears Alpha and Beta.
+        let index = index_of(&view);
+        let slot = space.frames.rect_in_parent("A/B").unwrap();
+        let overlaps = |p: layout::Rect, q: layout::Rect| {
+            p.x < q.x + q.w && q.x < p.x + p.w && p.y < q.y + q.h && q.y < p.y + p.h
+        };
+        for rel in ["A/Alpha.md", "A/Beta.md"] {
+            let card = placed_rect(&space.memo, &index.notes[rel]);
+            assert!(!overlaps(slot, card), "{rel} {card:?} overlaps A/B {slot:?}");
+        }
+        // Moving Beta 300 local units leaves A/B where it was.
+        let origin = space.frames.origin_in_parent("A/B").unwrap();
+        let beta = index.notes["A/Beta.md"].placed;
+        space.interaction.overlay.insert(
+            "A/Beta.md".into(),
+            layout::Rect {
+                x: beta.x + 300.0,
+                ..beta
+            },
+        );
+        space.prepare(&view, canvas(), 0.1);
+        assert_eq!(space.frames.origin_in_parent("A/B"), Some(origin));
+        let moved = space.card_screen_rect("A/Beta.md").unwrap();
+        assert!(a.contains_rect(ab) && moved.is_positive());
+    }
+
+    #[test]
+    fn zooming_into_a_subfolder_switches_focus_with_no_visual_change() {
+        let view = nested_view();
+        let index = index_of(&view);
+        let mut space = Space::default();
+        space.prepare(&view, canvas(), 0.0);
+        space.camera = Camera::fit_folder(&space.frames, "", canvas(), 0.9);
+        space.prepare(&view, canvas(), 0.0);
+        let target = |space: &Space| {
+            let ff = space.frames.get("A/B/C").unwrap();
+            let b = ff.bounds;
+            screen_of(space, "A/B/C", DVec2::new(b.x + b.w / 2.0, b.y + b.h / 2.0))
+        };
+        let cards = |items: &[Drawn]| -> Vec<(String, egui::Rect)> {
+            items
+                .iter()
+                .filter_map(|d| match &d.item {
+                    Item::Card { rel } => Some((rel.clone(), d.rect)),
+                    _ => None,
+                })
+                .collect()
+        };
+        // A/B/C's centre to the canvas centre, then zoom in on it.
+        let d = canvas().center() - target(&space);
+        space.apply_view_input(ViewInput::PanBy(d));
+        space.prepare(&view, canvas(), 0.0);
+        assert_near(target(&space), canvas().center(), 1e-2);
+        let mut switches = Vec::new();
+        for _ in 0..400 {
+            let pos = target(&space);
+            space.apply_view_input(ViewInput::WheelAt { pos, scroll_y: 60.0 });
+            // What the frame shows before the focus can move...
+            let (overlay, memo) = (&space.interaction.overlay, &space.memo);
+            let rect_of = |n: &NoteMeta| drawn_rect(overlay, memo, n);
+            let before = pick::visible(&index, &space.frames, &space.camera, canvas(), &rect_of, None);
+            let focus = space.camera.focus.clone();
+            space.prepare(&view, canvas(), 0.0);
+            if space.camera.focus != focus {
+                // ...and after: the same cards at the same place.
+                let (was, now) = (cards(&before), cards(&space.items));
+                assert_eq!(was.len(), now.len(), "{focus} -> {}", space.camera.focus);
+                for ((rel, r), (rel2, r2)) in was.iter().zip(&now) {
+                    assert_eq!(rel, rel2);
+                    assert_near(r2.min, r.min, 1e-3);
+                    assert_near(r2.max, r.max, 1e-3);
+                }
+                switches.push(space.camera.focus.clone());
+            }
+            if space.camera.focus == "A/B/C" {
+                break;
+            }
+        }
+        assert_eq!(space.camera.focus, "A/B/C", "{switches:?}");
+        assert!(switches.iter().any(|f| f == "A"), "{switches:?}");
+        // Wheel ±1% around the switch zoom: the focus changes at most once.
+        let step = (1.01f64).ln() / WHEEL_ZOOM_RATE;
+        let mut changes = 0;
+        for i in 0..50 {
+            let focus = space.camera.focus.clone();
+            let scroll_y = if i % 2 == 0 { -step } else { step } as f32;
+            let pos = target(&space);
+            space.apply_view_input(ViewInput::WheelAt { pos, scroll_y });
+            space.prepare(&view, canvas(), 0.0);
+            if space.camera.focus != focus {
+                changes += 1;
+            }
+        }
+        assert!(changes <= 1, "{changes} focus changes");
+    }
+
+    #[test]
+    fn empty_folder_shows_the_hint_and_double_click_creates_there() {
+        let (root, host, view) = host_on_copy("space-empty-folder");
+        let mut space = Space::default();
+        assert!(space.navigate_now(&view, NavigationTarget::new(NavigationKind::Folder, "Empty")));
+        let shapes = paint(&mut space, &view, canvas(), 0.0);
+        let (hint, rect) = text_shapes(&shapes)
+            .into_iter()
+            .find(|(t, _)| t.galley.text() == folders::COPY_EMPTY_FOLDER)
+            .expect("the empty-folder hint");
+        assert_eq!(hint.galley.job.sections[0].format.color, crate::FAINT);
+        let ppl = space.ppl("Empty") as f32;
+        let q = cards::quantize_pt(cards::BODY_PT * ppl).unwrap();
+        assert_eq!(hint.galley.job.sections[0].format.font_id.size, q);
+        let frame = space.frames.screen_rect(&space.camera, "Empty", canvas()).unwrap();
+        let content = folders::content_rect(frame, ppl);
+        assert_near(rect.center(), content.center(), 1.0);
+        // A folder with something in it shows no hint.
+        assert!(!text_shapes(&shapes).iter().any(|(t, r)| {
+            t.galley.text() == folders::COPY_EMPTY_FOLDER && !frame.contains_rect(*r)
+        }));
+
+        let pos = rect.center();
+        assert!(matches!(space.pick(pos), Hit::Empty { ref folder, .. } if folder == "Empty"));
+        space.apply_gesture(&view, Gesture::DoubleClick { pos }, 0.5);
+        pump_ok(&mut space, &host);
+        assert!(root.join("Empty/Untitled.md").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn header_double_click_fits_the_folder() {
+        let view = nested_view();
+        let mut space = Space::default();
+        assert!(space.navigate_now(&view, NavigationTarget::new(NavigationKind::Folder, "A")));
+        space.prepare(&view, canvas(), 0.0);
+        let header = header_of(&space, "A/B");
+        assert!(canvas().contains(header.center()));
+        assert_eq!(space.pick(header.center()), Hit::FolderHeader { folder: "A/B".into() });
+        space.apply_gesture(&view, Gesture::DoubleClick { pos: header.center() }, 1.0);
+        let fly = space.fly.clone().expect("a fly");
+        assert_eq!(fly.to, Camera::fit_folder(&space.frames, "A/B", canvas(), 0.9));
+        assert_eq!(fly.start, 1.0);
+        space.prepare(&view, canvas(), 1.0 + camera::FLY_SECONDS);
+        assert!(space.fly.is_none());
+        let r = space.frames.screen_rect(&space.camera, "A/B", canvas()).unwrap();
+        assert_near(r.center(), canvas().center(), 1e-2);
+        // Esc never moves the camera.
+        let before = space.camera.clone();
+        space.cancel();
+        space.prepare(&view, canvas(), 2.0);
+        assert_eq!(space.camera, before);
+    }
+
+    #[test]
+    fn undo_move_folder_restores_or_trashes_folder_md_end_to_end() {
+        let (root, host, view) = host_on_copy("space-undo-folder");
+        let mut space = Space::default();
+        root_on(&mut space, &view, "A", 0.1);
+        let hashed = space.frames.frame("A");
+        drag_header(&mut space, &view, "A", egui::vec2(200.0, 100.0));
+        pump_ok(&mut space, &host);
+        let a_md = root.join("A/A.md");
+        let created = read(&a_md);
+        assert_eq!(space.undo.undo_len(), 1);
+
+        space.undo();
+        pump_ok(&mut space, &host);
+        assert!(!a_md.exists(), "undo of a created Folder.md trashes it");
+        let trash: Vec<_> = std::fs::read_dir(root.join(".tapestry/trash")).unwrap().collect();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(space.notice_text(), Some("Undid move folder."));
+        assert!(space.interaction.folder_overlay.is_empty());
+        let view = wait_snapshot(&host, |v| {
+            v.snapshot.as_ref().is_some_and(|s| s.index.folders["A"].world_xy.is_none())
+        });
+        space.prepare(&view, canvas(), 1.0);
+        assert_eq!(space.frames.frame("A"), hashed, "A is back in its hashed region");
+
+        space.redo();
+        pump_ok(&mut space, &host);
+        assert_eq!(read(&a_md), created, "redo recreates the same bytes");
+        assert_eq!(space.notice_text(), Some("Redid move folder."));
+
+        // Topic.md existed: undo puts its exact bytes back.
+        let view = wait_snapshot(&host, |v| {
+            v.snapshot.as_ref().is_some_and(|s| s.index.folders["A"].world_xy.is_some())
+        });
+        let topic = root.join("Topic/Topic.md");
+        let fixture_topic = read(&topic);
+        root_on(&mut space, &view, "Topic", 0.1);
+        drag_header(&mut space, &view, "Topic", egui::vec2(-150.0, 80.0));
+        pump_ok(&mut space, &host);
+        assert_ne!(read(&topic), fixture_topic);
+        space.undo();
+        pump_ok(&mut space, &host);
+        assert_eq!(read(&topic), fixture_topic);
+        assert_eq!(space.notice_text(), Some("Undid move folder."));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

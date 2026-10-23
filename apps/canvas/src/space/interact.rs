@@ -79,6 +79,8 @@ pub enum CanvasIntent {
     Edit { rel: String, cursor: EditCursor },
     /// Leave edit mode, flushing the save.
     ExitEdit,
+    /// Fly to `folder`, fitted to FOLDER_FIT of the canvas.
+    FlyFit { folder: String },
 }
 
 /// Where the cursor starts when a card opens for editing.
@@ -734,7 +736,8 @@ impl Interaction {
     /// Empty canvas or a folder frame body, in any folder: one positioned
     /// Untitled note there. A card body opens its editor at `body_char`
     /// (the painted galley's char under the pointer, else the end); a
-    /// title opens it at the end. Other hits do nothing here.
+    /// title opens it at the end; a folder header flies to fit its folder.
+    /// Other hits do nothing here.
     pub fn on_double_click(
         &mut self,
         hit: &Hit,
@@ -765,6 +768,12 @@ impl Interaction {
                 vec![CanvasIntent::Edit {
                     rel: rel.clone(),
                     cursor: EditCursor::End,
+                }]
+            }
+            Hit::FolderHeader { folder } => {
+                self.drag = Drag::None;
+                vec![CanvasIntent::FlyFit {
+                    folder: folder.clone(),
                 }]
             }
             _ => Vec::new(),
@@ -1068,7 +1077,7 @@ mod tests {
         };
         assert_eq!(rel, "Untitled.md");
 
-        // Cards open their editor instead; headers create nothing.
+        // Cards open their editor instead; a header flies to its folder.
         assert_eq!(
             it.on_double_click(&body_hit("A/Beta.md"), &index, Some(7)),
             vec![CanvasIntent::Edit {
@@ -1087,9 +1096,9 @@ mod tests {
                 cursor: EditCursor::End
             }]
         );
-        assert!(
-            it.on_double_click(&Hit::FolderHeader { folder: "A".into() }, &index, None)
-                .is_empty()
+        assert_eq!(
+            it.on_double_click(&Hit::FolderHeader { folder: "A".into() }, &index, None),
+            vec![CanvasIntent::FlyFit { folder: "A".into() }]
         );
     }
 
