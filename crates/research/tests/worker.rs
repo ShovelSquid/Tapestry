@@ -274,7 +274,9 @@ fn cap_persists_and_resets_at_local_midnight() {
     let http = RouteHttp::good();
     let r = run(&d, http.clone(), keyless(), clock());
     r.research.tx.send(ResearchIn::SetDailyCap(1)).unwrap();
-    r.until(|m| *m == ResearchOut::Counters { today: 0, cap: 1 });
+    // A cap change is followed by the resting status (04-02).
+    let seen = r.until(any_status);
+    assert_eq!(seen, [ResearchOut::Counters { today: 0, cap: 1 }, ResearchOut::Status(ResearchStatus::Idle)]);
     r.write("Topic/Graphs.md", GRAPHS);
     r.until(settled);
     r.write("Topic/Bees.md", BEES);
@@ -437,4 +439,136 @@ fn queries_wait_for_the_first_snapshot() {
     assert!(http.calls().is_empty());
     research.tx.send(ResearchIn::Snapshot(index(&d.vault))).unwrap();
     assert_eq!(writes(&collect(&research.rx, is_write)).len(), 1);
+}
+
+fn statuses(seen: &[ResearchOut]) -> Vec<ResearchStatus> {
+    seen.iter()
+        .filter_map(|m| match m {
+            ResearchOut::Status(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn any_status(m: &ResearchOut) -> bool {
+    matches!(m, ResearchOut::Status(_))
+}
+
+/// A saved state for T0's day with `today` searches against `cap`.
+fn saved_state(vault: &Path, today: u32, cap: u32, paused: bool) {
+    let s = State { day: "2026-10-22".into(), today, cap, paused, ..State::default() };
+    s.save(vault).unwrap();
+}
+
+#[test]
+fn cap_lowered_shows_out_of_searches() {
+    let d = dirs();
+    let http = RouteHttp::good();
+    let r = run(&d, http.clone(), keyless(), clock());
+    r.write("Topic/Graphs.md", GRAPHS);
+    assert!(r.until(settled).contains(&ResearchOut::Counters { today: 1, cap: 30 }));
+
+    r.research.tx.send(ResearchIn::SetDailyCap(1)).unwrap();
+    let seen = r.until(any_status);
+    assert_eq!(seen, [ResearchOut::Counters { today: 1, cap: 1 }, ResearchOut::Status(ResearchStatus::OutOfSearches)]);
+
+    r.research.tx.send(ResearchIn::SetDailyCap(2)).unwrap();
+    let seen = r.until(any_status);
+    assert_eq!(seen, [ResearchOut::Counters { today: 1, cap: 2 }, ResearchOut::Status(ResearchStatus::Idle)]);
+
+    // today + 1 allows exactly one more uncached search.
+    r.write("Topic/Bees.md", BEES);
+    let seen = r.until(settled);
+    assert!(seen.contains(&ResearchOut::Counters { today: 2, cap: 2 }), "{seen:?}");
+    assert_eq!(writes(&seen).len(), 1);
+    let calls = http.calls().len();
+    r.write("Topic/Oceans.md", OCEANS);
+    assert_eq!(r.until(settled).last(), Some(&ResearchOut::Status(ResearchStatus::OutOfSearches)));
+    assert_eq!(http.calls().len(), calls, "nobody was asked");
+}
+
+#[test]
+fn unpause_respects_the_cap() {
+    let d = dirs();
+    saved_state(&d.vault, 5, 5, true);
+    let r = run(&d, RouteHttp::good(), keyless(), clock());
+    assert_eq!(r.startup.last(), Some(&ResearchOut::Status(ResearchStatus::Paused)));
+    r.research.tx.send(ResearchIn::Pause(false)).unwrap();
+    assert_eq!(statuses(&r.until(any_status)), [ResearchStatus::OutOfSearches]);
+}
+
+#[test]
+fn start_at_the_cap_shows_out_of_searches() {
+    let d = dirs();
+    saved_state(&d.vault, 5, 5, false);
+    let r = run(&d, RouteHttp::good(), keyless(), clock());
+    assert!(r.startup.contains(&ResearchOut::Counters { today: 5, cap: 5 }), "{:?}", r.startup);
+    assert_eq!(statuses(&r.startup), [ResearchStatus::OutOfSearches]);
+}
+
+#[test]
+fn pause_and_cap_twice_are_idempotent() {
+    let d = dirs();
+    let r = run(&d, RouteHttp::good(), keyless(), clock());
+    let state_path = tapestry_research::state::path(&d.vault);
+
+    r.research.tx.send(ResearchIn::Pause(true)).unwrap();
+    assert_eq!(statuses(&r.until(any_status)), [ResearchStatus::Paused]);
+    let once = std::fs::read(&state_path).unwrap();
+    r.research.tx.send(ResearchIn::Pause(true)).unwrap();
+    assert_eq!(statuses(&r.until(any_status)), [ResearchStatus::Paused]);
+    assert_eq!(std::fs::read(&state_path).unwrap(), once);
+
+    r.research.tx.send(ResearchIn::SetDailyCap(7)).unwrap();
+    let first = r.until(any_status);
+    let once = std::fs::read(&state_path).unwrap();
+    r.research.tx.send(ResearchIn::SetDailyCap(7)).unwrap();
+    assert_eq!(r.until(any_status), first);
+    assert_eq!(first, [ResearchOut::Counters { today: 0, cap: 7 }, ResearchOut::Status(ResearchStatus::Paused)]);
+    assert_eq!(std::fs::read(&state_path).unwrap(), once);
+}
+
+#[test]
+fn cap_zero_is_raised_to_one() {
+    let d = dirs();
+    let r = run(&d, RouteHttp::good(), keyless(), clock());
+    r.research.tx.send(ResearchIn::SetDailyCap(0)).unwrap();
+    let seen = r.until(any_status);
+    assert_eq!(seen[0], ResearchOut::Counters { today: 0, cap: 1 });
+    assert_eq!(State::load(&d.vault).cap, 1);
+}
+
+#[test]
+fn a_huge_retry_after_parks_for_at_most_a_day() {
+    for retry in ["10000000000000000", "18446744073709551615"] {
+        let d = dirs();
+        let http = RouteHttp::good();
+        http.set("export.arxiv.org", Some(Ok(resp(429, &[("Retry-After", retry)], ""))));
+        let r = run(&d, http.clone(), keyless(), clock());
+        r.write("Topic/Graphs.md", GRAPHS);
+        r.until(settled);
+        let now = r.clock.now_ms();
+        let until = State::load(&d.vault).exhausted_until["arxiv"];
+        assert!(until > now && until <= now + DAY, "retry-after {retry}: parked until {until}, now {now}");
+        // The thread is alive: a new topic still gets cards from the others.
+        r.write("Topic/Bees.md", BEES);
+        assert_eq!(writes(&r.until(settled)).len(), 1, "retry-after {retry}");
+        assert_eq!(http.count("export.arxiv.org"), 1, "arxiv stays parked");
+    }
+
+    // An enormous reset time reported by OpenAlex is bounded the same way.
+    let d = dirs();
+    let http = RouteHttp::good();
+    let spent = [("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "18446744073709551615")];
+    http.set("api.openalex.org", Some(Ok(resp(200, &spent, &fixture("openalex.json")))));
+    let r = run(&d, http.clone(), keyless(), clock());
+    r.write("Topic/Graphs.md", GRAPHS);
+    r.until(settled);
+    r.write("Topic/Bees.md", BEES);
+    r.until(settled);
+    let now = r.clock.now_ms();
+    let until = State::load(&d.vault).exhausted_until["openalex"];
+    assert!(until > now && until <= now + DAY, "parked until {until}, now {now}");
+    r.write("Topic/Oceans.md", OCEANS);
+    assert!(settled(r.until(settled).last().unwrap()));
 }

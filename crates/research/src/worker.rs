@@ -80,6 +80,12 @@ const POLL: Duration = Duration::from_millis(50);
 /// The provider asked only when the others found nothing.
 const LAST_RESORT: &str = "duckduckgo";
 const HOUR_MS: i64 = 60 * 60 * 1000;
+/// Longest a provider is parked for a `Retry-After` or reset time it sent,
+/// in seconds. A provider's numbers are untrusted: bounding them before the
+/// conversion to milliseconds keeps the sum with now from overflowing, and
+/// a day later the provider is simply asked again (Tavily's monthly reset
+/// is ours, not the provider's, and is not bounded by this).
+const MAX_PARK_S: u64 = 24 * 60 * 60;
 
 /// Starts the research thread and returns at once. `wake` is called after
 /// every message sent out (the app passes `ctx.request_repaint`).
@@ -149,7 +155,7 @@ impl Worker {
             self.save();
         }
         self.counters();
-        self.status(if self.state.paused { ResearchStatus::Paused } else { ResearchStatus::Idle });
+        self.status(self.resting_status());
         loop {
             let msg = if self.deriver.next_deadline().is_some() {
                 match inbox.recv_timeout(POLL) {
@@ -180,12 +186,13 @@ impl Worker {
                 Some(ResearchIn::Pause(paused)) => {
                     self.state.paused = paused;
                     self.save();
-                    self.status(if paused { ResearchStatus::Paused } else { ResearchStatus::Idle });
+                    self.status(self.resting_status());
                 }
                 Some(ResearchIn::SetDailyCap(cap)) => {
-                    self.state.cap = cap;
+                    self.state.cap = cap.max(1);
                     self.save();
                     self.counters();
+                    self.status(self.resting_status());
                 }
                 None => {}
             }
@@ -266,21 +273,34 @@ impl Worker {
                 });
             }
         }
-        let now = self.clock.now_ms();
-        let spent = (0..self.providers.len()).find(|i| {
-            let name = self.providers[*i].name();
-            name != LAST_RESORT && self.state.exhausted(name, now)
-        });
-        let base_left = (0..self.providers.len())
-            .any(|i| self.providers[i].name() != LAST_RESORT && !self.state.exhausted(self.providers[i].name(), now));
         let status = if asked > 0 && offline == asked {
             ResearchStatus::Offline
-        } else if let (Some(i), false) = (spent, base_left) {
-            ResearchStatus::ProviderExhausted(self.providers[i].name())
         } else {
-            ResearchStatus::Idle
+            self.provider_exhausted(self.clock.now_ms()).unwrap_or(ResearchStatus::Idle)
         };
         self.status(status);
+    }
+
+    /// `ProviderExhausted(first)` when every provider but the last resort is
+    /// parked at `now_ms`.
+    fn provider_exhausted(&self, now_ms: i64) -> Option<ResearchStatus> {
+        let mut base = self.providers.iter().map(|p| p.name()).filter(|name| *name != LAST_RESORT).peekable();
+        let first = *base.peek()?;
+        base.all(|name| self.state.exhausted(name, now_ms))
+            .then_some(ResearchStatus::ProviderExhausted(first))
+    }
+
+    /// The status while no search runs: paused, out of today's searches,
+    /// every provider but the last resort parked, or idle. Sent at start, on
+    /// pause and unpause, and after a cap change, so the chip is right at once.
+    fn resting_status(&self) -> ResearchStatus {
+        if self.state.paused {
+            ResearchStatus::Paused
+        } else if self.state.out_of_searches() {
+            ResearchStatus::OutOfSearches
+        } else {
+            self.provider_exhausted(self.clock.now_ms()).unwrap_or(ResearchStatus::Idle)
+        }
     }
 
     /// One provider's hits for `query`: from the cache when fresh, else
@@ -302,7 +322,7 @@ impl Worker {
                 let until = match name {
                     "tavily" => next_month_start_ms(now),
                     _ => match self.providers[i].reset_after_s() {
-                        Some(s) => now + s as i64 * 1000,
+                        Some(s) => now + s.min(MAX_PARK_S) as i64 * 1000,
                         None => now + 24 * HOUR_MS,
                     },
                 };
@@ -310,7 +330,7 @@ impl Worker {
                 self.save();
             }
             Err(ProviderError::RateLimited { retry_after_s }) => {
-                self.state.set_exhausted(name, now + *retry_after_s as i64 * 1000);
+                self.state.set_exhausted(name, now + (*retry_after_s).min(MAX_PARK_S) as i64 * 1000);
                 self.save();
             }
             Err(ProviderError::Blocked) => {
