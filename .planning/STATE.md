@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 current_phase: 3
 current_phase_name: Canvas & graph editing
-current_plan: 7
+current_plan: 8
 status: executing
-stopped_at: Completed 03-06-PLAN.md
-last_updated: "2026-10-23T00:00:08.186Z"
+stopped_at: Completed 03-07-PLAN.md
+last_updated: "2026-10-23T00:23:14.425Z"
 last_activity: 2026-10-22
-last_activity_desc: "03-06 complete (in-card editing: one TextEdit on the shared layout job, 0.4 s autosave via WriteBody, two-click conflict strip, readable-first fly, Enter to edit, [[ autocomplete through build_link, shared DescriptionField); next is 03-07"
-state_head: e9e6f8aadae82b444cc7980f43080bcba95b842a
+last_activity_desc: "03-07 complete (connections: line ports from painted galley rows, link drag across folders with snapping to anchorable blocks, AddLink through link_path, curves from the source line row with labels, LOD and ancestor-frame fallbacks, edge select/edit/remove with Connection removed. [Undo], undo/redo of connect/describe/remove); next is 03-08"
+state_head: 05fca9e39172332d31ddf516bf910a343f0b24b9
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 18
-  completed_plans: 16
-  percent: 89
+  completed_plans: 17
+  percent: 94
 ---
 
 # Project State
@@ -29,12 +29,12 @@ See: .planning/PROJECT.md (updated 2026-10-21)
 ## Current Position
 
 Phase: 3 (Canvas & graph editing) — EXECUTING
-Current Plan: 7
+Current Plan: 8
 Total Plans in Phase: 8
 Status: Ready to execute
-Last activity: 2026-10-22 — 03-06 complete (in-card editing: one TextEdit on the shared layout job, 0.4 s autosave via WriteBody, two-click conflict strip, readable-first fly, Enter to edit, [[ autocomplete through build_link, shared DescriptionField); next is 03-07
+Last activity: 2026-10-22 — 03-07 complete (connections: line ports from painted galley rows, link drag across folders with snapping to anchorable blocks, AddLink through link_path, curves from the source line row with labels, LOD and ancestor-frame fallbacks, edge select/edit/remove with Connection removed. [Undo], undo/redo of connect/describe/remove); next is 03-08
 
-Progress: [█████████░] 89% of planned plans (16/18); Phase 3: 6/8
+Progress: [█████████░] 94% of planned plans (17/18); Phase 3: 7/8
 
 ## Performance Metrics
 
@@ -76,6 +76,7 @@ Progress: [█████████░] 89% of planned plans (16/18); Phase 3
 | Phase 03 P04 | 35min | 3 tasks | 10 files |
 | Phase 03 P05 | 18min | 3 tasks | 8 files |
 | Phase 03 P06 | 15min | 3 tasks | 5 files |
+| Phase 03 P07 | 20min | 3 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -124,6 +125,9 @@ Recent decisions affecting current work:
 - [Phase 3]: 03-06: one job builder for the painted body and the in-card TextEdit layouter; body_area on whole points so edit mode moves nothing; autosave 0.4 s idle via WriteBody with base hash
 - [Phase 3]: 03-06: a dirty buffer facing an outside change keeps its text behind the two-click conflict strip; leaving edit mode then parks the buffer for the session (HUMAN-QUESTIONS #31)
 - [Phase 3]: 03-06: [[ autocomplete ranks with shell::fuzzy_rank and inserts only VaultIndex::build_link output; DescriptionField in space/describe.rs is shared with 03-07
+- [Phase 3]: 03-07: edge curves fill a shape slot reserved under the cards; dots and labels paint above; edges are named by (source rel, link span) across snapshots
+- [Phase 3]: 03-07: a source line clipped below the body leaves at the body edge; a target row counts only when visible; an off-canvas card uses its true rect, a size-culled folder its nearest drawn ancestor frame
+- [Phase 3]: 03-07: a port press starts the link drag at once; drops snap to the nearest anchorable block; AddLink carries index.link_path and the source hash
 
 ### Pending Todos
 
@@ -153,6 +157,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-22T23:59:56.996Z
-Stopped at: Completed 03-06-PLAN.md
+Last session: 2026-10-23T00:23:14.404Z
+Stopped at: Completed 03-07-PLAN.md
 Resume file: None
