@@ -37,7 +37,8 @@ use edges::EdgeGeom;
 use edit::{CardEditor, CompleteStage, LinkComplete};
 use frames::Frames;
 use interact::{
-    CanvasIntent, CardAt, EditCursor, Gesture, Interaction, Op, Place, WriteKind, WriteRequest,
+    CanvasIntent, CardAt, EditCursor, EdgeAction, EdgeRef, Gesture, Interaction, Op, Place,
+    WriteKind, WriteRequest,
 };
 use notice::{Notice, NoticeAction};
 use pick::{CardPart, Drawn, Hit, Item};
@@ -182,6 +183,10 @@ pub struct Space {
     rows: HashMap<String, cards::CardRows>,
     /// Last frame's drawn connections, for hover and picking.
     edges: Vec<EdgeGeom>,
+    /// The connection a right-click opened the context menu on, and
+    /// whether the menu has shown.
+    menu_edge: Option<EdgeRef>,
+    menu_open: bool,
 }
 
 impl Default for Space {
@@ -214,6 +219,8 @@ impl Default for Space {
             bodies: HashMap::new(),
             rows: HashMap::new(),
             edges: Vec::new(),
+            menu_edge: None,
+            menu_open: false,
         }
     }
 }
@@ -294,6 +301,8 @@ impl Space {
             self.bodies.clear();
             self.rows.clear();
             self.edges.clear();
+            self.menu_edge = None;
+            self.menu_open = false;
             self.root = Some(snapshot.root.clone());
             self.index = None;
         }
@@ -579,6 +588,20 @@ impl Space {
             Gesture::Press { pos, button, .. } => {
                 self.fly = None;
                 let hit = place.hit(pos);
+                // A right-click on a connection selects it for its menu.
+                if button == interact::PointerButton::Secondary {
+                    self.menu_edge = match &hit {
+                        Hit::Edge { link } | Hit::EdgeLabel { link } => place.edge(*link),
+                        _ => None,
+                    };
+                    self.menu_open = false;
+                    if let Some(edge) = &self.menu_edge {
+                        self.selection = Some(Selection::Edge {
+                            source: edge.source.clone(),
+                            span: edge.span.clone(),
+                        });
+                    }
+                }
                 self.interaction.on_press(hit, pos, button);
                 Vec::new()
             }
@@ -588,6 +611,18 @@ impl Space {
                 let hit = place.hit(pos);
                 self.interaction.on_press(hit, pos, interact::PointerButton::Primary);
                 self.interaction.on_release(pos, &place)
+            }
+            // A double-click on a label edits its description.
+            Gesture::DoubleClick { pos }
+                if let Hit::EdgeLabel { link } = place.hit(pos)
+                    && let Some(edge) = place.edge(link) =>
+            {
+                self.selection = Some(Selection::Edge {
+                    source: edge.source.clone(),
+                    span: edge.span.clone(),
+                });
+                self.interaction
+                    .on_edge_action(EdgeAction::EditDescription, &edge, &index)
             }
             Gesture::DoubleClick { pos } => {
                 let hit = place.hit(pos);
@@ -849,6 +884,13 @@ impl Space {
                         {
                             self.pending_select = Some(rel.clone());
                         }
+                        if *op == Op::EditDescription {
+                            self.follow_described_edge(&request, outcomes);
+                        }
+                        if *op == Op::RemoveConnection {
+                            let removed = Notice::info(notice::COPY_REMOVED, now);
+                            self.notice = Some(removed.with_action(NoticeAction::Undo));
+                        }
                     }
                     Some(kind) => {
                         self.snap_back(&request);
@@ -890,6 +932,56 @@ impl Space {
             (WriteKind::SaveBody { rel }, failure) => {
                 self.settle_save(rel, &request, outcomes, failure);
             }
+        }
+    }
+
+    /// A selected connection whose description was rewritten keeps its
+    /// selection: its span now ends elsewhere in the written text.
+    fn follow_described_edge(&mut self, request: &WriteRequest, outcomes: &[Outcome]) {
+        let Some(VaultCmd::SetLinkDescription { rel, span, .. }) = request.cmds.first() else {
+            return;
+        };
+        if self.selection != Some(Selection::Edge { source: rel.clone(), span: span.clone() }) {
+            return;
+        }
+        let after = outcomes
+            .iter()
+            .flat_map(|o| &o.files)
+            .find(|f| f.rel == *rel)
+            .and_then(|f| f.after.as_deref());
+        if let Some(link) = after.and_then(|text| {
+            tapestry_vault::links::parse(text)
+                .into_iter()
+                .find(|l| l.span.start == span.start)
+        }) {
+            self.selection = Some(Selection::Edge {
+                source: rel.clone(),
+                span: link.span,
+            });
+        }
+    }
+
+    /// The selected connection, as the snapshot names it.
+    fn selected_edge(&self) -> Option<EdgeRef> {
+        let Some(Selection::Edge { source, span }) = &self.selection else {
+            return None;
+        };
+        let index = self.index.as_ref()?;
+        let link = index.links.iter().find(|l| l.source == *source && l.span == *span)?;
+        Some(EdgeRef {
+            source: source.clone(),
+            span: span.clone(),
+            description: link.description.clone(),
+        })
+    }
+
+    /// An edit or removal of `edge`, from a key or its context menu.
+    fn act_on_edge(&mut self, action: EdgeAction, edge: &EdgeRef) {
+        let Some(index) = self.index.clone() else {
+            return;
+        };
+        for intent in self.interaction.on_edge_action(action, edge, &index) {
+            self.apply_intent(&index, intent);
         }
     }
 
@@ -999,6 +1091,21 @@ impl Space {
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.cancel();
+        }
+        // With the keyboard free, Enter edits a selected connection's
+        // description and Delete or Backspace removes it.
+        if self.editor.is_none()
+            && self.interaction.describe.is_none()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && let Some(edge) = self.selected_edge()
+        {
+            let keys = [egui::Key::Enter, egui::Key::Delete, egui::Key::Backspace];
+            let pressed = keys
+                .into_iter()
+                .find(|k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, *k)));
+            if let Some(action) = pressed.and_then(interact::edge_key_action) {
+                self.act_on_edge(action, &edge);
+            }
         }
         // Enter with the keyboard free edits the selected card.
         if self.editor.is_none()
@@ -1200,6 +1307,7 @@ impl Space {
         // pointer (research Pattern 2 draw order).
         self.show_editor(ui, view, now);
         self.show_describe(ui);
+        self.show_edge_menu(ui, &response);
 
         // The Phase 2 status lines.
         match &view.status {
@@ -1577,8 +1685,38 @@ impl Space {
         }
     }
 
+    /// The context menu of a right-clicked connection: Edit description and
+    /// Remove connection, mapped to the same actions as Enter and Delete.
+    fn show_edge_menu(&mut self, ui: &egui::Ui, response: &egui::Response) {
+        let Some(edge) = self.menu_edge.clone() else {
+            return;
+        };
+        let mut picked = None;
+        let shown = response.context_menu(|ui| {
+            let items = interact::edge_menu_items();
+            for (label, action) in items.into_iter().zip(interact::EDGE_MENU_ACTIONS) {
+                if ui.button(label).clicked() {
+                    picked = Some(action);
+                    ui.close();
+                }
+            }
+        });
+        if shown.is_some() {
+            self.menu_open = true;
+        } else if self.menu_open || !ui.input(|i| i.pointer.secondary_down()) {
+            self.menu_edge = None;
+            self.menu_open = false;
+        }
+        if let Some(action) = picked {
+            self.menu_edge = None;
+            self.menu_open = false;
+            self.act_on_edge(action, &edge);
+        }
+    }
+
     /// The description field of a connection being made, at its curve's
-    /// midpoint; Enter writes it, Esc closes it.
+    /// midpoint, or of one being described again, at its label; Enter
+    /// writes it, Esc closes it.
     fn show_describe(&mut self, ui: &egui::Ui) {
         let Some(index) = self.index.clone() else {
             return;
@@ -1597,6 +1735,14 @@ impl Space {
                     .pending(source_rel, *line, &target.rel, target.line)
                     .map(|p| edges::curve(p, 1.0, 1.0).sample(0.5))
             }
+            Some(interact::Describe::Edit { source, span, .. }) => self
+                .edges
+                .iter()
+                .find(|e| e.source == *source && e.span == *span)
+                .map(|e| {
+                    let mid = || edges::curve(e.points, 1.0, 1.0).sample(0.5);
+                    e.label_rect.map_or_else(mid, |r| r.left_bottom())
+                }),
         };
         let at = at
             .or(self.interaction.pointer())
@@ -2044,6 +2190,345 @@ mod tests {
             .expect("the label is painted");
         assert!((label.center() - mid).length() < 1.0, "{label:?} vs {mid:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Headless frames at a running time.
+    struct Frames2 {
+        h: Headless,
+        t: f64,
+    }
+
+    impl Frames2 {
+        fn new() -> Self {
+            Frames2 {
+                h: Headless::new(),
+                t: 1.0,
+            }
+        }
+
+        fn run(
+            &mut self,
+            space: &mut Space,
+            view: &VaultView,
+            events: Vec<egui::Event>,
+        ) -> Vec<egui::epaint::Shape> {
+            self.t += 0.05;
+            self.h.frame(space, view, canvas(), self.t, events)
+        }
+    }
+
+    /// The link written in `source` on file line `line` in this snapshot.
+    fn link_on(view: &VaultView, source: &str, line: usize) -> tapestry_vault::index::LinkRec {
+        index_of(view)
+            .links
+            .iter()
+            .find(|l| l.source == source && l.source_line == line)
+            .unwrap_or_else(|| panic!("no link on {source} line {line}"))
+            .clone()
+    }
+
+    fn select_link(space: &mut Space, view: &VaultView, source: &str, line: usize) {
+        let link = link_on(view, source, line);
+        space.selection = Some(Selection::Edge {
+            source: source.into(),
+            span: link.span,
+        });
+    }
+
+    /// The selected edge's description field: Enter opens it prefilled;
+    /// `text` replaces it and Enter saves; the report is pumped.
+    fn describe_selected(
+        space: &mut Space,
+        f: &mut Frames2,
+        view: &VaultView,
+        host: &VaultHost,
+        text: &str,
+    ) {
+        f.run(space, view, vec![key(egui::Key::Enter)]);
+        assert!(
+            matches!(&space.interaction.describe, Some(interact::Describe::Edit { .. })),
+            "Enter opens the field: {:?}",
+            space.interaction.describe
+        );
+        f.run(space, view, Vec::new());
+        f.run(space, view, Vec::new());
+        // The prefilled text is all selected: typing replaces it.
+        f.run(space, view, vec![egui::Event::Text(text.into())]);
+        f.run(space, view, vec![key(egui::Key::Enter)]);
+        assert!(space.interaction.describe.is_none());
+        assert_eq!(space.outbox.len(), 1);
+        pump_ok(space, host);
+    }
+
+    /// Drags from line `line` of Alpha to file line `target_line` of
+    /// Gamma (flying there mid-drag), describes it and pumps the report.
+    fn connect_alpha_to_gamma(
+        space: &mut Space,
+        f: &mut Frames2,
+        view: &VaultView,
+        host: &VaultHost,
+        line: usize,
+        target_line: usize,
+        description: &str,
+    ) {
+        space.camera = Camera {
+            focus: "A".into(),
+            center: DVec2::new(415.0, 75.0),
+            zoom: 1.0,
+        };
+        f.run(space, view, Vec::new());
+        let port = space.port_pos("A/Alpha.md", line).expect("Alpha's port");
+        f.run(space, view, pointer(port, None));
+        f.run(space, view, pointer(port, Some(true)));
+        f.run(space, view, pointer(port + egui::vec2(50.0, 30.0), None));
+        at_gamma(space, view);
+        f.run(space, view, pointer(egui::pos2(30.0, 30.0), None));
+        let drop = space.line_row_center("A/B/C/Gamma.md", target_line).expect("Gamma's row");
+        f.run(space, view, pointer(drop, None));
+        f.run(space, view, pointer(drop, Some(false)));
+        assert!(space.interaction.describe.is_some());
+        f.run(space, view, Vec::new());
+        f.run(space, view, vec![egui::Event::Text(description.into())]);
+        f.run(space, view, vec![key(egui::Key::Enter)]);
+        assert_eq!(space.outbox.len(), 1);
+        pump_ok(space, host);
+    }
+
+    fn snapshot_where(host: &VaultHost, rel: &'static str, want: impl Fn(&str) -> bool) -> VaultView {
+        wait_snapshot(host, |v| {
+            v.snapshot
+                .as_ref()
+                .is_some_and(|s| s.index.notes.get(rel).is_some_and(|n| want(&n.text)))
+        })
+    }
+
+    #[test]
+    fn enter_on_a_selected_edge_edits_its_description_end_to_end() {
+        let (root, host, view) = host_on_copy("space-edge-describe");
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        let mut f = Frames2::new();
+        f.run(&mut space, &view, Vec::new());
+        select_link(&mut space, &view, "A/Alpha.md", 5);
+        f.run(&mut space, &view, vec![key(egui::Key::Enter)]);
+        let Some(interact::Describe::Edit { field, .. }) = &space.interaction.describe else {
+            panic!("{:?}", space.interaction.describe);
+        };
+        assert_eq!(field.mode, describe::DescribeMode::Edit);
+        assert_eq!(field.text, "the deep note", "prefilled");
+        assert!(space.editor.is_none(), "Enter on an edge does not open a card");
+        f.run(&mut space, &view, Vec::new());
+        f.run(&mut space, &view, Vec::new());
+        f.run(&mut space, &view, vec![egui::Event::Text("a deeper note".into())]);
+        f.run(&mut space, &view, vec![key(egui::Key::Enter)]);
+        assert_eq!(space.outbox.len(), 1);
+        pump_ok(&mut space, &host);
+        let alpha = read(&root.join("A/Alpha.md"));
+        assert_eq!(
+            alpha.lines().nth(5),
+            Some("Alpha links down to [[Gamma#^g1|a deeper note]]."),
+            "{alpha}"
+        );
+        let view = snapshot_where(&host, "A/Alpha.md", |t| t.contains("a deeper note"));
+        f.run(&mut space, &view, Vec::new());
+        let edge = space
+            .edges
+            .iter()
+            .find(|e| e.source == "A/Alpha.md")
+            .expect("the edge is still drawn");
+        assert_eq!(edge.label.as_ref().map(|l| l.1.as_str()), Some("a deeper note"));
+        // It stays selected under its new span.
+        assert_eq!(
+            space.selection(),
+            Some(&Selection::Edge {
+                source: "A/Alpha.md".into(),
+                span: link_on(&view, "A/Alpha.md", 5).span
+            })
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_removes_the_connection_and_keeps_the_text_end_to_end() {
+        let (root, host, view) = host_on_copy("space-edge-remove");
+        let original = read(&root.join("A/Alpha.md"));
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        let mut f = Frames2::new();
+        f.run(&mut space, &view, Vec::new());
+        select_link(&mut space, &view, "A/Alpha.md", 5);
+        f.run(&mut space, &view, vec![key(egui::Key::Delete)]);
+        assert_eq!(space.outbox.len(), 1, "one RemoveLink");
+        pump_ok(&mut space, &host);
+        let alpha = read(&root.join("A/Alpha.md"));
+        assert_eq!(alpha.lines().nth(5), Some("Alpha links down to the deep note."), "{alpha}");
+        let notice = space.notice.as_ref().expect("a notice");
+        assert_eq!(notice.text, "Connection removed.");
+        assert_eq!(notice.action, Some(NoticeAction::Undo));
+        let view = snapshot_where(&host, "A/Alpha.md", |t| !t.contains("[["));
+        f.run(&mut space, &view, Vec::new());
+        let shapes = f.run(&mut space, &view, Vec::new());
+        assert!(space.edges.iter().all(|e| e.source != "A/Alpha.md"), "the edge is gone");
+        assert_eq!(space.selection(), None);
+        // The notice's Undo puts the exact line back.
+        let (_, undo) = text_shapes(&shapes)
+            .into_iter()
+            .find(|(t, _)| t.galley.text() == "Undo")
+            .expect("the Undo button");
+        let click = |pos: egui::Pos2| {
+            let mut events = pointer(pos, Some(true));
+            events.extend(pointer(pos, Some(false)));
+            events
+        };
+        f.run(&mut space, &view, click(undo.center()));
+        assert_eq!(space.outbox.len(), 1, "the undo is queued");
+        pump_ok(&mut space, &host);
+        assert_eq!(read(&root.join("A/Alpha.md")), original);
+        assert_eq!(space.notice_text(), Some("Undid remove connection."));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_and_redo_connect_describe_and_remove_end_to_end() {
+        let (root, host, view) = host_on_copy("space-edge-undo");
+        let (alpha_path, gamma_path) = (root.join("A/Alpha.md"), root.join("A/B/C/Gamma.md"));
+        let (alpha0, gamma0) = (read(&alpha_path), read(&gamma_path));
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        let mut f = Frames2::new();
+
+        // Connect to Gamma's second paragraph: a new ^id goes into Gamma.
+        connect_alpha_to_gamma(&mut space, &mut f, &view, &host, 0, 2, "goes deeper");
+        let gamma1 = read(&gamma_path);
+        assert_ne!(gamma1, gamma0, "an anchor was inserted");
+        assert!(gamma1.lines().nth(2).unwrap().starts_with("Another Gamma paragraph. ^"), "{gamma1}");
+        let view = snapshot_where(&host, "A/Alpha.md", |t| t.contains("goes deeper"));
+
+        // Describe it again.
+        f.run(&mut space, &view, Vec::new());
+        select_link(&mut space, &view, "A/Alpha.md", 0);
+        describe_selected(&mut space, &mut f, &view, &host, "goes further");
+        let view = snapshot_where(&host, "A/Alpha.md", |t| t.contains("goes further"));
+
+        // Remove it.
+        f.run(&mut space, &view, Vec::new());
+        select_link(&mut space, &view, "A/Alpha.md", 0);
+        f.run(&mut space, &view, vec![key(egui::Key::Backspace)]);
+        pump_ok(&mut space, &host);
+        let (alpha3, gamma3) = (read(&alpha_path), read(&gamma_path));
+        assert_eq!(alpha3.lines().next(), Some("Alpha opens the A folder. goes further"), "{alpha3}");
+
+        for copy in ["Undid remove connection.", "Undid edit description.", "Undid connect."] {
+            space.undo();
+            pump_ok(&mut space, &host);
+            assert_eq!(space.notice_text(), Some(copy));
+        }
+        assert_eq!(read(&alpha_path), alpha0, "Alpha's exact bytes");
+        assert_eq!(read(&gamma_path), gamma0, "Gamma's exact bytes, without the new ^id");
+        for copy in ["Redid connect.", "Redid edit description.", "Redid remove connection."] {
+            space.redo();
+            pump_ok(&mut space, &host);
+            assert_eq!(space.notice_text(), Some(copy));
+        }
+        assert_eq!((read(&alpha_path), read(&gamma_path)), (alpha3, gamma3));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn link_refused_and_conflict_show_their_copy() {
+        let view = nested_view();
+        let index = index_of(&view);
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        let mut f = Frames2::new();
+        f.run(&mut space, &view, Vec::new());
+        let curves = |shapes: &[egui::epaint::Shape]| beziers(shapes).len();
+        let idle = curves(&f.run(&mut space, &view, Vec::new()));
+
+        // A refused Connect: its copy, and its pending curve goes.
+        let connect = WriteRequest {
+            kind: WriteKind::Edit(Op::Connect),
+            cmds: vec![VaultCmd::AddLink {
+                source_rel: "A/Alpha.md".into(),
+                line: 0,
+                target_rel: "A/Beta.md".into(),
+                target_line: Some(4),
+                description: "beside".into(),
+                link_path: index.link_path("A/Beta.md"),
+                base_hash: Some(index.notes["A/Alpha.md"].hash),
+            }],
+        };
+        space.in_flight.insert(7, Sent::new(connect));
+        let shapes = f.run(&mut space, &view, Vec::new());
+        assert_eq!(curves(&shapes), idle + 1, "the pending curve");
+        let half = egui::epaint::ColorMode::Solid(LINK.gamma_multiply(edges::IN_FLIGHT_ALPHA));
+        assert!(shapes.iter().any(|s| {
+            matches!(s, egui::epaint::Shape::CubicBezier(c) if c.stroke.color == half)
+        }));
+        space.on_report(&failed(7, WriteFailureKind::LinkRefused));
+        assert_eq!(
+            space.notice_text(),
+            Some("Couldn’t link there. Drop on another note’s paragraph, list item, quote, or table.")
+        );
+        assert_eq!(curves(&f.run(&mut space, &view, Vec::new())), idle, "the pending curve is gone");
+
+        // A conflicting description edit: its copy; the edge is as it was.
+        select_link(&mut space, &view, "A/Alpha.md", 5);
+        let before = space.edges.iter().find(|e| e.source == "A/Alpha.md").cloned().unwrap();
+        let link = link_on(&view, "A/Alpha.md", 5);
+        let edit = WriteRequest {
+            kind: WriteKind::Edit(Op::EditDescription),
+            cmds: vec![VaultCmd::SetLinkDescription {
+                rel: "A/Alpha.md".into(),
+                span: link.span.clone(),
+                description: "changed".into(),
+                base_hash: 1,
+            }],
+        };
+        space.in_flight.insert(8, Sent::new(edit));
+        space.on_report(&failed(8, WriteFailureKind::Conflict));
+        assert_eq!(
+            space.notice_text(),
+            Some("This note changed outside Tapestry. It has been reloaded; try again.")
+        );
+        f.run(&mut space, &view, Vec::new());
+        let after = space.edges.iter().find(|e| e.source == "A/Alpha.md").cloned().unwrap();
+        assert_eq!((after.points, &after.label, after.alpha), (before.points, &before.label, before.alpha));
+        assert_eq!(after.label.unwrap().1, "the deep note");
+        assert_eq!(space.undo.undo_len(), 0, "nothing was written");
+    }
+
+    #[test]
+    fn escape_cancels_a_live_link_drag() {
+        let view = nested_view();
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(415.0, 75.0));
+        let mut f = Frames2::new();
+        f.run(&mut space, &view, Vec::new());
+        let port = space.port_pos("A/Alpha.md", 0).unwrap();
+        let beta = space.line_row_center("A/Beta.md", 4).expect("Beta's body row");
+        let press = Gesture::Press {
+            pos: port,
+            button: PointerButton::Primary,
+            time: 0.0,
+        };
+        space.apply_gesture(&view, press, 0.0);
+        space.apply_gesture(&view, Gesture::Move { pos: beta, time: 0.1 }, 0.1);
+        assert!(space.interaction.link_drag().unwrap().3.is_some(), "over Beta");
+        space.cancel();
+        assert!(space.interaction.link_drag().is_none());
+        space.apply_gesture(&view, Gesture::Release { pos: beta, time: 0.2 }, 0.2);
+        assert!(space.interaction.describe.is_none(), "no field");
+        assert!(space.outbox.is_empty(), "no write");
+
+        // Esc in an open description field closes it, writing nothing.
+        space.apply_gesture(&view, press, 1.0);
+        space.apply_gesture(&view, Gesture::Move { pos: beta, time: 1.1 }, 1.1);
+        space.apply_gesture(&view, Gesture::Release { pos: beta, time: 1.2 }, 1.2);
+        assert!(space.interaction.describe.is_some());
+        f.run(&mut space, &view, vec![key(egui::Key::Escape)]);
+        assert!(space.interaction.describe.is_none());
+        assert!(space.outbox.is_empty());
     }
 
     #[test]

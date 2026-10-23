@@ -35,9 +35,7 @@ pub enum Op {
     MoveCard,
     ResizeCard,
     Connect,
-    #[cfg_attr(not(test), expect(dead_code, reason = "connections arrive in 03-07"))]
     EditDescription,
-    #[cfg_attr(not(test), expect(dead_code, reason = "connections arrive in 03-07"))]
     RemoveConnection,
     #[cfg_attr(not(test), expect(dead_code, reason = "folder moves arrive in 03-08"))]
     MoveFolder,
@@ -194,7 +192,7 @@ pub struct LinkTarget {
     pub line: Option<usize>,
 }
 
-/// The description field of a connection being made.
+/// The description field of a connection being made or described again.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Describe {
     /// A drop being described: line `line` of `source_rel` to `target`.
@@ -204,13 +202,45 @@ pub enum Describe {
         target: LinkTarget,
         field: DescriptionField,
     },
+    /// The description of the link at `span` in `source`, prefilled.
+    Edit {
+        source: String,
+        span: std::ops::Range<usize>,
+        field: DescriptionField,
+    },
 }
 
 impl Describe {
     pub fn field_mut(&mut self) -> &mut DescriptionField {
         match self {
-            Describe::Connect { field, .. } => field,
+            Describe::Connect { field, .. } | Describe::Edit { field, .. } => field,
         }
+    }
+}
+
+/// What can be done to a selected connection (UI-SPEC Edge actions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeAction {
+    /// Enter, a double-click on the label, or the menu's first item.
+    EditDescription,
+    /// Delete or Backspace, or the menu's second item.
+    Remove,
+}
+
+/// The edge context menu, in order (UI-SPEC copy).
+pub fn edge_menu_items() -> [&'static str; 2] {
+    ["Edit description", "Remove connection"]
+}
+
+/// The action of each edge menu item, in the order of [`edge_menu_items`].
+pub const EDGE_MENU_ACTIONS: [EdgeAction; 2] = [EdgeAction::EditDescription, EdgeAction::Remove];
+
+/// The key that acts on a selected connection with the keyboard free.
+pub fn edge_key_action(key: egui::Key) -> Option<EdgeAction> {
+    match key {
+        egui::Key::Enter => Some(EdgeAction::EditDescription),
+        egui::Key::Delete | egui::Key::Backspace => Some(EdgeAction::Remove),
+        _ => None,
     }
 }
 
@@ -537,9 +567,44 @@ impl Interaction {
         out
     }
 
+    /// An action on the connection `edge`: editing opens the description
+    /// field prefilled with its description; removing writes RemoveLink
+    /// (the link syntax goes, its text stays) with the source note's hash.
+    pub fn on_edge_action(
+        &mut self,
+        action: EdgeAction,
+        edge: &EdgeRef,
+        index: &VaultIndex,
+    ) -> Vec<CanvasIntent> {
+        let Some(note) = index.notes.get(&edge.source) else {
+            return Vec::new();
+        };
+        match action {
+            EdgeAction::EditDescription => {
+                self.drag = Drag::None;
+                let text = edge.description.clone().unwrap_or_default();
+                self.describe = Some(Describe::Edit {
+                    source: edge.source.clone(),
+                    span: edge.span.clone(),
+                    field: DescriptionField::new(DescribeMode::Edit, text),
+                });
+                Vec::new()
+            }
+            EdgeAction::Remove => vec![CanvasIntent::Write(WriteRequest {
+                kind: WriteKind::Edit(Op::RemoveConnection),
+                cmds: vec![VaultCmd::RemoveLink {
+                    rel: edge.source.clone(),
+                    span: edge.span.clone(),
+                    base_hash: note.hash,
+                }],
+            })],
+        }
+    }
+
     /// What the description field gave: a valid description writes the
     /// connection (AddLink through the Store's shared link builder, with
-    /// the source note's hash); a cancel writes nothing.
+    /// the source note's hash) or its new description (SetLinkDescription);
+    /// a cancel writes nothing.
     pub fn on_describe(&mut self, outcome: DescribeOutcome, index: &VaultIndex) -> Vec<CanvasIntent> {
         let description = match outcome {
             DescribeOutcome::Cancel => {
@@ -572,6 +637,20 @@ impl Interaction {
                         target_line: target.line,
                         description,
                         base_hash: Some(source.hash),
+                    }],
+                })]
+            }
+            Some(Describe::Edit { source, span, .. }) => {
+                let Some(note) = index.notes.get(&source) else {
+                    return Vec::new();
+                };
+                vec![CanvasIntent::Write(WriteRequest {
+                    kind: WriteKind::Edit(Op::EditDescription),
+                    cmds: vec![VaultCmd::SetLinkDescription {
+                        rel: source,
+                        span,
+                        description,
+                        base_hash: note.hash,
                     }],
                 })]
             }
@@ -1269,6 +1348,63 @@ mod tests {
         // Frontmatter lines are not blocks.
         let text = "---\nx: 1\n---\nBody line.\n";
         assert_eq!(anchorable_line(text, 1), Some(3));
+    }
+
+    #[test]
+    fn edge_context_menu_offers_edit_and_remove() {
+        assert_eq!(edge_menu_items(), ["Edit description", "Remove connection"]);
+        assert_eq!(EDGE_MENU_ACTIONS[0], edge_key_action(egui::Key::Enter).unwrap());
+        assert_eq!(EDGE_MENU_ACTIONS[1], edge_key_action(egui::Key::Delete).unwrap());
+        assert_eq!(EDGE_MENU_ACTIONS[1], edge_key_action(egui::Key::Backspace).unwrap());
+        assert_eq!(edge_key_action(egui::Key::A), None);
+
+        let index = index_of(&nested_view());
+        let link = index
+            .links
+            .iter()
+            .find(|l| l.source == "A/Alpha.md")
+            .expect("Alpha's link to Gamma");
+        let edge = EdgeRef {
+            source: link.source.clone(),
+            span: link.span.clone(),
+            description: link.description.clone(),
+        };
+        let hash = index.notes["A/Alpha.md"].hash;
+        // Edit description: the field opens prefilled, and saves through
+        // SetLinkDescription with the source hash.
+        let mut it = Interaction::default();
+        assert!(it.on_edge_action(EDGE_MENU_ACTIONS[0], &edge, &index).is_empty());
+        let Some(Describe::Edit { field, .. }) = &it.describe else {
+            panic!("{:?}", it.describe);
+        };
+        assert_eq!((field.mode, field.text.as_str()), (DescribeMode::Edit, "the deep note"));
+        assert_eq!(field.helper(), "Enter to save · Esc to cancel");
+        let out = it.on_describe(DescribeOutcome::Submit("a deeper note".into()), &index);
+        assert_eq!(
+            out,
+            vec![CanvasIntent::Write(WriteRequest {
+                kind: WriteKind::Edit(Op::EditDescription),
+                cmds: vec![VaultCmd::SetLinkDescription {
+                    rel: "A/Alpha.md".into(),
+                    span: link.span.clone(),
+                    description: "a deeper note".into(),
+                    base_hash: hash,
+                }],
+            })]
+        );
+        // Remove connection: one RemoveLink with the source hash.
+        let removed = vec![CanvasIntent::Write(WriteRequest {
+            kind: WriteKind::Edit(Op::RemoveConnection),
+            cmds: vec![VaultCmd::RemoveLink {
+                rel: "A/Alpha.md".into(),
+                span: link.span.clone(),
+                base_hash: hash,
+            }],
+        })];
+        assert_eq!(it.on_edge_action(EDGE_MENU_ACTIONS[1], &edge, &index), removed);
+        let delete = edge_key_action(egui::Key::Delete).unwrap();
+        assert_eq!(it.on_edge_action(delete, &edge, &index), removed);
+        assert!(it.describe.is_none());
     }
 
     #[test]

@@ -14,7 +14,6 @@ pub const COPY_UNDO_CONFLICT: &str =
     "Can’t undo: a note changed since. Your files were left as they are.";
 pub const COPY_LINK_REFUSED: &str =
     "Couldn’t link there. Drop on another note’s paragraph, list item, quote, or table.";
-#[expect(dead_code, reason = "removing a connection arrives in 03-07")]
 pub const COPY_REMOVED: &str = "Connection removed.";
 
 pub const INFO_SECONDS: f64 = 3.0;
@@ -74,7 +73,6 @@ impl Notice {
         Self::new(text, NoticeKind::Error, now)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "Connection removed. [Undo] arrives in 03-07"))]
     pub fn with_action(mut self, action: NoticeAction) -> Self {
         self.action = Some(action);
         self
