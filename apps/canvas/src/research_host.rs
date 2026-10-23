@@ -751,4 +751,106 @@ mod tests {
         let _ = std::fs::remove_dir_all(&one);
         let _ = std::fs::remove_dir_all(&two);
     }
+
+    #[test]
+    #[ignore = "network: real OpenAlex, arXiv and Wikipedia"]
+    fn live_providers_bring_source_cards() {
+        use super::test_support::keyless;
+        use crate::shell::{NavigationKind, NavigationTarget};
+        use crate::space::test_support::{Headless, canvas, temp_research_vault};
+        use tapestry_embed::HashEmbed;
+
+        const PROMPTING: &str = "Topic/Graphs.md";
+        let root = temp_research_vault("research-live");
+        let host = VaultHost::start_at(root.clone(), egui::Context::default());
+        let view = wait_snapshot(&host, |v| v.status == VaultStatus::Ready && v.snapshot.is_some());
+        let before: Vec<String> = view.snapshot.as_ref().unwrap().index.notes.keys().cloned().collect();
+        let cache = temp_cache("live");
+        let clock: Arc<dyn Clock> = Arc::new(tapestry_research::SystemClock);
+        let http: Arc<dyn tapestry_research::Http> = Arc::new(tapestry_research::UreqHttp::new());
+        let worker_clock = clock.clone();
+        let worker_cache = cache.clone();
+        let mut research = ResearchHost::new(
+            clock,
+            Box::new(move |root| {
+                tapestry_research::start(
+                    ResearchConfig {
+                        clock: worker_clock.clone(),
+                        ..ResearchConfig::default()
+                    },
+                    Arc::new(HashEmbed { dims: 64 }),
+                    http.clone(),
+                    keyless(),
+                    root.to_path_buf(),
+                    worker_cache.clone(),
+                    Box::new(|| {}),
+                )
+            }),
+        );
+
+        // Open the user's note, enter edit mode with Enter, and type a new
+        // paragraph at the end of it, as the user would.
+        let mut space = Space::default();
+        let mut h = Headless::new();
+        let start = Instant::now();
+        let now = || start.elapsed().as_secs_f64();
+        assert!(space.navigate_now(&view, NavigationTarget::new(NavigationKind::Note, PROMPTING)));
+        let key = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.frame(&mut space, &view, canvas(), now(), Vec::new());
+        h.frame(&mut space, &view, canvas(), now(), vec![key(egui::Key::Enter)]);
+        assert_eq!(space.editing(), Some(PROMPTING));
+        h.frame(&mut space, &view, canvas(), now(), Vec::new());
+        h.frame(&mut space, &view, canvas(), now(), vec![key(egui::Key::Enter), key(egui::Key::Enter)]);
+        let paragraph = "Voronoi diagrams in computational geometry partition the plane into cells \
+            around seed points; the Delaunay triangulation is their dual, and Fortune's sweep line \
+            algorithm builds the diagram in n log n time.";
+        h.frame(&mut space, &view, canvas(), now(), vec![egui::Event::Text(paragraph.into())]);
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut found = Vec::new();
+        while found.is_empty() {
+            assert!(Instant::now() < deadline, "no source card arrived within 60 s: {:?}", research.ui());
+            let view = host.view();
+            research.sync(&view);
+            for batch in research.poll() {
+                space.queue_research(&view, batch, now());
+            }
+            for (rel, body) in space.take_saved() {
+                assert!(body.contains("Voronoi"), "the typed paragraph was saved");
+                research.edited(rel, body);
+            }
+            space.pump(&host);
+            h.frame(&mut space, &view, canvas(), now(), Vec::new());
+            if let Some(snapshot) = &view.snapshot {
+                found = snapshot
+                    .index
+                    .notes
+                    .values()
+                    .filter(|n| n.folder == "Topic" && !before.contains(&n.rel))
+                    .filter_map(|n| Some((n, source_meta::read(&n.text)?)))
+                    .filter(|(_, m)| m.suggested && m.prompted_by == PROMPTING)
+                    .map(|(n, m)| (n.rel.clone(), m.provider.clone(), n.title.clone(), m.query.clone()))
+                    .collect();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for (rel, provider, title, query) in &found {
+            println!("live card: {provider} | {title} | query {query:?} | {rel}");
+        }
+        println!("after {:.1} s, status {:?}", now(), research.ui());
+        assert!(read_to_string(root.join(PROMPTING)).contains("Voronoi"));
+        drop(research);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    fn read_to_string(path: PathBuf) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
 }
