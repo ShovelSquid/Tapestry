@@ -3618,6 +3618,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tapestry-embed"
+version = "0.1.0"
+
+[[package]]
 name = "tapestry-mock"
 version = "0.1.0"
 dependencies = [
@@ -3651,6 +3655,15 @@ dependencies = [
  "tokio",
  "uuid",
  "vt100",
+]
+
+[[package]]
+name = "tapestry-source-meta"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tapestry-vault",
+ "yaml_serde",
 ]
 
 [[package]]

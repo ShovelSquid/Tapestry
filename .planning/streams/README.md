@@ -26,9 +26,10 @@ then S5.
 
 ## Rules every stream follows
 
-1. **Base.** Branch from `ws/core` at or after `ab5d16a`. Rebase onto `ws/core`
-   only when the orchestrator says so (after each Phase 3 plan lands is fine;
-   never mid-plan).
+1. **Base.** Branch from `ws/shared` (S0 built on top of `ws/core`), or from
+   `ws/core` once S0 is merged there. Rebase onto `ws/core` only when the
+   orchestrator says so on `Board.md` (never mid-plan).
+   The loop each stream session runs is `.planning/streams/STREAM-LOOP.md`.
 2. **Owned paths only.** A stream writes only the paths its contract lists
    under "Owns". Everything else is read-only, and in particular:
    `crates/vault/**`, `apps/canvas/**`, the root `Cargo.toml`,
@@ -37,7 +38,8 @@ then S5.
    (`members = ["crates/*", "apps/*"]`), so no root manifest edit is needed.
    `Cargo.lock` changes are expected and get resolved at merge.
 3. **Frozen interfaces.** A stream may depend only on the "Uses" list in its
-   contract: the `crates/vault` API as of `ab5d16a` and the S0 shared crate.
+   contract: the `crates/vault` API as of `ab5d16a` (unchanged on `ws/shared`)
+   and the S0 shared crates.
    If it needs something else from `crates/vault` or the app, it records a
    **contract change request** in its status note and builds against a
    local adapter trait meanwhile; the orchestrator decides.
