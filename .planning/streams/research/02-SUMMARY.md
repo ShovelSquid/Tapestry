@@ -1,12 +1,15 @@
 ---
 plan: 02
 status: done
-commits: []
+commits: [8f7b825, 55c7dea, 23740d2]
 ---
 
 # 02 — summary
 
 ## Commits (oldest first)
+- `8f7b825` feat(streams-research-02): Http seam (UreqHttp), Provider trait, five providers, recorded fixtures
+- `55c7dea` test(streams-research-02): provider parsing, limits, requests, spacing
+- `23740d2` test(streams-research-02): ignored live smoke test for keyless providers
 
 
 ## Tests
