@@ -1191,6 +1191,33 @@ fn card_dismissed_trashes_the_source_card() {
     );
 }
 
+/// WR-02: once the card is in the trash, a journal failure is reported on
+/// the outcome, not as an error, so the caller still records undo and the
+/// dismissed ledger for the change that happened.
+#[cfg(unix)]
+#[test]
+fn card_dismissed_reports_the_trashed_file_when_journaling_fails() {
+    let card = source_card("Topic/Notes.md");
+    let root = note_vault("store-card-dismissed-journal", &[("Card.md", &card)]);
+    let mut store = store_at(&root);
+    let elsewhere = common::temp_vault("store-card-dismissed-journal-target");
+    let target = elsewhere.join("journal.jsonl");
+    fs::write(&target, "").unwrap();
+    fs::create_dir_all(root.join(journal::DIR)).unwrap();
+    let _ = fs::remove_file(journal::path(&root));
+    std::os::unix::fs::symlink(&target, journal::path(&root)).unwrap();
+    let out = store
+        .apply(VaultCmd::CardDismissed {
+            rel: "Card.md".into(),
+            base_hash: None,
+        })
+        .unwrap();
+    assert!(!root.join("Card.md").exists());
+    assert_eq!(out.files, vec![change("Card.md", Some(&card), None)]);
+    assert!(out.journal_error.is_some(), "{out:?}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "", "the journal link is not followed");
+}
+
 #[test]
 fn card_dismissed_refuses_a_non_source_note() {
     let root = common::temp_vault("store-card-dismissed-plain");

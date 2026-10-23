@@ -512,6 +512,9 @@ fn apply_queued_writes(
                     let ledger = LedgerCmd::of(&cmd);
                     match active.store.apply(cmd) {
                         Ok(outcome) => {
+                            if let Some(error) = &outcome.journal_error {
+                                eprintln!("tapestry: the change was made but not journaled: {error}");
+                            }
                             apply_ledger(&active.root, ledger_edits(ledger, &outcome));
                             wrote |= !outcome.files.is_empty();
                             report.outcomes.push(outcome);

@@ -134,6 +134,21 @@ pub struct Outcome {
     pub link: Option<String>,
     /// Every file written, in write order. Empty when nothing was written.
     pub files: Vec<FileChange>,
+    /// The files changed as `files` says, but journaling the change failed
+    /// afterwards (disk full, a refused journal symlink). The outcome is
+    /// still returned so the caller can record undo and the ledger for a
+    /// change that did happen.
+    pub journal_error: Option<String>,
+}
+
+impl Outcome {
+    /// Records a journaling failure that came after the files changed.
+    fn journaled(mut self, result: Result<(), WriteError>) -> Self {
+        if let Err(error) = result {
+            self.journal_error = Some(error.to_string());
+        }
+        self
+    }
 }
 
 #[derive(Debug)]
@@ -924,6 +939,7 @@ impl Store {
             id: target_id,
             link: Some(link),
             files,
+            journal_error: None,
         })
     }
 
@@ -1062,8 +1078,12 @@ impl Store {
                 .push(FileChange::new(&rel, Some(&text), Some(&card_new)));
         }
         let now = (self.clock)();
-        self.append_event(now, Event::CardKept { path: rel })?;
-        Ok(outcome)
+        let journaled = self.append_event(now, Event::CardKept { path: rel });
+        if outcome.files.is_empty() {
+            journaled?;
+            return Ok(outcome);
+        }
+        Ok(outcome.journaled(journaled))
     }
 
     /// CR-2: dismiss a source card by moving it into the vault trash. It
@@ -1084,20 +1104,26 @@ impl Store {
         }
         let now = (self.clock)();
         let trashed_as = self.move_to_trash(&rel, &path, now)?;
-        self.append_event(now, Event::CardDismissed { path: rel.clone() })?;
-        self.append_event(
-            now,
-            Event::NoteDeleted {
-                path: rel.clone(),
-                trashed_as,
-            },
-        )?;
-        self.journal_link_delta(&rel, &text, "", now)?;
+        // The card is in the trash now: a journal failure from here on is
+        // reported on the outcome, not as an error, so the caller still
+        // records undo and the dismissed ledger for it.
+        let journaled = (|| {
+            self.append_event(now, Event::CardDismissed { path: rel.clone() })?;
+            self.append_event(
+                now,
+                Event::NoteDeleted {
+                    path: rel.clone(),
+                    trashed_as,
+                },
+            )?;
+            self.journal_link_delta(&rel, &text, "", now)
+        })();
         Ok(Outcome {
             files: vec![FileChange::new(&rel, Some(&text), None)],
             written: vec![rel],
             ..Default::default()
-        })
+        }
+        .journaled(journaled))
     }
 
     fn estimate_before_rewrite(&mut self, rel: &str, text: &str) -> Result<(), WriteError> {
