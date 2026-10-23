@@ -3,5 +3,6 @@
 
 pub mod config;
 pub mod note;
+pub mod recall;
 pub mod rpc;
 pub mod tools;

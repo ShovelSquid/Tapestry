@@ -27,6 +27,14 @@ impl TempVault {
         Self { dir }
     }
 
+    /// A temp copy of `tests/fixtures/<name>`; the fixture itself is never written.
+    pub fn fixture(name: &str) -> Self {
+        let vault = Self::new(name);
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+        copy_dir(&src, &vault.dir);
+        vault
+    }
+
     pub fn write(&self, rel: &str, text: &str) {
         let path = self.dir.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -55,6 +63,19 @@ impl TempVault {
 
     pub fn path(&self) -> &Path {
         &self.dir
+    }
+}
+
+fn copy_dir(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let to = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), to).unwrap();
+        }
     }
 }
 

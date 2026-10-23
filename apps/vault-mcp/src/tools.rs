@@ -14,6 +14,7 @@ use tapestry_vault::store::{RestoreFile, Store, TRASH_DIR, VaultCmd, WriteError}
 use tapestry_vault::time;
 
 use crate::note;
+use crate::recall;
 
 pub const NAMES: [&str; 6] = [
     "recall",
@@ -87,6 +88,7 @@ impl Tools {
             "update" => self.update(args),
             "archive" => self.archive(args),
             "summarize_folder" => self.summarize_folder(args),
+            "recall" => self.recall(args),
             _ => Err(ToolError::NotImplemented(name.to_owned())),
         }
     }
@@ -97,6 +99,26 @@ impl Tools {
         let scan = scan::scan(&self.root)
             .map_err(|e| ToolError::refused("io", format!("cannot scan the vault: {e}")))?;
         Ok(VaultIndex::build(&scan))
+    }
+
+    fn recall(&mut self, args: &Map<String, Value>) -> Result<Value, ToolError> {
+        let query = str_arg(args, "query")?;
+        let folder = match args.get("folder") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().ok_or_else(|| ToolError::BadArgs("folder must be a string".to_owned()))?),
+        };
+        let depth = opt_usize(args, "depth")?.unwrap_or(1).clamp(1, 3) as u8;
+        let open = match args.get("open") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| ToolError::BadArgs("open must be a list of note paths".to_owned()))?,
+            Some(_) => return Err(ToolError::BadArgs("open must be a list of note paths".to_owned())),
+        };
+        let index = self.index()?;
+        Ok(recall::recall(&index, &recall::Query { query, folder, depth, open }))
     }
 
     fn remember(&mut self, args: &Map<String, Value>) -> Result<Value, ToolError> {
