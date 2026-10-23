@@ -2,7 +2,7 @@
 stream: memory-mcp
 status: in-progress
 plans_total: 3
-plans_done: 2
+plans_done: 3
 updated: 2026-10-22
 ---
 
@@ -12,8 +12,9 @@ Contract: `.planning/streams/memory-mcp.md`. Loop: `.planning/streams/STREAM-LOO
 Base: `ws/shared` (S0 crates `tapestry-embed`, `tapestry-source-meta`).
 
 ## Position
-01 done (server, schemas, config), 02 done (five write tools); 13 tests.
-Next step: execute 03-PLAN.md (recall, seed-vault fixture, full session).
+01-03 done (server + schemas, write tools, recall + seed fixture + full
+session); 21 tests pass. Next step: final check (every DoD test, crate
+tests, workspace build) and DONE.md.
 
 ## Decisions
 - D-1: Hand-rolled JSON-RPC over newline-delimited stdio (no MCP crate in
@@ -30,6 +31,9 @@ Next step: execute 03-PLAN.md (recall, seed-vault fixture, full session).
 - D-7: `archive` reports the trash path from the journal's `NoteDeleted`.
 - D-8: Hashes in results are FNV-1a 64 of the full file, as decimal strings.
 - D-9: `update` leaves `last-used` alone (WriteBody keeps frontmatter bytes).
+- D-10: `recall` scores title 3 > description 2 > link label/folder 1 >
+  body 0.25 per query word; summary notes are entry points, never ranked.
+- D-11: depth-3 bodies carry the note hash for a following update/archive.
 
 ## Contract change requests
 None yet.
