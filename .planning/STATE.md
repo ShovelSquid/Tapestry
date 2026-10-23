@@ -3,18 +3,18 @@ gsd_state_version: "1.0"
 current_phase: 3
 current_phase_name: Canvas & graph editing
 current_plan: 8
-status: executing
-stopped_at: Completed 03-07-PLAN.md
-last_updated: "2026-10-23T00:23:14.425Z"
-last_activity: 2026-10-22
-last_activity_desc: "03-07 complete (connections: line ports from painted galley rows, link drag across folders with snapping to anchorable blocks, AddLink through link_path, curves from the source line row with labels, LOD and ancestor-frame fallbacks, edge select/edit/remove with Connection removed. [Undo], undo/redo of connect/describe/remove); next is 03-08"
-state_head: 05fca9e39172332d31ddf516bf910a343f0b24b9
+status: verifying
+stopped_at: Completed 03-08-PLAN.md
+last_updated: "2026-10-23T00:52:34.170Z"
+last_activity: 2026-10-23
+last_activity_desc: "03-08 complete (folder regions: frame chrome with depth fills, header drag writes SetFolderWorld into Folder.md with undo/redo, subfolders in their slots, invisible focus switch, header fly-fit, breadcrumb in the title slot, depth 1-3 screenshots; HUMAN-QUESTIONS #33-#34); Phase 3 plans all complete, next is phase verification"
+state_head: e5157e9001ac5d12fb733c94ca7f45c4ac6da4fb
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 18
-  completed_plans: 17
-  percent: 94
+  completed_plans: 18
+  percent: 100
 ---
 
 # Project State
@@ -31,10 +31,10 @@ See: .planning/PROJECT.md (updated 2026-10-21)
 Phase: 3 (Canvas & graph editing) — EXECUTING
 Current Plan: 8
 Total Plans in Phase: 8
-Status: Ready to execute
-Last activity: 2026-10-22 — 03-07 complete (connections: line ports from painted galley rows, link drag across folders with snapping to anchorable blocks, AddLink through link_path, curves from the source line row with labels, LOD and ancestor-frame fallbacks, edge select/edit/remove with Connection removed. [Undo], undo/redo of connect/describe/remove); next is 03-08
+Status: Phase complete — ready for verification
+Last activity: 2026-10-23 — 03-08 complete (folder regions: frame chrome with depth fills, header drag writes SetFolderWorld into Folder.md with undo/redo, subfolders in their slots, invisible focus switch, header fly-fit, breadcrumb in the title slot, depth 1-3 screenshots; HUMAN-QUESTIONS #33-#34); Phase 3 plans all complete, next is phase verification
 
-Progress: [█████████░] 94% of planned plans (17/18); Phase 3: 7/8
+Progress: [██████████] 100% of planned plans (18/18); Phase 3: 8/8
 
 ## Performance Metrics
 
@@ -77,6 +77,7 @@ Progress: [█████████░] 94% of planned plans (17/18); Phase 3
 | Phase 03 P05 | 18min | 3 tasks | 8 files |
 | Phase 03 P06 | 15min | 3 tasks | 5 files |
 | Phase 03 P07 | 20min | 3 tasks | 6 files |
+| Phase 03 P08 | 20min | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -128,6 +129,9 @@ Recent decisions affecting current work:
 - [Phase 3]: 03-07: edge curves fill a shape slot reserved under the cards; dots and labels paint above; edges are named by (source rel, link span) across snapshots
 - [Phase 3]: 03-07: a source line clipped below the body leaves at the body edge; a target row counts only when visible; an off-canvas card uses its true rect, a size-culled folder its nearest drawn ancestor frame
 - [Phase 3]: 03-07: a port press starts the link drag at once; drops snap to the nearest anchorable block; AddLink carries index.link_path and the source hash
+- [Phase 3]: 03-08: a header drag re-parents the camera focus out of the dragged folder and pauses update_focus until release
+- [Phase 3]: 03-08: the breadcrumb follows the camera focus; fitted tall folders stay unfocused (HUMAN-QUESTIONS #34)
+- [Phase 3]: 03-08: test-only items are #[cfg(test)]; no dead-code expectations remain in space/
 
 ### Pending Todos
 
@@ -156,6 +160,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-23T00:23:14.404Z
-Stopped at: Completed 03-07-PLAN.md
+Last session: 2026-10-23T00:52:34.151Z
+Stopped at: Completed 03-08-PLAN.md
 Resume file: None

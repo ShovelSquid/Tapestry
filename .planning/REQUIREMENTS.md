@@ -42,9 +42,9 @@ Defaults chosen for open questions: `.context/HUMAN-QUESTIONS.md`.
 - [x] **CANV-04**: User can edit a note's text inside its card
 - [x] **CANV-05**: User can drag a connection from a line in one note to another note (including a note in another folder/graph), then type its description; this writes `[[Note#^id|description]]` on that line
 - [x] **CANV-06**: Connections are drawn as curves from the source line to the target card, with the description shown as a label; user can edit a description and remove a connection (link syntax removed, text kept)
-- [ ] **CANV-07**: Each top-level folder occupies its own region of the world, placed deterministically from a stable hash of its vault-relative path; user can move a folder region (stored as `world-x/world-y` in `Folder/Folder.md`)
-- [ ] **CANV-08**: Subfolders render inside their parent as smaller graphs in an empty spot; zooming into one fills the screen with it as a full canvas, with no visible float jitter at any nesting depth
-- [ ] **CANV-09**: User can undo and redo canvas edits (create, move, resize, connect, edit description, remove)
+- [x] **CANV-07**: Each top-level folder occupies its own region of the world, placed deterministically from a stable hash of its vault-relative path; user can move a folder region (stored as `world-x/world-y` in `Folder/Folder.md`)
+- [x] **CANV-08**: Subfolders render inside their parent as smaller graphs in an empty spot; zooming into one fills the screen with it as a full canvas, with no visible float jitter at any nesting depth
+- [x] **CANV-09**: User can undo and redo canvas edits (create, move, resize, connect, edit description, remove)
 
 ### Research (RSRCH)
 
@@ -115,9 +115,9 @@ Filled by roadmap creation (2026-10-21). Each requirement maps to exactly one ph
 | CANV-04 | Phase 3 | Complete |
 | CANV-05 | Phase 3 | Complete |
 | CANV-06 | Phase 3 | Complete |
-| CANV-07 | Phase 3 | Pending |
-| CANV-08 | Phase 3 | Pending |
-| CANV-09 | Phase 3 | Pending |
+| CANV-07 | Phase 3 | Complete |
+| CANV-08 | Phase 3 | Complete |
+| CANV-09 | Phase 3 | Complete |
 | RSRCH-01 | Phase 4 | Pending |
 | RSRCH-02 | Phase 4 | Pending |
 | RSRCH-03 | Phase 4 | Pending |
