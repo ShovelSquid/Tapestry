@@ -48,12 +48,12 @@ Defaults chosen for open questions: `.context/HUMAN-QUESTIONS.md`.
 
 ### Research (RSRCH)
 
-- [ ] **RSRCH-01**: While the user writes, the app derives search queries from the text (keywords + Model2Vec embeddings, no LLM) and searches only when the topic shifts after an idle pause
-- [ ] **RSRCH-02**: Search goes through a pluggable provider trait with OpenAlex, arXiv, Wikipedia and DuckDuckGo built in, plus Tavily when `TAVILY_API_KEY` is set; it never costs money and respects each provider's rate limits and User-Agent rules
-- [ ] **RSRCH-03**: Results arrive as source note cards (title, URL, abstract/extract, provenance: query, provider, time, prompting note) placed in empty space near the prompting note and drawn linked to it, marked as suggested until kept
+- [x] **RSRCH-01**: While the user writes, the app derives search queries from the text (keywords + Model2Vec embeddings, no LLM) and searches only when the topic shifts after an idle pause
+- [x] **RSRCH-02**: Search goes through a pluggable provider trait with OpenAlex, arXiv, Wikipedia and DuckDuckGo built in, plus Tavily when `TAVILY_API_KEY` is set; it never costs money and respects each provider's rate limits and User-Agent rules
+- [x] **RSRCH-03**: Results arrive as source note cards (title, URL, abstract/extract, provenance: query, provider, time, prompting note) placed in empty space near the prompting note and drawn linked to it, marked as suggested until kept
 - [x] **RSRCH-04**: Research never edits the note being typed in, never researches its own source cards, and never re-adds a dismissed or already-present source
-- [ ] **RSRCH-05**: User can see research status (searching / idle / offline / provider exhausted / out of searches), pause research, and set a daily cap; the cap and counters persist across restarts
-- [ ] **RSRCH-06**: Network calls run on background threads with a disk cache; the UI never blocks
+- [x] **RSRCH-05**: User can see research status (searching / idle / offline / provider exhausted / out of searches), pause research, and set a daily cap; the cap and counters persist across restarts
+- [x] **RSRCH-06**: Network calls run on background threads with a disk cache; the UI never blocks
 
 ### Proposed connections (PROP)
 
@@ -118,12 +118,12 @@ Filled by roadmap creation (2026-10-21). Each requirement maps to exactly one ph
 | CANV-07 | Phase 3 | Complete |
 | CANV-08 | Phase 3 | Complete |
 | CANV-09 | Phase 3 | Complete |
-| RSRCH-01 | Phase 4 | Pending |
-| RSRCH-02 | Phase 4 | Pending |
-| RSRCH-03 | Phase 4 | Pending |
+| RSRCH-01 | Phase 4 | Complete |
+| RSRCH-02 | Phase 4 | Complete |
+| RSRCH-03 | Phase 4 | Complete |
 | RSRCH-04 | Phase 4 | Complete |
-| RSRCH-05 | Phase 4 | Pending |
-| RSRCH-06 | Phase 4 | Pending |
+| RSRCH-05 | Phase 4 | Complete |
+| RSRCH-06 | Phase 4 | Complete |
 | PROP-01 | Phase 5 | Pending |
 | PROP-02 | Phase 5 | Pending |
 | PROP-03 | Phase 5 | Pending |

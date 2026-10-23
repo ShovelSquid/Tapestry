@@ -3,17 +3,17 @@ gsd_state_version: "1.0"
 current_phase: 4
 current_phase_name: Silent research
 current_plan: 6
-status: executing
-stopped_at: Completed 04-05-PLAN.md; next is 04-06 (wave 5)
-last_updated: "2026-10-23T03:16:17.615Z"
+status: verifying
+stopped_at: Completed 04-06-PLAN.md; Phase 4 plans are all complete and phase verification is next
+last_updated: "2026-10-23T03:37:30.409Z"
 last_activity: 2026-10-23
-last_activity_desc: "04-05 complete (Keep, Dismiss and Open link: footer clicks, card menu, Delete on a selected suggestion; Keep anchors the ^id on the remembered caret line or the paragraph with most query words and waits while the prompting note is open; dismissed.jsonl edited on the vault thread before publish; undo/redo of both; Open link http(s) only; HUMAN-QUESTIONS #41); 04-01 to 04-05 done, next is 04-06 (wave 5, research chip, popover, Cmd-K source commands, fixture screenshot)"
-state_head: b2304f2d4bd9f70d2aa40798a4216820d2c086aa
+last_activity_desc: "04-06 complete (research chip with every status and the 8 s Found label, popover with pause, daily cap, waiting suggestions and Show, the disclosure, Cmd-K research and source commands, breadcrumb room and Esc order; fixture screenshots viewed, live providers brought real OpenAlex cards, phase gate green; HUMAN-QUESTIONS #42). Phase 4 plans are all complete (04-01 to 04-06); phase verification is next"
+state_head: 15c0067afdccb70a022c0541317713b8668e8176
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 24
-  completed_plans: 23
+  completed_plans: 24
   percent: 0
 ---
 
@@ -28,11 +28,11 @@ See: .planning/PROJECT.md (updated 2026-10-21)
 
 ## Current Position
 
-Phase: 4 (Silent research) — EXECUTING
+Phase: 4 (Silent research) — VERIFYING
 Current Plan: 6
 Total Plans in Phase: 6
-Status: Ready to execute
-Last activity: 2026-10-23 — 04-05 complete (Keep, Dismiss and Open link: footer clicks, card menu, Delete on a selected suggestion; Keep anchors the ^id on the remembered caret line or the paragraph with most query words and waits while the prompting note is open; dismissed.jsonl edited on the vault thread before publish; undo/redo of both; Open link http(s) only; HUMAN-QUESTIONS #41); 04-01 to 04-05 done, next is 04-06 (wave 5, research chip, popover, Cmd-K source commands, fixture screenshot)
+Status: Phase complete — ready for verification
+Last activity: 2026-10-23 — 04-06 complete (research chip with every status and the 8 s Found label, popover with pause, daily cap, waiting suggestions and Show, the disclosure, Cmd-K research and source commands, breadcrumb room and Esc order; fixture screenshots viewed, live providers brought real OpenAlex cards, phase gate green; HUMAN-QUESTIONS #42). Phase 4 plans are all complete (04-01 to 04-06); phase verification is next
 
 Progress: [░░░░░░░░░░] 0% of planned plans (18/18); Phase 3: 8/8
 
@@ -83,6 +83,7 @@ Progress: [░░░░░░░░░░] 0% of planned plans (18/18); Phase 3:
 | Phase 04 P01 | 11 min | 3 tasks | 8 files |
 | Phase 04 P04 | 14 min | 3 tasks | 10 files |
 | Phase 04 P05 | 17 min | 3 tasks | 8 files |
+| Phase 04-silent-research P06 | 18 min | 3 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -151,6 +152,8 @@ Recent decisions affecting current work:
 - [Phase 4]: 04-05: Keep defers its ^id while any editor (open, parked or saving) holds the prompting note; the anchor goes as WriteKind::Anchor once the keep has settled and merges into the keep's undo entry when on top
 - [Phase 4]: 04-05: dismissed.jsonl is edited on the vault thread after each command and before publish (Dismiss and redo append, undo Restore removes)
 - [Phase 4]: 04-05: Esc closes an open edge or card context menu first and keeps the selection; a right-click on a source card selects it
+- [Phase 4]: 04-06: research chip and popover are foreground Areas with no fade; a sent pause or cap shows until the worker confirms it; chrome clicks hand the card editor its focus back
+- [Phase 4]: 04-06: the S-kink on close kept edges is the Phase 3 MIN_CONTROL_PX rule shared by all connections; left for Kaelen (HUMAN-QUESTIONS #42(b))
 
 ### Pending Todos
 
@@ -179,6 +182,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-23T03:16:17.593Z
-Stopped at: Completed 04-05-PLAN.md; next is 04-06 (wave 5)
+Last session: 2026-10-23T03:37:30.385Z
+Stopped at: Completed 04-06-PLAN.md; Phase 4 plans are all complete and phase verification is next
 Resume file: None
