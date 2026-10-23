@@ -1,0 +1,10 @@
+[package]
+name = "tapestry-vault-mcp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tapestry-vault = { path = "../../crates/vault" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
