@@ -13,6 +13,7 @@ mod place;
 mod provider;
 pub mod providers;
 mod query;
+mod safe_fs;
 pub mod state;
 mod worker;
 

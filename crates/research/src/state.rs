@@ -47,14 +47,12 @@ impl State {
             .unwrap_or_default()
     }
 
+    /// Writes through a fresh temp file and a rename; refuses a symlinked
+    /// research folder or `state.json` (see `safe_fs`).
     pub fn save(&self, vault_root: &Path) -> std::io::Result<()> {
-        let path = path(vault_root);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        std::fs::rename(tmp, path)
+        crate::safe_fs::research_dir(vault_root)?;
+        let text = serde_json::to_string_pretty(self)?;
+        crate::safe_fs::replace(&path(vault_root), text.as_bytes())
     }
 
     /// Starts a new count when `local_day` is not the counted day. Cap and

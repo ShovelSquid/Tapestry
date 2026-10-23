@@ -3,11 +3,13 @@
 //! thread) appends after a dismiss and removes on its undo; research only
 //! reads, and skips lines it can't read. Appends are one small write and
 //! removes rewrite through a temp file and a rename, so a reader loading at
-//! any moment sees a whole ledger.
+//! any moment sees a whole ledger. Neither follows a symlink at the
+//! research folder or the ledger (see `safe_fs`).
 
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use crate::safe_fs;
 
 pub fn path(vault_root: &Path) -> PathBuf {
     vault_root.join(".tapestry").join("research").join("dismissed.jsonl")
@@ -28,22 +30,19 @@ fn key_of(line: &str) -> Option<String> {
 /// Records `key` as dismissed: one `{"key": …}` line, written in a single
 /// append. A key already in the ledger is left as it is.
 pub fn append(vault_root: &Path, key: &str) -> std::io::Result<()> {
+    safe_fs::research_dir(vault_root)?;
     let path = path(vault_root);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     if load(vault_root).contains(key) {
         return Ok(());
     }
     let mut line = serde_json::to_string(&serde_json::json!({ "key": key }))?;
     line.push('\n');
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-    file.write_all(line.as_bytes())
+    safe_fs::append(&path, line.as_bytes())
 }
 
 /// Drops every line whose key is `key`, keeping every other line byte for
-/// byte (unreadable ones too), by writing `dismissed.jsonl.tmp` and renaming
-/// it over the ledger. Nothing to do when the ledger is missing.
+/// byte (unreadable ones too), by writing a fresh temp file and renaming it
+/// over the ledger. Nothing to do when the ledger is missing.
 pub fn remove(vault_root: &Path, key: &str) -> std::io::Result<()> {
     let path = path(vault_root);
     let text = match std::fs::read_to_string(&path) {
@@ -55,7 +54,6 @@ pub fn remove(vault_root: &Path, key: &str) -> std::io::Result<()> {
         .split_inclusive('\n')
         .filter(|line| key_of(line.trim_end_matches(['\n', '\r'])).as_deref() != Some(key))
         .collect();
-    let tmp = path.with_file_name("dismissed.jsonl.tmp");
-    std::fs::write(&tmp, kept)?;
-    std::fs::rename(tmp, path)
+    safe_fs::research_dir(vault_root)?;
+    safe_fs::replace(&path, kept.as_bytes())
 }

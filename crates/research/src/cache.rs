@@ -39,10 +39,8 @@ impl Cache {
             stored_ms: now_ms,
             hits: hits.to_vec(),
         };
-        let path = self.path(provider, query);
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_string(&entry)?)?;
-        std::fs::rename(tmp, path)
+        let text = serde_json::to_string(&entry)?;
+        crate::safe_fs::replace(&self.path(provider, query), text.as_bytes())
     }
 
     fn path(&self, provider: &str, query: &str) -> PathBuf {
