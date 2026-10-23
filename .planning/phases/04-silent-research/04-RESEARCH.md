@@ -478,15 +478,18 @@ fn a_stalled_provider_never_stalls_a_frame() {
 | A6 | Escaping `[[` and trailing `^id` in provider text is in scope (a source-meta change) | Pitfall 7 | Spurious links and block ids from provider text |
 | A7 | `ureq` 3 default features give TLS (rustls) for https providers | Security | Live smoke already passed over https, so the risk is low |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
-1. **Does the orchestrator accept the `CardKept` shape change?**
+1. **Does the orchestrator accept the `CardKept` shape change?** (RESOLVED)
    - Known: only two tests construct these variants; research never emits them.
    - Recommendation: plan it as described and log it in HUMAN-QUESTIONS (non-blocking).
-2. **What about a deferred anchor when the user never leaves edit mode on the prompting note before quitting?**
+   - **RESOLVED:** yes, adopted as recommended (assumption A4). 04-03 extends `VaultCmd::CardKept` with `base_hash` and `anchor: Option<KeptAnchor>` and `VaultCmd::CardDismissed` with `base_hash`, updating the existing tests that construct them; 04-05 sends them from the app. Logged non-blocking in HUMAN-QUESTIONS #36(a) and the item 04-03 Task 3 appends; no checkpoint (unattended run).
+2. **What about a deferred anchor when the user never leaves edit mode on the prompting note before quitting?** (RESOLVED)
    - Recommendation: the card is already kept, and the pending anchor is dropped on exit (`pending_anchor` is session-only). Acceptable, because the edge then leaves from the card centre (UI-SPEC partial state).
-3. **Should Tavily appear in the disclosure when the key is present but exhausted?**
+   - **RESOLVED:** adopted as recommended. 04-05 keeps the pending anchor in memory only: the card is kept at once, the `^id` waits until no editor holds the prompting note, and it is dropped if Tapestry quits first (the edge then leaves from the card centre) or if the keep is undone (`keep_defers_anchor_while_editing`, `a_pending_anchor_is_dropped_when_the_keep_is_undone`). Logged non-blocking in HUMAN-QUESTIONS #36(b) and the item 04-05 Task 3 appends.
+3. **Should Tavily appear in the disclosure when the key is present but exhausted?** (RESOLVED)
    - Recommendation: list it whenever the key is set (UI-SPEC wording).
+   - **RESOLVED:** adopted as recommended: Tavily is listed whenever `TAVILY_API_KEY` is set and non-empty, exhausted or not, per the approved UI-SPEC Research popover row 7. 04-01 records `ResearchHost::tavily()` from the same non-empty-key rule `providers_from_env` uses, and 04-06 `disclosure(tavily)` reads it (`popover_copy_follows_the_state`, threat T-04-26). No human question needed, since it follows the approved UI-SPEC copy.
 
 ## Environment Availability
 

@@ -15,18 +15,16 @@ While the user writes, the app quietly finds sources on free providers and bring
 ## Implementation Decisions
 
 ### Headless core already exists
-Stream S1 (merged in 19a4500) built `crates/research` (`tapestry-research`): query derivation, the providers (OpenAlex, arXiv, Wikipedia, DuckDuckGo, Tavily), pacing, the 24 h cache, cap/pause state, dismissed list, `plan_sources` placement and the background worker. 56 tests pass. Read `.planning/streams/research/DONE.md`, `.planning/streams/research.md` (the contract) and `.planning/streams/research/STATE.md` (decisions D-R1..D-R10) before planning.
+- **D-01:** Reuse `crates/research` (`tapestry-research`, stream S1, merged in 19a4500) for query derivation, providers, pacing, cache, cap/pause state, dismissed list, `plan_sources` and the worker. This phase integrates it into `apps/canvas`; change the crate only for a concrete integration need. Read `.planning/streams/research/DONE.md`, `.planning/streams/research.md` and `.planning/streams/research/STATE.md` (D-R1..D-R10).
 
-**What this phase plans is the integration into `apps/canvas`, not rebuilding the core.** Reuse the crate's API, and change it only for a concrete integration need.
-
-### Integration points to plan
-- Host wiring: start the worker, feed it note edits and vault snapshots, pass `tavily(key)` only when `TAVILY_API_KEY` is set and `openalex(Some(key))` when `OPENALEX_API_KEY` is set.
-- Source cards as real `.md` notes (`source: auto`, `status: suggested`, `found_from`) in a sources subfolder per graph, placed via `plan_sources`, drawn linked to the prompting note.
-- Keep/dismiss: open contract change requests CR-1 (CardKept clears `suggested`) and CR-2 (CardDismissed trashes the note and appends to `.tapestry/research/dismissed.jsonl`, then a Snapshot).
-- `^id` goes on the prompting line only on keep or idle, never mid-keystroke.
-- Status chip (searching / idle / offline / provider exhausted / out of searches), pause toggle and daily cap UI (~30/day default).
-- `Embedder` needs `Clone` and a `raw()` 256-d accessor if not already done by S1.
-- No UI frame stall from a stalled provider (the worker already guarantees non-blocking sends; verify at the app level).
+### Integration points
+- **D-02:** Host wiring starts the research worker, feeds it note edits and vault snapshots, and passes `tavily(key)` only when `TAVILY_API_KEY` is set and `openalex(Some(key))` only when `OPENALEX_API_KEY` is set.
+- **D-03:** Source cards are real `.md` notes with source-meta frontmatter (suggested flag and prompting-note provenance), placed via `plan_sources` and drawn linked to the prompting note. (Folder and key names follow the approved UI-SPEC.)
+- **D-04:** Keep and dismiss implement contract change requests CR-1 (CardKept clears `suggested`) and CR-2 (CardDismissed trashes the note, appends to `.tapestry/research/dismissed.jsonl`, then a Snapshot).
+- **D-05:** The `^id` goes on the prompting line only on keep, never mid-keystroke.
+- **D-06:** A status chip shows searching / idle / offline / provider exhausted / out of searches, with a pause toggle and a daily cap (default about 30/day).
+- **D-07:** `Embedder` gets `Clone` and a `raw()` 256-d accessor if not already present.
+- **D-08:** A stalled provider causes no UI frame stall; verify at the app level, not only in the worker.
 
 ### Claude's Discretion
 All other implementation choices are at Claude's discretion. Use the ROADMAP goal, success criteria and codebase conventions.
