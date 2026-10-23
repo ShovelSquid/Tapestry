@@ -136,6 +136,16 @@ pub enum SourceOverlay {
     Kept,
 }
 
+/// A source write waiting until no editor holds a note (RSRCH-04): the
+/// user's note is never written mid-keystroke.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingSource {
+    /// The `^id` of a keep sent without one while `prompting` was open.
+    Anchor { card: String, prompting: String },
+    /// A Keep or Dismiss on the card that was itself being edited.
+    Action { rel: String, action: SourceAction },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpaceOutput {
     /// The canvas rect, kept clear of marks by the caller.
@@ -215,6 +225,11 @@ pub struct Space {
     footers: HashMap<String, SourceFooter>,
     /// Keeps and dismisses on their way, by card rel.
     source_overlay: HashMap<String, SourceOverlay>,
+    /// Per note, the file hash and 0-based file line of the caret at its
+    /// last save this session: Keep's first choice of line.
+    remembered: HashMap<String, (u64, usize)>,
+    /// Source writes waiting for an editor to let go of a note.
+    pending_sources: Vec<PendingSource>,
 }
 
 impl Default for Space {
@@ -254,6 +269,8 @@ impl Default for Space {
             sources: SourceCache::default(),
             footers: HashMap::new(),
             source_overlay: HashMap::new(),
+            remembered: HashMap::new(),
+            pending_sources: Vec::new(),
         }
     }
 }
@@ -335,6 +352,8 @@ impl Space {
             self.rows.clear();
             self.footers.clear();
             self.source_overlay.clear();
+            self.remembered.clear();
+            self.pending_sources.clear();
             self.edges.clear();
             self.menu_edge = None;
             self.menu_open = false;
@@ -451,6 +470,7 @@ impl Space {
             self.items.clear();
             return;
         };
+        self.flush_pending_sources(&index);
         if !(canvas.is_finite() && canvas.width() > 0.0 && canvas.height() > 0.0) {
             self.items.clear();
             return;
@@ -775,6 +795,16 @@ impl Space {
     }
 
     fn act_on_source(&mut self, index: &VaultIndex, rel: &str, action: SourceAction) {
+        // Keep or Dismiss on the card being written in: edit mode ends and
+        // the write goes once its save has settled, so the frontmatter
+        // write never conflicts with the editor.
+        if action != SourceAction::OpenLink && self.held(rel) {
+            if self.editing() == Some(rel) {
+                self.exit_edit();
+            }
+            self.pending_sources.push(PendingSource::Action { rel: rel.to_owned(), action });
+            return;
+        }
         match action {
             SourceAction::Keep => self.keep_source(index, rel),
             SourceAction::Dismiss | SourceAction::OpenLink => {}
@@ -792,18 +822,13 @@ impl Space {
             return;
         };
         let (path, _) = tapestry_source_meta::prompted_target(&meta.prompted_by);
-        let anchor = index
-            .notes
-            .get(path)
-            .filter(|p| !p.rel.eq_ignore_ascii_case(rel))
-            .and_then(|p| {
-                let line = sources::keep_line(p, &meta.query, None)?;
-                Some(KeptAnchor {
-                    prompting_rel: p.rel.clone(),
-                    line,
-                    base_hash: Some(p.hash),
-                })
-            });
+        let prompting = index.notes.get(path).filter(|p| !p.rel.eq_ignore_ascii_case(rel));
+        // An editor holds the prompting note: keep now, anchor later.
+        let deferred = prompting.filter(|p| self.held(&p.rel)).map(|p| p.rel.clone());
+        let anchor = match deferred {
+            Some(_) => None,
+            None => prompting.and_then(|p| self.anchor_in(p, &meta.query)),
+        };
         self.outbox.push(Sent::new(WriteRequest {
             kind: WriteKind::Edit(Op::KeepSource),
             cmds: vec![VaultCmd::CardKept {
@@ -813,6 +838,96 @@ impl Space {
             }],
         }));
         self.source_overlay.insert(rel.to_owned(), SourceOverlay::Kept);
+        if let Some(prompting) = deferred {
+            self.pending_sources.push(PendingSource::Anchor {
+                card: rel.to_owned(),
+                prompting,
+            });
+        }
+    }
+
+    /// Where Keep anchors in the prompting note `p` (its current text).
+    fn anchor_in(&self, p: &NoteMeta, query: &str) -> Option<KeptAnchor> {
+        let line = sources::keep_line(p, query, self.remembered.get(&p.rel).copied())?;
+        Some(KeptAnchor {
+            prompting_rel: p.rel.clone(),
+            line,
+            base_hash: Some(p.hash),
+        })
+    }
+
+    /// An editor, open or parked, holds `rel`, or its save is on its way.
+    fn held(&self, rel: &str) -> bool {
+        self.editor.as_ref().is_some_and(|e| e.rel == rel)
+            || self.parked.iter().any(|e| e.rel == rel)
+            || self
+                .outbox
+                .iter()
+                .chain(self.in_flight.values())
+                .any(|s| matches!(&s.request.kind, WriteKind::SaveBody { rel: r } if r == rel))
+    }
+
+    /// A write naming the source card `rel` is queued or in flight.
+    fn source_in_flight(&self, rel: &str) -> bool {
+        let names = |cmd: &VaultCmd| match cmd {
+            VaultCmd::CardKept { rel: r, .. } | VaultCmd::CardDismissed { rel: r, .. } => r == rel,
+            VaultCmd::Restore { files } => files.iter().any(|f| f.rel == rel),
+            _ => false,
+        };
+        self.outbox
+            .iter()
+            .chain(self.in_flight.values())
+            .any(|s| s.request.cmds.iter().any(names))
+    }
+
+    /// Sends each waiting source write whose note no editor holds any
+    /// more: an action runs as if just asked; an anchor goes as a second
+    /// CardKept once the keep has settled, and is dropped when the card is
+    /// no longer a kept source card waiting for its line.
+    fn flush_pending_sources(&mut self, index: &VaultIndex) {
+        for pending in std::mem::take(&mut self.pending_sources) {
+            match pending {
+                PendingSource::Action { rel, action } => {
+                    if self.held(&rel) {
+                        self.pending_sources.push(PendingSource::Action { rel, action });
+                    } else {
+                        self.act_on_source(index, &rel, action);
+                    }
+                }
+                PendingSource::Anchor { card, prompting } => {
+                    if self.held(&prompting) || self.source_in_flight(&card) {
+                        self.pending_sources.push(PendingSource::Anchor { card, prompting });
+                        continue;
+                    }
+                    let (Some(note), Some(meta), Some(p)) =
+                        (index.notes.get(&card), self.sources.get(&card), index.notes.get(&prompting))
+                    else {
+                        continue;
+                    };
+                    let (path, id) = tapestry_source_meta::prompted_target(&meta.prompted_by);
+                    if meta.suggested || id.is_some() || path != prompting {
+                        continue;
+                    }
+                    let Some(anchor) = self.anchor_in(p, &meta.query) else {
+                        continue;
+                    };
+                    self.outbox.push(Sent::new(WriteRequest {
+                        kind: WriteKind::Anchor { card: card.clone() },
+                        cmds: vec![VaultCmd::CardKept {
+                            rel: card,
+                            base_hash: Some(note.hash),
+                            anchor: Some(anchor),
+                        }],
+                    }));
+                }
+            }
+        }
+    }
+
+    /// Drops the deferred anchors of `card` (its keep failed or was undone).
+    fn drop_pending_anchors(&mut self, card: &str) {
+        self.pending_sources
+            .retain(|p| !matches!(p, PendingSource::Anchor { card: c, .. } if c == card));
     }
 
     /// Flies to `folder` fitted to FOLDER_FIT of the canvas (the root fits
@@ -946,7 +1061,16 @@ impl Space {
             _ => return,
         };
         match (failure, sent) {
-            (None, Some(sent)) => editor.on_saved(sent, after),
+            (None, Some(sent)) => {
+                // Keep's first choice of line: where the caret was.
+                if let Some(after) = after
+                    && let Some(line) = caret_line(after, sent, editor.caret)
+                {
+                    let hash = layout::fnv1a64(after.as_bytes());
+                    self.remembered.insert(rel.to_owned(), (hash, line));
+                }
+                editor.on_saved(sent, after)
+            }
             // The file changed: the strip opens with the disk text.
             (Some(WriteFailureKind::Conflict), _) => {
                 let note = self.index.as_ref().and_then(|i| i.notes.get(rel));
@@ -1110,6 +1234,21 @@ impl Space {
             (WriteKind::SaveBody { rel }, failure) => {
                 self.settle_save(rel, &request, outcomes, failure);
             }
+            // A deferred Keep anchor: it joins the keep's undo entry while
+            // that is on top, else it is its own keep source entry. No
+            // notice on success; a failure leaves the card kept.
+            (WriteKind::Anchor { card }, failure) => {
+                let files: Vec<_> = outcomes.iter().flat_map(|o| o.files.iter().cloned()).collect();
+                if !files.is_empty()
+                    && !self.undo.merge_top(Op::KeepSource, card, &files)
+                    && let Some(entry) = undo::entry_from(Op::KeepSource, outcomes)
+                {
+                    self.undo.push(entry);
+                }
+                if let Some(kind) = failure {
+                    self.notice = Some(Notice::error(edit_failure_copy(Op::KeepSource, kind), now));
+                }
+            }
             // Research arrives quietly: no undo entry, selection or fly,
             // and a failed batch is never retried. Commands before a failed
             // one stay applied and count.
@@ -1200,6 +1339,7 @@ impl Space {
                 // A Keep or Dismiss that failed: the card looks as it was.
                 VaultCmd::CardKept { rel, .. } | VaultCmd::CardDismissed { rel, .. } => {
                     self.source_overlay.remove(rel);
+                    self.drop_pending_anchors(rel);
                 }
                 _ => {}
             }
@@ -1222,6 +1362,12 @@ impl Space {
     /// the bytes the Store reported. Nothing to undo does nothing.
     pub fn undo(&mut self) {
         if let Some(entry) = self.undo.take_undo() {
+            // An undone keep drops the anchor it was still waiting to write.
+            if entry.op == Op::KeepSource {
+                for file in &entry.files {
+                    self.drop_pending_anchors(&file.rel);
+                }
+            }
             let request = WriteRequest {
                 kind: WriteKind::Undo(entry.op),
                 cmds: vec![undo::undo_cmd(&entry)],
@@ -2140,6 +2286,20 @@ impl Space {
         }
         ui.ctx().request_repaint();
     }
+}
+
+/// The 0-based file line of `caret` (a byte offset into the typed body)
+/// in `after`, the whole file a save of `sent` left: the Store keeps the
+/// frontmatter bytes before the body, so they are `after`'s first
+/// `after.len() - sent.len()` bytes. `None` when `after` does not end
+/// with `sent`.
+fn caret_line(after: &str, sent: &str, caret: usize) -> Option<usize> {
+    let front = after.strip_suffix(sent)?;
+    let mut at = caret.min(sent.len());
+    while !sent.is_char_boundary(at) {
+        at -= 1;
+    }
+    Some(front.matches('\n').count() + sent[..at].matches('\n').count())
 }
 
 /// The empty-vault heading and hint, centred on the canvas.
@@ -5581,6 +5741,186 @@ mod tests {
             assert_eq!(space.undo.undo_len(), 0, "{kind:?}");
             assert!(space.source_overlay.is_empty());
         }
+    }
+
+    /// The one CardKept of the outbox's only request, and its kind.
+    fn sent_keep(space: &Space) -> (WriteKind, Option<KeptAnchor>, Option<u64>) {
+        assert_eq!(space.outbox.len(), 1, "{:?}", space.outbox);
+        let request = &space.outbox[0].request;
+        let [VaultCmd::CardKept { anchor, base_hash, .. }] = &request.cmds[..] else {
+            panic!("{request:?}");
+        };
+        (request.kind.clone(), anchor.clone(), *base_hash)
+    }
+
+    fn opened(space: &mut Space, view: &VaultView, rel: &str) {
+        space.request_edit(&index_of(view), rel, EditCursor::End);
+        assert_eq!(space.editing(), Some(rel));
+    }
+
+    #[test]
+    fn keep_defers_anchor_while_editing() {
+        let (root, host, view) = research_host("keep-defer");
+        let (card_path, own_path) = (root.join(SPRING), root.join(OWN));
+        let (card0, own0) = (read(&card_path), read(&own_path));
+        let mut space = sources_at(&view, 1.0);
+        opened(&mut space, &view, OWN);
+        let editor = space.editor.as_mut().unwrap();
+        editor.text.push_str("\nLayouts take a while to settle.\n");
+        editor.edited(1.0);
+        space.source_action(&view, SPRING, SourceAction::Keep);
+        let (kind, anchor, _) = sent_keep(&space);
+        assert_eq!((kind, anchor), (WriteKind::Edit(Op::KeepSource), None), "no ^id while Graphs is open");
+        assert_eq!(
+            space.pending_sources,
+            vec![PendingSource::Anchor { card: SPRING.into(), prompting: OWN.into() }]
+        );
+        pump_ok(&mut space, &host);
+        assert_eq!(read(&card_path), card0.replace("suggested: true", "suggested: false"));
+        assert_eq!(read(&own_path), own0, "the note being typed is untouched");
+        assert_eq!(space.notice_text(), Some(notice::COPY_SOURCE_KEPT));
+
+        // The next autosave of Graphs lands with no conflict strip.
+        space.prepare(&host.view(), canvas(), 1.5);
+        assert_eq!(space.outbox.len(), 1, "only the autosave goes out");
+        assert_eq!(space.outbox[0].request.kind, WriteKind::SaveBody { rel: OWN.into() });
+        pump_ok(&mut space, &host);
+        let saved = read(&own_path);
+        assert!(saved.contains("Layouts take a while"));
+        space.prepare(&host.view(), canvas(), 1.6);
+        assert!(space.outbox.is_empty(), "still open: the anchor waits");
+        assert!(space.editor.as_ref().unwrap().conflict.is_none());
+
+        // Leaving the card sends the anchor once its save has settled.
+        space.exit_edit();
+        assert!(space.outbox.is_empty() && space.parked.is_empty());
+        space.prepare(&host.view(), canvas(), 1.7);
+        let (kind, anchor, base) = sent_keep(&space);
+        assert_eq!(kind, WriteKind::Anchor { card: SPRING.into() });
+        let anchor = anchor.expect("the deferred anchor");
+        assert_eq!(anchor.prompting_rel, OWN);
+        assert_eq!(anchor.base_hash, Some(layout::fnv1a64(saved.as_bytes())));
+        assert_eq!(base, Some(layout::fnv1a64(read(&card_path).as_bytes())));
+        assert!(space.pending_sources.is_empty());
+        let report = pump_ok(&mut space, &host);
+        let id = report.outcomes[0].id.clone().unwrap();
+        assert_eq!(read(&own_path), saved.replace("between nodes.\n", &format!("between nodes. ^{id}\n")));
+        let card1 = read(&card_path);
+        assert!(card1.contains(&format!("prompted-by: \"Topic/Graphs.md#^{id}\"")), "{card1}");
+        assert_eq!(space.notice_text(), Some(notice::COPY_SOURCE_KEPT), "no notice of its own");
+
+        // One undo restores both files: the card is suggested again.
+        assert_eq!(space.undo.undo_len(), 1, "the anchor joined the keep's entry");
+        space.undo();
+        pump_ok(&mut space, &host);
+        assert_eq!(read(&card_path), card0);
+        assert_eq!(read(&own_path), saved);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keep_uses_the_remembered_caret_line() {
+        let (root, host, view) = research_host("keep-remembered");
+        let (card_path, own_path) = (root.join(DRAWING), root.join(OWN));
+        let card0 = read(&card_path);
+        let mut space = sources_at(&view, 1.0);
+        opened(&mut space, &view, OWN);
+        let editor = space.editor.as_mut().unwrap();
+        editor.text = editor.text.replace("between nodes.", "between nodes, pulling and pushing.");
+        editor.caret = editor.text.find("pulling").unwrap();
+        editor.edited(1.0);
+        space.prepare(&view, canvas(), 1.5);
+        pump_ok(&mut space, &host);
+        let saved = read(&own_path);
+        let spring = saved.split('\n').position(|l| l.starts_with("A spring")).unwrap();
+        assert_eq!(space.remembered[OWN], (layout::fnv1a64(saved.as_bytes()), spring));
+        space.exit_edit();
+
+        // "graph drawing" would pick the ^g1 paragraph; the caret wins.
+        let view = host.view();
+        space.source_action(&view, DRAWING, SourceAction::Keep);
+        let (_, anchor, _) = sent_keep(&space);
+        assert_eq!(anchor.unwrap().line, spring);
+        let report = pump_ok(&mut space, &host);
+        let id = report.outcomes[0].id.clone().unwrap();
+        assert_ne!(id, "g1");
+        assert!(read(&own_path).contains(&format!("pulling and pushing. ^{id}\n")));
+        assert!(read(&card_path).contains(&format!("prompted-by: \"Topic/Graphs.md#^{id}\"")));
+        space.undo();
+        pump_ok(&mut space, &host);
+        assert_eq!((read(&card_path), read(&own_path)), (card0, saved.clone()));
+
+        // Changed outside since that save: the words choose, and the ^g1
+        // line already has its id, so Graphs is not written.
+        let outside = saved.replace("pulling and pushing", "pulling and pushing apart");
+        edit_outside(&own_path, &outside);
+        let view = wait_snapshot(&host, |v| {
+            v.snapshot.as_ref().is_some_and(|s| *s.index.notes[OWN].text == *outside)
+        });
+        space.prepare(&view, canvas(), 2.0);
+        space.source_action(&view, DRAWING, SourceAction::Keep);
+        let (_, anchor, _) = sent_keep(&space);
+        assert_eq!(anchor.unwrap().line, 8, "the ^g1 paragraph");
+        let report = pump_ok(&mut space, &host);
+        assert_eq!(report.outcomes[0].id.as_deref(), Some("g1"));
+        assert_eq!(report.outcomes[0].files.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), [DRAWING]);
+        assert_eq!(read(&own_path), outside, "Graphs is not written");
+        assert!(read(&card_path).contains("prompted-by: \"Topic/Graphs.md#^g1\""));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_pending_anchor_is_dropped_when_the_keep_is_undone() {
+        let (root, host, view) = research_host("keep-undo-pending");
+        let (card_path, own_path) = (root.join(SPRING), root.join(OWN));
+        let (card0, own0) = (read(&card_path), read(&own_path));
+        let mut space = sources_at(&view, 1.0);
+        opened(&mut space, &view, OWN);
+        space.source_action(&view, SPRING, SourceAction::Keep);
+        pump_ok(&mut space, &host);
+        assert_eq!(space.pending_sources.len(), 1);
+        space.undo();
+        assert!(space.pending_sources.is_empty(), "the undo drops it");
+        pump_ok(&mut space, &host);
+        space.exit_edit();
+        space.prepare(&host.view(), canvas(), 1.0);
+        assert!(space.outbox.is_empty(), "no anchor write goes out");
+        assert_eq!((read(&card_path), read(&own_path)), (card0, own0));
+        assert_eq!(space.look_of(SPRING), CardLook::Suggested);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keep_on_the_card_being_edited_waits_for_its_save() {
+        let (root, host, view) = research_host("keep-edited-card");
+        let card_path = root.join(SPRING);
+        let mut space = sources_at(&view, 1.0);
+        opened(&mut space, &view, SPRING);
+        let editor = space.editor.as_mut().unwrap();
+        editor.text.push_str("\nA note of my own.\n");
+        editor.edited(1.0);
+        space.source_action(&view, SPRING, SourceAction::Keep);
+        assert_eq!(space.editing(), None, "edit mode ends first");
+        assert_eq!(space.outbox.len(), 1);
+        assert_eq!(space.outbox[0].request.kind, WriteKind::SaveBody { rel: SPRING.into() });
+        assert_eq!(
+            space.pending_sources,
+            vec![PendingSource::Action { rel: SPRING.into(), action: SourceAction::Keep }]
+        );
+        space.prepare(&view, canvas(), 1.1);
+        assert_eq!(space.outbox.len(), 1, "the parked editor's save is still on its way");
+        pump_until_report(&mut space, &host);
+        let saved = read(&card_path);
+        assert!(saved.contains("A note of my own."));
+        space.prepare(&host.view(), canvas(), 1.2);
+        let (kind, _, base) = sent_keep(&space);
+        assert_eq!(kind, WriteKind::Edit(Op::KeepSource));
+        assert_eq!(base, Some(layout::fnv1a64(saved.as_bytes())), "the new base hash");
+        pump_ok(&mut space, &host);
+        let kept = read(&card_path);
+        assert!(kept.contains("suggested: false") && kept.contains("A note of my own."), "{kept}");
+        assert_eq!(space.notice_text(), Some(notice::COPY_SOURCE_KEPT));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

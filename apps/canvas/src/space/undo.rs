@@ -108,6 +108,32 @@ impl UndoStack {
         self.redo.clear();
     }
 
+    /// Adds `files` to the last undo entry when it is an `op` entry that
+    /// wrote `rel`: per file, the entry's first `before` and the new last
+    /// `after`. False, with nothing changed, when it is not (a deferred
+    /// Keep anchor then becomes its own entry).
+    pub fn merge_top(&mut self, op: Op, rel: &str, outcomes_files: &[FileChange]) -> bool {
+        let Some(top) = self.undo.last_mut() else {
+            return false;
+        };
+        if top.op != op || !top.files.iter().any(|f| f.rel == rel) {
+            return false;
+        }
+        for change in outcomes_files {
+            match top.files.iter_mut().find(|f| f.rel == change.rel) {
+                Some(f) => f.after.clone_from(&change.after),
+                None => top.files.push(change.clone()),
+            }
+        }
+        true
+    }
+
+    /// The last undo entry.
+    #[cfg(test)]
+    pub fn top(&self) -> Option<&UndoEntry> {
+        self.undo.last()
+    }
+
     #[cfg(test)]
     pub fn undo_len(&self) -> usize {
         self.undo.len()
@@ -153,6 +179,47 @@ mod tests {
             files,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn merge_top_adds_files_to_the_last_entry() {
+        let card = "T/Card.md";
+        let kept = || UndoEntry {
+            op: Op::KeepSource,
+            files: vec![change(card, Some("suggested"), Some("kept"))],
+        };
+        let mut stack = UndoStack::default();
+        assert!(!stack.merge_top(Op::KeepSource, card, &[change(card, Some("kept"), Some("x"))]));
+        assert_eq!(stack.undo_len(), 0, "nothing to merge into, nothing pushed");
+
+        stack.push(kept());
+        let anchor = [
+            change("T/Note.md", Some("note"), Some("note ^id")),
+            change(card, Some("kept"), Some("kept #^id")),
+        ];
+        assert!(stack.merge_top(Op::KeepSource, card, &anchor));
+        assert_eq!(stack.undo_len(), 1);
+        assert_eq!(
+            stack.top().unwrap().files,
+            vec![
+                change(card, Some("suggested"), Some("kept #^id")),
+                change("T/Note.md", Some("note"), Some("note ^id")),
+            ],
+            "the first before and the last after per file"
+        );
+
+        // Another op on top, or a keep of another card: no merge, no push.
+        let mut stack = UndoStack::default();
+        stack.push(kept());
+        stack.push(UndoEntry { op: Op::MoveCard, files: vec![change(card, Some("a"), Some("b"))] });
+        assert!(!stack.merge_top(Op::KeepSource, card, &anchor));
+        assert_eq!(stack.undo_len(), 2);
+        assert_eq!(stack.top().unwrap().op, Op::MoveCard);
+        let mut stack = UndoStack::default();
+        stack.push(kept());
+        assert!(!stack.merge_top(Op::KeepSource, "T/Other.md", &anchor));
+        assert_eq!(stack.top().unwrap(), &kept());
+        assert!(!stack.merge_top(Op::DismissSource, card, &anchor));
     }
 
     #[test]

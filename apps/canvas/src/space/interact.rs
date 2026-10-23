@@ -70,6 +70,9 @@ pub enum WriteKind {
     /// Source cards research found, prompted by `prompting_rel`: never an
     /// undo entry, a selection or a camera move.
     Research { prompting_rel: String },
+    /// The deferred `^id` of a Keep whose prompting note was open in the
+    /// editor: it joins that keep's undo entry when that is still on top.
+    Anchor { card: String },
 }
 
 /// One batch for the worker's Store.
