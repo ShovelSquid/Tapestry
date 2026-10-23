@@ -153,6 +153,14 @@ Plans:
   5. Network runs on background threads with a 24 h disk cache; a stalled or slow mock server causes no UI frame stall, and a repeated query is served from cache with no network call
 
 **Plans**: TBD
+
+- [ ] 04-01-PLAN.md
+- [x] 04-02-PLAN.md
+- [ ] 04-03-PLAN.md
+- [ ] 04-04-PLAN.md
+- [ ] 04-05-PLAN.md
+- [ ] 04-06-PLAN.md
+
 **UI hint**: yes
 **Planning notes**: Re-verify provider limits (OpenAlex credits, arXiv 1 req / 3 s, Wikipedia User-Agent, DDG 202 challenge) at phase start; default cap about 30 triggers/day. Source cards are real `.md` notes (`source: auto`, `status: suggested`, `found_from`) in a sources subfolder per graph; the `^id` goes on the prompting line only on keep or idle, never mid-keystroke. `Embedder` needs `Clone` and a `raw()` 256-d accessor (the existing `vector()` is a lossy 128-d swarm projection). Live-provider smoke runs are done by the agent and logged to `.context/HUMAN-QUESTIONS.md`, not gated on a person.
 
@@ -196,7 +204,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6
 | 1. Vault model | 5/5 | Complete    | 2026-10-22 |
 | 2. Shell | 5/5 | In Progress|  |
 | 3. Canvas & graph editing | 8/8 | In Progress|  |
-| 4. Silent research | 0/TBD | Not started | - |
+| 4. Silent research | 1/6 | In Progress|  |
 | 5. Proposed connections | 0/TBD | Not started | - |
 | 6. Knowledge tree | 0/TBD | Not started | - |
 

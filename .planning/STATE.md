@@ -2,18 +2,18 @@
 gsd_state_version: "1.0"
 current_phase: 4
 current_phase_name: Silent research
-current_plan: 8
+current_plan: 2
 status: executing
-stopped_at: Completed 03-08-PLAN.md
-last_updated: "2026-10-23T02:09:35.723Z"
+stopped_at: Completed 04-02-PLAN.md
+last_updated: "2026-10-23T02:18:38.848Z"
 last_activity: 2026-10-23
-last_activity_desc: "03-08 complete (folder regions: frame chrome with depth fills, header drag writes SetFolderWorld into Folder.md with undo/redo, subfolders in their slots, invisible focus switch, header fly-fit, breadcrumb in the title slot, depth 1-3 screenshots; HUMAN-QUESTIONS #33-#34); Phase 3 plans all complete, next is phase verification"
-state_head: d221fa90f43a6305ca8c43809b1cd4ea1ee55fa0
+last_activity_desc: "04-02 complete (research core: U+200B-neutralized provider text, ABSTRACT_CAP 2000, SOURCE_H 240, dismissed append/remove, local_offset_ms, resting_status, cap floor 1, 24 h park clamp; HUMAN-QUESTIONS #37); next is 04-01 (wave 2)"
+state_head: 5d645126c25bee7f3e41bf60234201bbd30fa921
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 24
-  completed_plans: 18
+  completed_plans: 19
   percent: 0
 ---
 
@@ -24,15 +24,15 @@ progress:
 See: .planning/PROJECT.md (updated 2026-10-21)
 
 **Core value:** Write about a subject and watch a connected, spatial map of it build up: notes as cards on an infinite canvas, joined by links you describe, fed by sources the app finds on its own.
-**Current focus:** Phase 3 — Canvas & graph editing
+**Current focus:** Phase 4 — Silent research
 
 ## Current Position
 
-Phase: 4 (Silent research) — READY TO EXECUTE
-Current Plan: 8
+Phase: 4 (Silent research) — EXECUTING
+Current Plan: 2
 Total Plans in Phase: 6
-Status: Ready to execute
-Last activity: 2026-10-23 — 03-08 complete (folder regions: frame chrome with depth fills, header drag writes SetFolderWorld into Folder.md with undo/redo, subfolders in their slots, invisible focus switch, header fly-fit, breadcrumb in the title slot, depth 1-3 screenshots; HUMAN-QUESTIONS #33-#34); Phase 3 plans all complete, next is phase verification
+Status: Executing Phase 4
+Last activity: 2026-10-23 — 04-02 complete (research core: U+200B-neutralized provider text, ABSTRACT_CAP 2000, SOURCE_H 240, dismissed append/remove, local_offset_ms, resting_status, cap floor 1, 24 h park clamp; HUMAN-QUESTIONS #37); next is 04-01 (wave 2)
 
 Progress: [░░░░░░░░░░] 0% of planned plans (18/18); Phase 3: 8/8
 
@@ -78,6 +78,7 @@ Progress: [░░░░░░░░░░] 0% of planned plans (18/18); Phase 3:
 | Phase 03 P06 | 15min | 3 tasks | 5 files |
 | Phase 03 P07 | 20min | 3 tasks | 6 files |
 | Phase 03 P08 | 20min | 3 tasks | 7 files |
+| Phase 04 P02 | 6 min | 3 tasks | 11 files |
 
 ## Accumulated Context
 
@@ -132,6 +133,8 @@ Recent decisions affecting current work:
 - [Phase 3]: 03-08: a header drag re-parents the camera focus out of the dragged folder and pauses update_focus until release
 - [Phase 3]: 03-08: the breadcrumb follows the camera focus; fitted tall folders stay unfocused (HUMAN-QUESTIONS #34)
 - [Phase 3]: 03-08: test-only items are #[cfg(test)]; no dead-code expectations remain in space/
+- [Phase 04]: 04-02: provider text in source-card bodies neutralized with U+200B ([[ and line-final ^ids); ABSTRACT_CAP 2000; SOURCE_H 240
+- [Phase 04]: 04-02: worker parks providers at most MAX_PARK_S 24h; cap floor 1; resting_status after start, pause and cap change
 
 ### Pending Todos
 
@@ -160,6 +163,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-10-23T00:52:34.151Z
-Stopped at: Completed 03-08-PLAN.md
+Last session: 2026-10-23T02:18:38.828Z
+Stopped at: Completed 04-02-PLAN.md
 Resume file: None
