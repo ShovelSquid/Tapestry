@@ -1,0 +1,17 @@
+[package]
+name = "tapestry-research"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tapestry-embed = { path = "../embed" }
+tapestry-source-meta = { path = "../source-meta" }
+tapestry-vault = { path = "../vault" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+ureq = { version = "3.4.2", features = ["json"] }
+atom_syndication = "0.12.10"
+scraper = "0.29.0"
+sha2 = "0.10"
+libc = "0.2.190"

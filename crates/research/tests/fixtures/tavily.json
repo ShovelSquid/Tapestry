@@ -1,0 +1,22 @@
+{
+  "query": "force directed graph drawing",
+  "answer": null,
+  "images": [],
+  "results": [
+    {
+      "title": "Force-directed graph drawing - Wikipedia",
+      "url": "https://en.wikipedia.org/wiki/Force-directed_graph_drawing",
+      "content": "Force-directed graph drawing algorithms position the nodes of a graph so that edges are of roughly equal length.",
+      "score": 0.91,
+      "raw_content": null
+    },
+    {
+      "title": "Spring embedders and force directed graph drawing algorithms",
+      "url": "https://arxiv.org/abs/1201.3011",
+      "content": "Force-directed algorithms are among the most flexible methods for calculating layouts of simple undirected graphs.",
+      "score": 0.84,
+      "raw_content": null
+    }
+  ],
+  "response_time": 1.02
+}
