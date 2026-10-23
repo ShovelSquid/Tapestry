@@ -28,6 +28,8 @@ fn monitor(root: &Path) -> Vec<(String, Change)> {
     store
         .apply(VaultCmd::CardKept {
             rel: "Welcome.md".into(),
+            base_hash: None,
+            anchor: None,
         })
         .unwrap();
     fs::write(root.join("Other/Notes.md"), "outside edit detected\n").unwrap();

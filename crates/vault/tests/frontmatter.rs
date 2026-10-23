@@ -8,8 +8,8 @@ mod common;
 use std::fs;
 
 use tapestry_vault::frontmatter::{
-    APP_KEYS, Frontmatter, Invalid, LayoutPatch, SpliceError, ensure_created, format_key_num, format_num,
-    read_layout, splice_layout, split,
+    APP_KEYS, Frontmatter, Invalid, LayoutPatch, SOURCE_KEYS, SpliceError, ensure_created, format_key_num,
+    format_num, read_layout, splice_layout, splice_source_keep, split,
 };
 use tapestry_vault::{Store, VaultCmd, WriteError};
 use yaml_serde::{Mapping, Value};
@@ -369,4 +369,86 @@ fn store_never_rewrites_unparseable() {
     assert_eq!(fs::read_to_string(&path).unwrap(), text);
     assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
     assert!(common::no_temp_files(&root));
+}
+
+// --- source keep (CR-1) ---------------------------------------------------
+
+/// A source card written in source-meta's key order, with a user comment
+/// and an unknown key the splice must leave alone.
+const CARD: &str = "---\nsource: \"openalex\"\nurl: \"https://openalex.org/W1\"\nquery: \"deep learning\"\nfound: \"2026-10-21T10:11:12\"\n# kept for later\nprompted-by: \"Topic/Notes.md\"\nsuggested: true\nmood: curious # mine\nx: 400\ny: -40\nw: 230\nh: 240\n---\n# A paper\n\nSource: https://openalex.org/W1\n";
+
+#[test]
+fn source_keep_flips_only_the_value() {
+    let out = splice_source_keep(CARD, None).unwrap().expect("a change");
+    assert_eq!(out, CARD.replace("\nsuggested: true\n", "\nsuggested: false\n"));
+    let after = yaml_of(&out);
+    assert_eq!(after.get("suggested"), Some(&Value::Bool(false)));
+
+    // CRLF and a BOM survive, and a trailing comment on the line too.
+    let crlf = format!("\u{FEFF}{}", CARD.replace("suggested: true", "suggested: true # app").replace('\n', "\r\n"));
+    let out = splice_source_keep(&crlf, None).unwrap().expect("a change");
+    assert_eq!(out, crlf.replace("suggested: true # app", "suggested: false # app"));
+    assert!(out.starts_with('\u{FEFF}'));
+
+    // Already kept: nothing to write.
+    let kept = CARD.replace("suggested: true", "suggested: false");
+    assert_eq!(splice_source_keep(&kept, None), Ok(None));
+    // No frontmatter, or no suggested key: nothing to write.
+    assert_eq!(splice_source_keep("# plain\n", None), Ok(None));
+    assert_eq!(splice_source_keep("---\ntitle: T\n---\nbody\n", None), Ok(None));
+    assert_eq!(SOURCE_KEYS, ["suggested", "prompted-by"]);
+}
+
+#[test]
+fn source_keep_writes_prompted_by() {
+    let out = splice_source_keep(CARD, Some("Topic/Notes.md#^k1")).unwrap().expect("a change");
+    let want = CARD
+        .replace("\nsuggested: true\n", "\nsuggested: false\n")
+        .replace("prompted-by: \"Topic/Notes.md\"", "prompted-by: \"Topic/Notes.md#^k1\"");
+    assert_eq!(out, want);
+    assert_eq!(yaml_of(&out).get("prompted-by"), Some(&Value::String("Topic/Notes.md#^k1".into())));
+
+    // No prompted-by key: the line goes in just before the closing `---`,
+    // with the region's line ending.
+    let bare = CARD.replace("prompted-by: \"Topic/Notes.md\"\n", "").replace('\n', "\r\n");
+    let out = splice_source_keep(&bare, Some("A \"quoted\" note.md#^k1")).unwrap().expect("a change");
+    let want = bare
+        .replace("suggested: true", "suggested: false")
+        .replace("h: 240\r\n---\r\n", "h: 240\r\nprompted-by: \"A \\\"quoted\\\" note.md#^k1\"\r\n---\r\n");
+    assert_eq!(out, want);
+    assert_eq!(yaml_of(&out).get("prompted-by"), Some(&Value::String("A \"quoted\" note.md#^k1".into())));
+
+    // The same anchor twice: nothing to write.
+    assert_eq!(splice_source_keep(&want, Some("A \"quoted\" note.md#^k1")), Ok(None));
+}
+
+#[test]
+fn source_keep_refuses_unspliceable_forms() {
+    // Each shape is refused the way splice_layout refuses the same shape of `x`.
+    let shapes = [
+        ("suggested: \"true\"", "x: \"left\""),
+        ("suggested: [true]", "x: [1]"),
+        ("suggested:\n  true", "x:\n  1"),
+    ];
+    for (keep_shape, layout_shape) in shapes {
+        let card = CARD.replace("suggested: true", keep_shape);
+        let got = splice_source_keep(&card, None);
+        let layout = splice_layout(&format!("---\n{layout_shape}\n---\n"), &patch(&[("x", 2.0)]));
+        let expected = match layout {
+            Err(SpliceError::Conflict("x")) => SpliceError::Conflict("suggested"),
+            Err(SpliceError::KeyNotSpliceable("x")) => SpliceError::KeyNotSpliceable("suggested"),
+            other => panic!("splice_layout gave {other:?} for {layout_shape:?}"),
+        };
+        assert_eq!(got, Err(expected), "{keep_shape:?}");
+    }
+    let broken = "---\nsource: \"openalex\"\nsuggested: [true\n---\nbody\n";
+    let layout = splice_layout(broken, &patch(&[("x", 1.0)]));
+    assert!(matches!(layout, Err(SpliceError::Unparseable(_))));
+    assert_eq!(splice_source_keep(broken, None), layout.map(|_| None));
+    // A prompted-by quoted value the line edit cannot see the end of.
+    let card = CARD.replace("prompted-by: \"Topic/Notes.md\"", "prompted-by: \"a #b\"");
+    assert_eq!(
+        splice_source_keep(&card, Some("Topic/Notes.md#^k1")),
+        Err(SpliceError::KeyNotSpliceable("prompted-by"))
+    );
 }

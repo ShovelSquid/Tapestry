@@ -51,11 +51,17 @@ pub enum VaultCmd {
         span: Range<usize>,
         base_hash: u64,
     },
+    /// Keep a suggested source card: `suggested: true` becomes `false`, and
+    /// with an anchor the prompting line gets a block id that `prompted-by`
+    /// records. A note with no `source` key is only journaled.
     CardKept {
         rel: String,
+        base_hash: Option<u64>,
+        anchor: Option<KeptAnchor>,
     },
     CardDismissed {
         rel: String,
+        base_hash: Option<u64>,
     },
     /// Replace the text after the frontmatter. `body` never includes the
     /// frontmatter, whose bytes stay exactly as they are.
@@ -74,6 +80,17 @@ pub enum VaultCmd {
     /// Put whole files back, for undo and redo. Every file must match its
     /// `expect` before any is written.
     Restore { files: Vec<RestoreFile> },
+}
+
+/// Where a kept source card's provenance is anchored: the line of the note
+/// that prompted the search. `VaultCmd::CardKept` puts a block id on that
+/// line (or reuses the one its block already has) and records it in the
+/// card's `prompted-by` as `"{prompting_rel}#^{id}"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeptAnchor {
+    pub prompting_rel: String,
+    pub line: usize,
+    pub base_hash: Option<u64>,
 }
 
 /// Inside the journal's `.tapestry` folder; never scanned.
@@ -373,8 +390,12 @@ impl Store {
                 span,
                 base_hash,
             } => self.remove_link(rel, span, base_hash),
-            VaultCmd::CardKept { rel } => self.card_event(rel, true),
-            VaultCmd::CardDismissed { rel } => self.card_event(rel, false),
+            VaultCmd::CardKept {
+                rel,
+                base_hash,
+                anchor,
+            } => self.card_kept(rel, base_hash, anchor),
+            VaultCmd::CardDismissed { rel, .. } => self.card_event(rel, false),
             VaultCmd::WriteBody {
                 rel,
                 body,
@@ -951,6 +972,40 @@ impl Store {
             written: vec![rel],
             ..Default::default()
         })
+    }
+
+    /// CR-1: keep a source card. The card's `suggested` flips to `false` in
+    /// its value bytes only; the outcome reports the file so whole-file undo
+    /// reverses it. A note that is not a source card only journals.
+    fn card_kept(
+        &mut self,
+        rel: String,
+        base_hash: Option<u64>,
+        anchor: Option<KeptAnchor>,
+    ) -> Result<Outcome, WriteError> {
+        let _ = anchor;
+        check_rel(&rel)?;
+        let path = self.existing_note(&rel)?;
+        let text = read_text(&path, &rel)?;
+        if base_hash.is_some_and(|hash| hash != fnv1a64(text.as_bytes())) {
+            return Err(WriteError::Conflict { rel });
+        }
+        if !frontmatter::is_source_card(&text) {
+            let now = (self.clock)();
+            self.append_event(now, Event::CardKept { path: rel })?;
+            return Ok(Outcome::default());
+        }
+        let new = frontmatter::splice_source_keep(&text, None)?;
+        let mut outcome = Outcome::default();
+        if let Some(new) = new {
+            self.estimate_before_rewrite(&rel, &text)?;
+            self.write_atomic(&rel, &path, new.as_bytes())?;
+            outcome.files.push(FileChange::new(&rel, Some(&text), Some(&new)));
+            outcome.written.push(rel.clone());
+        }
+        let now = (self.clock)();
+        self.append_event(now, Event::CardKept { path: rel })?;
+        Ok(outcome)
     }
 
     fn card_event(&mut self, rel: String, kept: bool) -> Result<Outcome, WriteError> {

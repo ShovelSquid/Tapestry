@@ -6,6 +6,10 @@
 //! value bytes of its own keys (`x`, `y`, `w`, `h`, `world-x`, `world-y`,
 //! `world-scale`, `created`) as text lines, so comments, lists, quoting,
 //! unknown keys, CRLF line endings and a BOM all survive byte for byte.
+//!
+//! A second, narrow set of app-owned keys (`SOURCE_KEYS`: `suggested` and
+//! `prompted-by`) is written the same way, only on a source card and only
+//! when it is kept (`splice_source_keep`).
 
 use std::ops::Range;
 
@@ -13,6 +17,13 @@ use yaml_serde::{Mapping, Value};
 
 /// The keys this app owns. Every other key belongs to the user.
 pub const APP_KEYS: [&str; 8] = ["x", "y", "w", "h", "created", "world-x", "world-y", "world-scale"];
+
+/// The second, narrow set of app-owned keys: on a source card the app also
+/// writes `suggested` (only `true` to `false`) and `prompted-by`, and only
+/// when the card is kept (`splice_source_keep`). Every other source-card key
+/// (`source`, `url`, `query`, ...) is written once, when research creates the
+/// card, and never edited afterwards.
+pub const SOURCE_KEYS: [&str; 2] = ["suggested", "prompted-by"];
 
 /// Frontmatter larger than this is never parsed (and so never rewritten).
 pub const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
@@ -343,10 +354,102 @@ pub fn splice_layout(text: &str, patch: &LayoutPatch) -> Result<Option<String>, 
     }
 }
 
+/// The note is a source card: its frontmatter parses and has a `source`
+/// key with a non-empty scalar value (the rule `source_meta::read` uses for
+/// the provider). Keep and Dismiss only ever act on such notes.
+pub fn is_source_card(text: &str) -> bool {
+    let Frontmatter::Parsed { map, .. } = split(text) else {
+        return false;
+    };
+    match map.get("source") {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Number(_) | Value::Bool(_)) => true,
+        _ => false,
+    }
+}
+
+/// Keeps a source card: `suggested: true` becomes `suggested: false` (the
+/// value bytes only), and when `prompted_by` is given `prompted-by` is set to
+/// it, JSON-quoted as source-meta writes it (the value bytes of an existing
+/// line, or a new line just before the closing `---`).
+///
+/// `Ok(None)` means nothing would change: no frontmatter, already kept, and
+/// `prompted-by` already that value. A `suggested` that is not a plain
+/// boolean is refused (`Conflict`), as is one written in a form a line edit
+/// cannot change (`KeyNotSpliceable`), exactly as `splice_layout` refuses
+/// the same shapes of a layout key; nothing is written then.
+pub fn splice_source_keep(text: &str, prompted_by: Option<&str>) -> Result<Option<String>, SpliceError> {
+    const SUGGESTED: &str = SOURCE_KEYS[0];
+    const PROMPTED_BY: &str = SOURCE_KEYS[1];
+    let (region, map) = match split(text) {
+        Frontmatter::Absent => return Ok(None),
+        Frontmatter::Invalid { reason, .. } => return Err(SpliceError::Unparseable(reason)),
+        Frontmatter::Parsed { region, map } => (region, map),
+    };
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let mut written: Vec<(&str, Want)> = Vec::new();
+    match map.get(SUGGESTED) {
+        None | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            let slot = find_value(text, &region, SUGGESTED).ok_or(SpliceError::KeyNotSpliceable(SUGGESTED))?;
+            if slot.value.is_empty() {
+                // The value continues on the next lines.
+                return Err(SpliceError::KeyNotSpliceable(SUGGESTED));
+            }
+            edits.push((slot.value, "false".to_owned()));
+            written.push((SUGGESTED, Want::Bool(false)));
+        }
+        Some(_) => return Err(SpliceError::Conflict(SUGGESTED)),
+    }
+    if let Some(target) = prompted_by {
+        let quoted = serde_json::to_string(target).expect("a string always serializes");
+        match map.get(PROMPTED_BY) {
+            Some(Value::String(old)) if old == target => {}
+            None => {
+                let at = region.close.start;
+                edits.push((at..at, format!("{PROMPTED_BY}: {quoted}{}", region.le.as_str())));
+                written.push((PROMPTED_BY, Want::Text(target)));
+            }
+            Some(old @ (Value::String(_) | Value::Null)) => {
+                let slot =
+                    find_value(text, &region, PROMPTED_BY).ok_or(SpliceError::KeyNotSpliceable(PROMPTED_BY))?;
+                let value = &text[slot.value.clone()];
+                if value.is_empty() {
+                    if !old.is_null() {
+                        return Err(SpliceError::KeyNotSpliceable(PROMPTED_BY));
+                    }
+                    let gap = if slot.value.end < slot.content_end { " " } else { "" };
+                    edits.push((slot.after_colon..slot.value.start, format!(" {quoted}{gap}")));
+                } else {
+                    // A quoted value whose closing quote is not where the
+                    // line edit thinks the value ends (`"a #b"`) is not
+                    // edited: the edit would leave part of it behind.
+                    let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'');
+                    if let Some(q) = quote
+                        && (value.len() < 2 || !value.ends_with(q))
+                    {
+                        return Err(SpliceError::KeyNotSpliceable(PROMPTED_BY));
+                    }
+                    edits.push((slot.value, quoted));
+                }
+                written.push((PROMPTED_BY, Want::Text(target)));
+            }
+            Some(_) => return Err(SpliceError::Conflict(PROMPTED_BY)),
+        }
+    }
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    let out = apply(text, edits);
+    verify(&map, &out, &written)?;
+    Ok(Some(out))
+}
+
 /// What a written key must read back as.
 enum Want<'a> {
     Num(f64),
     Text(&'a str),
+    Bool(bool),
 }
 
 /// The guard after every edit: the output must parse, each written key must
@@ -362,6 +465,7 @@ fn verify(before: &Mapping, out: &str, written: &[(&str, Want)]) -> Result<(), S
                 matches!(number(got), Num::Finite(n) if format_key_num(key, n) == format_key_num(key, *v))
             }
             (Want::Text(t), Some(Value::String(s))) => s == t,
+            (Want::Bool(b), Some(Value::Bool(g))) => b == g,
             _ => false,
         };
         if !ok {

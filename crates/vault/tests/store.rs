@@ -945,11 +945,14 @@ fn card_events_append_without_note_writes() {
     store
         .apply(VaultCmd::CardKept {
             rel: "Welcome.md".into(),
+            base_hash: None,
+            anchor: None,
         })
         .unwrap();
     store
         .apply(VaultCmd::CardDismissed {
             rel: "Welcome.md".into(),
+            base_hash: None,
         })
         .unwrap();
     let after = common::snapshot(&root);
@@ -964,6 +967,85 @@ fn card_events_append_without_note_writes() {
         journal::read(&root).unwrap()[1].event,
         Event::CardDismissed { .. }
     ));
+}
+
+/// A source card as source-meta writes it (its key order and quoting),
+/// plus a user comment and an unknown key that must survive a keep.
+fn source_card(prompted_by: &str) -> String {
+    format!(
+        "---\nsource: \"openalex\"\nurl: \"https://openalex.org/W1\"\nquery: \"deep learning\"\nfound: \"2026-10-21T10:11:12\"\nprompted-by: \"{prompted_by}\"\n# kept for later\nsuggested: true\nmood: curious\nx: 400\ny: -40\nw: 230\nh: 240\n---\n# A paper\n\nAn abstract.\n\nSource: https://openalex.org/W1\n"
+    )
+}
+
+fn events(root: &std::path::Path) -> Vec<Event> {
+    journal::read(root)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.event)
+        .collect()
+}
+
+#[test]
+fn card_kept_flips_suggested_and_returns_the_file() {
+    let card = source_card("Topic/Notes.md");
+    let root = note_vault("store-card-kept", &[("A.md", &card)]);
+    let mut store = store_at(&root);
+    let out = store
+        .apply(VaultCmd::CardKept {
+            rel: "A.md".into(),
+            base_hash: Some(hash(&card)),
+            anchor: None,
+        })
+        .unwrap();
+    let after = read(&root, "A.md");
+    assert_eq!(after, card.replace("\nsuggested: true\n", "\nsuggested: false\n"));
+    assert_eq!(out.files, vec![change("A.md", Some(&card), Some(&after))]);
+    assert_eq!(out.written, vec!["A.md".to_owned()]);
+    assert_eq!(out.id, None);
+    assert_eq!(
+        events(&root).last(),
+        Some(&Event::CardKept { path: "A.md".into() })
+    );
+
+    // Whole-file undo puts the exact bytes back.
+    store.apply(undo_of(&out.files)).unwrap();
+    assert_eq!(read(&root, "A.md"), card);
+}
+
+#[test]
+fn card_kept_on_a_plain_note_only_journals() {
+    let root = common::temp_vault("store-card-kept-plain");
+    let before = read(&root, "Welcome.md");
+    let mut store = store_at(&root);
+    let out = store
+        .apply(VaultCmd::CardKept {
+            rel: "Welcome.md".into(),
+            base_hash: Some(hash(&before)),
+            anchor: None,
+        })
+        .unwrap();
+    assert!(out.files.is_empty());
+    assert!(out.written.is_empty());
+    assert_eq!(read(&root, "Welcome.md"), before);
+    assert_eq!(
+        events(&root),
+        vec![Event::CardKept { path: "Welcome.md".into() }]
+    );
+}
+
+#[test]
+fn card_kept_conflict_writes_nothing() {
+    let card = source_card("Topic/Notes.md");
+    let root = note_vault("store-card-kept-conflict", &[("A.md", &card)]);
+    let mut store = store_at(&root);
+    let refused = store.apply(VaultCmd::CardKept {
+        rel: "A.md".into(),
+        base_hash: Some(hash("something else")),
+        anchor: None,
+    });
+    assert!(matches!(refused, Err(WriteError::Conflict { rel }) if rel == "A.md"));
+    assert_eq!(read(&root, "A.md"), card);
+    assert!(events(&root).is_empty());
 }
 
 fn change(rel: &str, before: Option<&str>, after: Option<&str>) -> tapestry_vault::FileChange {
