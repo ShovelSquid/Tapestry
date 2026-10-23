@@ -13,6 +13,9 @@ eframe = { version = "0.36.2", default-features = false, features = ["wgpu", "de
 glam = "0.34.1"
 tapestry-canvas = { version = "0.1.0", path = "../../crates/canvas" }
 tapestry-vault = { version = "0.1.0", path = "../../crates/vault" }
+tapestry-research = { version = "0.1.0", path = "../../crates/research" }
+tapestry-embed = { version = "0.1.0", path = "../../crates/embed" }
+tapestry-source-meta = { version = "0.1.0", path = "../../crates/source-meta" }
 png = "0.18.1"
 egui_extras = { version = "0.36.2", default-features = false }
 portable-pty = "0.9.0"

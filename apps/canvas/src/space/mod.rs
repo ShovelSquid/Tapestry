@@ -31,6 +31,7 @@ use tapestry_vault::VaultIndex;
 use tapestry_vault::index::{NoteMeta, key};
 use tapestry_vault::layout;
 
+use crate::research_host::ResearchBatch;
 use crate::shell::{NavigationKind, NavigationTarget, workspace_overlay_rects};
 use crate::vault_host::{VaultStatus, VaultView, WriteFailureKind, WriteReport};
 use camera::{Camera, Fly, WHEEL_ZOOM_RATE};
@@ -188,6 +189,9 @@ pub struct Space {
     /// whether the menu has shown.
     menu_edge: Option<EdgeRef>,
     menu_open: bool,
+    /// Bodies saved since the last `take_saved`, as (rel, whole file text),
+    /// for research.
+    saved: Vec<(String, String)>,
 }
 
 impl Default for Space {
@@ -222,6 +226,7 @@ impl Default for Space {
             edges: Vec::new(),
             menu_edge: None,
             menu_open: false,
+            saved: Vec::new(),
         }
     }
 }
@@ -304,6 +309,7 @@ impl Space {
             self.edges.clear();
             self.menu_edge = None;
             self.menu_open = false;
+            self.saved.clear();
             self.root = Some(snapshot.root.clone());
             self.index = None;
         }
@@ -825,6 +831,12 @@ impl Space {
             .flat_map(|o| &o.files)
             .find(|f| f.rel == rel)
             .and_then(|f| f.after.as_deref());
+        // Research reads each saved body once, as the file now is.
+        if failure.is_none()
+            && let Some(after) = after
+        {
+            self.saved.push((rel.to_owned(), after.to_owned()));
+        }
         let open = self.editor.as_ref().is_some_and(|e| e.rel == rel && e.saving);
         let parked = if open {
             None
@@ -996,6 +1008,8 @@ impl Space {
             (WriteKind::SaveBody { rel }, failure) => {
                 self.settle_save(rel, &request, outcomes, failure);
             }
+            // Research arrives quietly: no undo entry, selection or fly.
+            (WriteKind::Research { .. }, _) => {}
         }
     }
 
@@ -1103,6 +1117,26 @@ impl Space {
                 entry: Some(entry),
             });
         }
+    }
+
+    /// Every body saved since the last call, as (rel, whole file text):
+    /// one entry per successful save, none for a failed one.
+    pub fn take_saved(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.saved)
+    }
+
+    /// Queues the source cards research found for the one vault writer.
+    /// Their report comes back here like any write.
+    pub fn queue_research(&mut self, view: &VaultView, batch: ResearchBatch, now: f64) {
+        if self.sync(view).is_none() {
+            return;
+        }
+        self.now = self.now.max(now);
+        let ResearchBatch { prompting_rel, cmds } = batch;
+        self.outbox.push(Sent::new(WriteRequest {
+            kind: WriteKind::Research { prompting_rel },
+            cmds,
+        }));
     }
 
     /// The Cmd-K New note command: a note at the canvas centre in the
@@ -4313,5 +4347,156 @@ mod tests {
                 assert!(r.is_finite(), "{shape:?}");
             }
         }
+    }
+
+    // ---- Silent research (04-01) ----
+
+    const GRAPHS: &str = "Force directed graph drawing places graph nodes with spring forces. \
+        Graph layout algorithms balance spring forces against node repulsion.\n";
+
+    /// 2026-10-22T12:00:00Z.
+    const RESEARCH_T0: i64 = 1_792_670_400_000;
+
+    /// Syncs and polls `research` against the host's view until a batch
+    /// arrives (5 s deadline).
+    fn wait_batch(
+        research: &mut crate::research_host::ResearchHost,
+        host: &VaultHost,
+    ) -> (VaultView, ResearchBatch) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let view = host.view();
+            research.sync(&view);
+            if let Some(batch) = research.poll().into_iter().next() {
+                return (view, batch);
+            }
+            assert!(std::time::Instant::now() < deadline, "no research batch arrived");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Opens `rel` of folder A for editing at one px per local unit.
+    fn edit_in_a(space: &mut Space, view: &VaultView, rel: &str) {
+        space.prepare(view, canvas(), 0.0);
+        let index = index_of(view);
+        let center = center_of(placed_rect(&space.memo, &index.notes[rel]));
+        at_a(space, view, center);
+        let body = body_of(space, rel);
+        space.apply_gesture(view, Gesture::DoubleClick { pos: body.center() }, 0.0);
+        assert_eq!(space.editing(), Some(rel));
+    }
+
+    #[test]
+    fn a_saved_edit_brings_source_cards_end_to_end() {
+        use crate::research_host::test_support::{RouteHttp, fake_host, keyless};
+        use tapestry_research::FakeClock;
+
+        let (root, host, view) = host_on_copy("research-tracer");
+        let clock = Arc::new(FakeClock::new(RESEARCH_T0, 0));
+        let mut research = fake_host(clock.clone(), RouteHttp::good(), keyless);
+        research.sync(&view);
+        let mut space = Space::default();
+        edit_in_a(&mut space, &view, "A/Alpha.md");
+        let before: Vec<String> = index_of(&view).notes.keys().cloned().collect();
+        let t = 1.0;
+        let editor = space.editor.as_mut().unwrap();
+        editor.text = GRAPHS.into();
+        editor.edited(t);
+        space.prepare(&view, canvas(), t + 0.5);
+        assert_eq!(space.outbox.len(), 1, "the autosave");
+        pump_ok(&mut space, &host);
+        let path = root.join("A/Alpha.md");
+        let saved_text = read(&path);
+        assert!(saved_text.contains("spring forces"));
+        let undo_len = space.undo.undo_len();
+        let selection = space.selection().cloned();
+        let camera = space.camera.clone();
+
+        let saved = space.take_saved();
+        assert_eq!(saved, vec![("A/Alpha.md".to_owned(), saved_text.clone())]);
+        for (rel, body) in saved {
+            research.edited(rel, body);
+        }
+        clock.advance(3000);
+        let (view, batch) = wait_batch(&mut research, &host);
+        assert_eq!(batch.prompting_rel, "A/Alpha.md");
+        space.queue_research(&view, batch, t + 2.0);
+        let report = pump_ok(&mut space, &host);
+        assert!(!report.outcomes.is_empty());
+
+        let view = wait_snapshot(&host, |v| {
+            v.snapshot.as_ref().is_some_and(|s| {
+                s.index
+                    .notes
+                    .keys()
+                    .any(|rel| rel.starts_with("A/") && !before.contains(rel))
+            })
+        });
+        let index = index_of(&view);
+        let new: Vec<&String> = index
+            .notes
+            .keys()
+            .filter(|rel| !before.contains(rel))
+            .collect();
+        assert!((1..=3).contains(&new.len()), "{new:?}");
+        for rel in &new {
+            assert_eq!(index.notes[*rel].folder, "A", "{rel} is in Alpha's folder");
+            let meta = tapestry_source_meta::read(&read(&root.join(rel))).expect("a source card");
+            assert!(meta.suggested, "{rel}");
+            assert_eq!(meta.prompted_by, "A/Alpha.md");
+        }
+        assert_eq!(read(&path), saved_text, "the typed note is untouched");
+
+        // Quiet arrival: nothing moved, nothing announced, still editing.
+        space.prepare(&view, canvas(), t + 2.1);
+        assert_eq!(space.undo.undo_len(), undo_len, "research is not undoable");
+        assert_eq!(space.selection().cloned(), selection);
+        assert_eq!(space.camera, camera);
+        assert_eq!(space.fly, None);
+        assert_eq!(space.notice, None);
+        assert_eq!(space.editing(), Some("A/Alpha.md"));
+        assert_eq!(space.editor.as_ref().unwrap().text, GRAPHS);
+        drop(research);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saved_bodies_feed_research() {
+        let (root, host, view) = host_on_copy("research-saved");
+        let mut space = Space::default();
+        edit_in_a(&mut space, &view, "A/Beta.md");
+        // Three keystrokes closer together than the autosave pause.
+        for (i, t) in [1.0, 1.2, 1.4].into_iter().enumerate() {
+            let editor = space.editor.as_mut().unwrap();
+            editor.text = format!("Beta keystroke {i}.\n");
+            editor.edited(t);
+            space.prepare(&view, canvas(), t + 0.1);
+            assert!(space.outbox.is_empty(), "no save while typing");
+            assert!(space.take_saved().is_empty());
+        }
+        space.prepare(&view, canvas(), 1.9);
+        assert_eq!(space.outbox.len(), 1);
+        let report = pump_ok(&mut space, &host);
+        let reported = report
+            .outcomes
+            .iter()
+            .flat_map(|o| &o.files)
+            .find(|f| f.rel == "A/Beta.md")
+            .and_then(|f| f.after.clone())
+            .expect("the Store reports the file");
+        assert_eq!(reported, read(&root.join("A/Beta.md")));
+        assert_eq!(space.take_saved(), vec![("A/Beta.md".to_owned(), reported)]);
+        assert!(space.take_saved().is_empty(), "take_saved empties the list");
+
+        // A failed save gives nothing.
+        let editor = space.editor.as_mut().unwrap();
+        editor.text = "Beta, once more.\n".into();
+        editor.edited(2.0);
+        space.prepare(&view, canvas(), 2.5);
+        assert_eq!(space.outbox.len(), 1);
+        let tickets = send_fake(&mut space);
+        space.on_report(&failed(tickets[0], WriteFailureKind::Failed));
+        assert!(space.take_saved().is_empty(), "a failed save is not researched");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

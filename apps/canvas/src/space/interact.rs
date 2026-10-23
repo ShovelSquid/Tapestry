@@ -60,6 +60,9 @@ pub enum WriteKind {
     Undo(Op),
     Redo(Op),
     SaveBody { rel: String },
+    /// Source cards research found, prompted by `prompting_rel`: never an
+    /// undo entry, a selection or a camera move.
+    Research { prompting_rel: String },
 }
 
 /// One batch for the worker's Store.

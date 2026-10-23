@@ -10,6 +10,7 @@ mod highlight;
 mod ide;
 mod marks;
 mod notes;
+mod research_host;
 mod server;
 mod shell;
 mod shell_input;
