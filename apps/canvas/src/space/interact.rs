@@ -173,6 +173,17 @@ pub trait Place {
     fn hit(&self, pos: Pos2) -> Hit;
     /// The snapshot the canvas is drawn from.
     fn index(&self) -> &VaultIndex;
+    /// The connection a `Hit::Edge` or `Hit::EdgeLabel` names.
+    fn edge(&self, link: usize) -> Option<EdgeRef>;
+}
+
+/// A drawn connection by the note it is written in and its byte span
+/// there, which name it across snapshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeRef {
+    pub source: String,
+    pub span: std::ops::Range<usize>,
+    pub description: Option<String>,
 }
 
 /// Where a link drag would connect: a note, and the first line of the
@@ -367,8 +378,14 @@ impl Interaction {
                     },
                     None => Drag::None,
                 },
-                (_, Hit::Empty { .. } | Hit::FolderHeader { .. }) => Drag::Pan { last: start },
-                // Ports and edges start link gestures from 03-07.
+                // Dragging empty canvas, a header or a connection pans.
+                (
+                    _,
+                    Hit::Empty { .. }
+                    | Hit::FolderHeader { .. }
+                    | Hit::Edge { .. }
+                    | Hit::EdgeLabel { .. },
+                ) => Drag::Pan { last: start },
                 _ => Drag::None,
             };
         }
@@ -442,6 +459,15 @@ impl Interaction {
                             out.push(CanvasIntent::Select(Some(Selection::Card(rel))))
                         }
                         Hit::Empty { .. } => out.push(CanvasIntent::Select(None)),
+                        // A click on a curve or its label selects it.
+                        Hit::Edge { link } | Hit::EdgeLabel { link } => {
+                            if let Some(edge) = place.edge(link) {
+                                out.push(CanvasIntent::Select(Some(Selection::Edge {
+                                    source: edge.source,
+                                    span: edge.span,
+                                })));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -766,6 +792,14 @@ mod tests {
         }
         fn index(&self) -> &VaultIndex {
             &self.0
+        }
+        fn edge(&self, link: usize) -> Option<EdgeRef> {
+            let l = self.0.links.get(link)?;
+            Some(EdgeRef {
+                source: l.source.clone(),
+                span: l.span.clone(),
+                description: l.description.clone(),
+            })
         }
     }
 

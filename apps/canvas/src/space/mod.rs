@@ -71,6 +71,12 @@ const COPY_EMPTY_BODY: &str =
 pub enum Selection {
     Card(String),
     Folder(String),
+    /// A connection, by the note it is written in and its byte span there
+    /// (stable across snapshots; dropped when no link has that span).
+    Edge {
+        source: String,
+        span: std::ops::Range<usize>,
+    },
 }
 
 /// What a navigation target names in one snapshot.
@@ -323,6 +329,10 @@ impl Space {
                     index.notes.contains_key(rel) && !frames::is_folder_note(rel)
                 }
                 Some(Selection::Folder(rel)) => self.frames.get(rel).is_some(),
+                Some(Selection::Edge { source, span }) => index
+                    .links
+                    .iter()
+                    .any(|l| l.source == *source && l.span == *span),
                 None => true,
             };
             if !kept {
@@ -1166,7 +1176,17 @@ impl Space {
                 }
             }
         }
-        self.paint_edges(&painter, edge_slot);
+        self.paint_edges(&painter, edge_slot, hover.as_ref());
+        // A hovered connection shows its whole description.
+        if let Some(Hit::Edge { link } | Hit::EdgeLabel { link }) = &hover
+            && !self.interaction.is_armed()
+            && let Some(full) = self.edges.iter().find(|e| e.link == *link).and_then(|e| {
+                let index = self.index.as_ref()?;
+                index.links.get(e.link)?.description.clone()
+            })
+        {
+            response.clone().on_hover_text_at_pointer(full);
+        }
         self.paint_link_feedback(&painter, hover.as_ref());
         if let Some(Hit::Card {
             part: CardPart::Port { .. },
@@ -1368,6 +1388,19 @@ impl Space {
         }
     }
 
+    /// Links whose description edit or removal is on its way, by source
+    /// and span: drawn at half alpha until the write reports.
+    fn links_in_flight(&self) -> Vec<(String, std::ops::Range<usize>)> {
+        let sent = self.outbox.iter().chain(self.in_flight.values());
+        sent.flat_map(|s| &s.request.cmds)
+            .filter_map(|cmd| match cmd {
+                VaultCmd::SetLinkDescription { rel, span, .. }
+                | VaultCmd::RemoveLink { rel, span, .. } => Some((rel.clone(), span.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Connections not written yet: a drop being described and Connect
     /// writes in flight, as (source, line, target, target line).
     fn pending_connects(&self) -> Vec<(String, usize, String, Option<usize>)> {
@@ -1400,10 +1433,32 @@ impl Space {
     /// Builds this frame's edges from the rows the cards just recorded and
     /// fills the edge slot under the cards; labels and source dots go on
     /// top of the cards.
-    fn paint_edges(&mut self, painter: &egui::Painter, slot: egui::layers::ShapeIdx) {
+    fn paint_edges(
+        &mut self,
+        painter: &egui::Painter,
+        slot: egui::layers::ShapeIdx,
+        hover: Option<&Hit>,
+    ) {
         let Some(index) = self.index.clone() else {
             self.edges.clear();
             return;
+        };
+        // Hover names last frame's edge; edges are matched by source and span.
+        let hovered = match hover {
+            Some(Hit::Edge { link } | Hit::EdgeLabel { link }) => self
+                .edges
+                .iter()
+                .find(|e| e.link == *link)
+                .map(|e| (e.source.clone(), e.span.clone())),
+            _ => None,
+        };
+        let selected = match &self.selection {
+            Some(Selection::Edge { source, span }) => Some((source.clone(), span.clone())),
+            _ => None,
+        };
+        let in_flight = self.links_in_flight();
+        let is = |e: &EdgeGeom, which: &Option<(String, std::ops::Range<usize>)>| {
+            which.as_ref().is_some_and(|(s, r)| *s == e.source && *r == e.span)
         };
         let (overlay, memo) = (&self.interaction.overlay, &self.memo);
         let rect_of = |n: &NoteMeta| drawn_rect(overlay, memo, n);
@@ -1421,22 +1476,33 @@ impl Space {
                 scene.pending(&source, line, &target, target_line)
             })
             .collect();
+        let alpha = |e: &EdgeGeom| {
+            let flying = in_flight.iter().any(|(s, r)| *s == e.source && *r == e.span);
+            e.alpha * if flying { edges::IN_FLIGHT_ALPHA } else { 1.0 }
+        };
         let mut curves = Vec::new();
         for e in &built {
-            curves.push(egui::Shape::from(edges::curve(e.points, e.stroke, e.alpha)));
+            let width = if is(e, &selected) {
+                edges::SELECTED_PX
+            } else if is(e, &hovered) {
+                edges::HOVER_PX
+            } else {
+                e.stroke
+            };
+            curves.push(egui::Shape::from(edges::curve(e.points, width, alpha(e))));
         }
         for points in &pending {
             curves.push(egui::Shape::from(edges::curve(*points, edges::IDLE_PX, edges::IN_FLIGHT_ALPHA)));
         }
         painter.set(slot, egui::Shape::Vec(curves));
         for e in &built {
-            edges::paint_dot(painter, e.points[0], e.alpha);
+            edges::paint_dot(painter, e.points[0], alpha(e));
         }
         for points in &pending {
             edges::paint_dot(painter, points[0], edges::IN_FLIGHT_ALPHA);
         }
         for e in &built {
-            edges::paint_label(painter, e, false, e.alpha);
+            edges::paint_label(painter, e, is(e, &selected), alpha(e));
         }
         self.edges = built;
     }
@@ -1461,7 +1527,11 @@ impl Space {
         let Some((source, line, from, over)) = link else {
             return;
         };
-        let start = match self.rows.get(source).and_then(|r| Some((r, r.row(line)?))) {
+        let visible = self
+            .rows
+            .get(source)
+            .and_then(|r| Some((r, r.row(line).filter(|row| row.visible)?)));
+        let start = match visible {
             Some((rows, row)) => {
                 let tint = egui::Rect::from_x_y_ranges(rows.body.x_range(), row.y_min..=row.y_max);
                 painter.rect_filled(tint, 0.0, LINK.gamma_multiply(0.12));
@@ -1495,7 +1565,7 @@ impl Space {
         let spans: Vec<_> = block
             .iter()
             .flat_map(|b| b.lines.clone())
-            .filter_map(|l| rows.row(l))
+            .filter_map(|l| rows.row(l).filter(|r| r.visible))
             .collect();
         if let (Some(top), Some(bottom)) = (
             spans.iter().map(|r| r.y_min).reduce(f32::min),
@@ -1597,6 +1667,21 @@ impl Place for SpacePlace<'_> {
 
     fn index(&self) -> &VaultIndex {
         self.index
+    }
+
+    fn edge(&self, link: usize) -> Option<interact::EdgeRef> {
+        let e = self.edges.iter().find(|e| e.link == link)?;
+        let description = self
+            .index
+            .links
+            .iter()
+            .find(|l| l.source == e.source && l.span == e.span)
+            .and_then(|l| l.description.clone());
+        Some(interact::EdgeRef {
+            source: e.source.clone(),
+            span: e.span.clone(),
+            description,
+        })
     }
 }
 

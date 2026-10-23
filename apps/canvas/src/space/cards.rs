@@ -50,6 +50,8 @@ pub struct RowSpan {
     pub center: f32,
     /// Non-blank and in a block AddLink accepts as a source.
     pub linkable: bool,
+    /// The row centre lies inside the visible body (not clipped).
+    pub visible: bool,
 }
 
 /// The rows of a Full-LOD card's painted body, recorded as it is painted,
@@ -59,7 +61,7 @@ pub struct RowSpan {
 pub struct CardRows {
     /// The card's screen rect.
     pub card: egui::Rect,
-    /// The visible body area (rows outside it are not recorded).
+    /// The visible body area; rows outside it are clipped.
     pub body: egui::Rect,
     pub rows: Vec<RowSpan>,
 }
@@ -69,9 +71,11 @@ impl CardRows {
         self.rows.iter().find(|r| r.line == line)
     }
 
-    /// The row under the screen y `y`, if any.
+    /// The visible row under the screen y `y`, if any.
     pub fn row_at(&self, y: f32) -> Option<&RowSpan> {
-        self.rows.iter().find(|r| r.y_min <= y && y < r.y_max)
+        self.rows
+            .iter()
+            .find(|r| r.visible && r.y_min <= y && y < r.y_max)
     }
 
     /// Where a row's port sits: the card's right edge at the row centre.
@@ -83,7 +87,7 @@ impl CardRows {
     pub fn port_at(&self, pos: egui::Pos2) -> Option<&RowSpan> {
         self.rows
             .iter()
-            .filter(|r| r.linkable)
+            .filter(|r| r.linkable && r.visible)
             .map(|r| (r, self.port_pos(r).distance(pos)))
             .filter(|(_, d)| *d <= PORT_HIT_PX)
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -103,8 +107,8 @@ pub fn is_link_block(kind: BlockKind) -> bool {
     )
 }
 
-/// The rows of every body line of `note` painted as `galley` at `at`,
-/// keeping those whose first row centre lies inside `area`.
+/// The rows of every laid-out body line of `note` painted as `galley` at
+/// `at`; those whose first row centre is outside `area` are not visible.
 pub fn card_rows(
     note: &NoteMeta,
     card: egui::Rect,
@@ -127,9 +131,6 @@ pub fn card_rows(
         let Some(center) = line_y(text, note.body_start, line, galley, at) else {
             continue;
         };
-        if center < area.min.y || center > area.max.y {
-            continue;
-        }
         let content = text[start..].find('\n').map_or(text.len(), |i| start + i).min(end);
         let chars = |byte: usize| CCursor::new(text[note.body_start..byte].chars().count());
         let y_min = at.y + galley.pos_from_cursor(chars(start)).min.y;
@@ -142,6 +143,7 @@ pub fn card_rows(
             y_max,
             center,
             linkable,
+            visible: area.min.y <= center && center <= area.max.y,
         });
     }
     CardRows {

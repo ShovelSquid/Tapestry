@@ -30,9 +30,7 @@ pub const LABEL_FLOOR_PT: f32 = 8.0;
 pub const LABEL_MAX_CHARS: usize = 32;
 /// Curve widths in screen px (UI-SPEC edge states).
 pub const IDLE_PX: f32 = 1.3;
-#[expect(dead_code, reason = "edge hover and selection arrive in 03-07 Task 2")]
 pub const HOVER_PX: f32 = 2.0;
-#[expect(dead_code, reason = "edge hover and selection arrive in 03-07 Task 2")]
 pub const SELECTED_PX: f32 = 2.5;
 /// Both ends under LOD_BLOCK_PX: a faint hairline with no label.
 pub const FAINT_PX: f32 = 1.0;
@@ -274,8 +272,10 @@ impl Scene<'_> {
         None
     }
 
-    /// Where `rel` attaches, aiming at file line `line` when it is drawn.
-    fn end(&self, look: &Lookup, rel: &str, line: Option<usize>) -> Option<End> {
+    /// Where `rel` attaches, aiming at file line `line`: a source line
+    /// clipped below the body leaves at the body's edge; a target line
+    /// counts only when its row is visible.
+    fn end(&self, look: &Lookup, rel: &str, line: Option<usize>, source: bool) -> Option<End> {
         let note = self.index.notes.get(rel)?;
         if frames::is_folder_note(rel) {
             if let Some(h) = look.headers.get(note.folder.as_str()) {
@@ -306,9 +306,15 @@ impl Scene<'_> {
         Some(match lod {
             Lod::Full => End::Card {
                 rect,
-                row: line
-                    .and_then(|l| self.rows.get(rel)?.row(l))
-                    .map(|r| r.center),
+                row: line.and_then(|l| {
+                    let rows = self.rows.get(rel)?;
+                    let row = rows.row(l)?;
+                    match (source, row.visible) {
+                        (_, true) => Some(row.center),
+                        (true, false) => Some(row.center.clamp(rows.body.min.y, rows.body.max.y)),
+                        (false, false) => None,
+                    }
+                }),
             },
             Lod::Title | Lod::Block => End::Point {
                 at: rect.center(),
@@ -327,8 +333,8 @@ impl Scene<'_> {
         target: &str,
         target_line: Option<usize>,
     ) -> Option<([Pos2; 4], bool)> {
-        let a = self.end(look, source, Some(line))?;
-        let b = self.end(look, target, target_line)?;
+        let a = self.end(look, source, Some(line), true)?;
+        let b = self.end(look, target, target_line, false)?;
         let right = b.center().x >= a.center().x;
         let points = points_facing(a.at(right), b.at(!right), right);
         points
@@ -412,5 +418,361 @@ impl Scene<'_> {
             });
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::space::Space;
+    use crate::space::camera::Camera;
+    use crate::space::pick::{self, CardPart, Hit};
+    use crate::space::test_support::{
+        Headless, canvas, index_of, nested_view, nested_view_with, view_of,
+    };
+    use crate::vault_host::VaultView;
+    use glam::DVec2;
+
+    const ALPHA: &str = "Alpha opens the A folder.\n\n- first list item\n- second list item\n\n\
+                         Alpha links down to [[Gamma#^g1|the deep note]].\n";
+    const GAMMA: &str = "Gamma is three folders deep. ^g1\n\nAnother Gamma paragraph.\n";
+
+    /// Alpha (tall, so its link line shows) in A, and Gamma in A/B/C at
+    /// scale 1 with B's origin at A-local x `gamma_x`.
+    fn pair_view(gamma_x: f64) -> VaultView {
+        let alpha = format!("---\nx: 0\ny: 0\nh: 400\n---\n{ALPHA}");
+        let b = format!("---\nworld-x: {gamma_x}\nworld-y: 0\nworld-scale: 1\n---\n");
+        let c = "---\nworld-x: 0\nworld-y: 0\nworld-scale: 1\n---\n";
+        let gamma = format!("---\nx: 0\ny: 0\nh: 300\n---\n{GAMMA}");
+        view_of(
+            &["A", "A/B", "A/B/C"],
+            vec![
+                ("A/Alpha.md", alpha.as_str()),
+                ("A/B/B.md", b.as_str()),
+                ("A/B/C/C.md", c),
+                ("A/B/C/Gamma.md", gamma.as_str()),
+            ],
+        )
+    }
+
+    /// One painted frame of `view` under `camera`; the shapes.
+    fn frame(
+        space: &mut Space,
+        view: &VaultView,
+        camera: Option<Camera>,
+    ) -> Vec<egui::epaint::Shape> {
+        let mut h = Headless::new();
+        h.frame(space, view, canvas(), 0.0, Vec::new());
+        if let Some(camera) = camera {
+            space.camera = camera;
+        }
+        h.frame(space, view, canvas(), 0.1, Vec::new())
+    }
+
+    fn fitted(space: &mut Space, view: &VaultView, folder: &str) {
+        frame(space, view, None);
+        let camera = Camera::fit_folder(&space.frames, folder, canvas(), 0.9);
+        frame(space, view, Some(camera));
+    }
+
+    /// Folder A centred on A-local `center` at `zoom` px per A-local unit.
+    fn at_a(space: &mut Space, view: &VaultView, center: DVec2, zoom: f64) {
+        frame(space, view, None);
+        let camera = Camera::centered_on(&space.frames, "A", center, zoom);
+        frame(space, view, Some(camera));
+    }
+
+    fn edge_from<'a>(space: &'a Space, source: &str) -> Option<&'a EdgeGeom> {
+        space.edges.iter().find(|e| e.source == source)
+    }
+
+    fn drawn<'a>(space: &'a Space, item: &Item) -> &'a Drawn {
+        space
+            .items
+            .iter()
+            .find(|d| &d.item == item)
+            .unwrap_or_else(|| panic!("{item:?} is not drawn"))
+    }
+
+    fn card(rel: &str) -> Item {
+        Item::Card { rel: rel.into() }
+    }
+
+    #[test]
+    fn edge_starts_at_the_source_line_row() {
+        for (gamma_x, right) in [(600.0, true), (-900.0, false)] {
+            let view = pair_view(gamma_x);
+            let index = index_of(&view);
+            let mut space = Space::default();
+            fitted(&mut space, &view, "A");
+            let alpha = drawn(&space, &card("A/Alpha.md")).clone();
+            let gamma = drawn(&space, &card("A/B/C/Gamma.md")).clone();
+            assert_eq!((alpha.lod, gamma.lod), (Lod::Full, Lod::Full));
+            let link = &index.links[0];
+            assert_eq!(link.source_line, 10, "Alpha's link line, after the frontmatter");
+            let e = edge_from(&space, "A/Alpha.md").expect("Alpha's edge is built");
+            let row = space.rows["A/Alpha.md"].row(10).expect("the link line's row").clone();
+            assert!(row.visible);
+            assert!((e.points[0].y - row.center).abs() < 0.5, "{:?} vs {}", e.points[0], row.center);
+            let (start_x, end_x) = if right {
+                (alpha.rect.max.x, gamma.rect.min.x)
+            } else {
+                (alpha.rect.min.x, gamma.rect.max.x)
+            };
+            assert_eq!(e.points[0].x, start_x);
+            assert_eq!(e.points[3].x, end_x);
+            // The target end is at the ^g1 row (line 5 of Gamma).
+            let g1 = space.rows["A/B/C/Gamma.md"].row(5).expect("^g1's row");
+            assert!(g1.visible);
+            assert!((e.points[3].y - g1.center).abs() < 0.5);
+            // Control points leave each end horizontally, at least 40 px.
+            let dx = ((e.points[3].x - e.points[0].x).abs() / 2.0).max(MIN_CONTROL_PX);
+            assert!(((e.points[1].x - e.points[0].x).abs() - dx).abs() < 1e-3);
+            assert_eq!(e.points[1].y, e.points[0].y);
+            assert_eq!(e.points[2].y, e.points[3].y);
+        }
+        // edge_points on its own.
+        let p = edge_points(pos2(0.0, 0.0), pos2(30.0, 50.0));
+        assert_eq!(p[1], pos2(40.0, 0.0));
+        assert_eq!(p[2], pos2(-10.0, 50.0));
+        let p = edge_points(pos2(0.0, 0.0), pos2(-200.0, 0.0));
+        assert_eq!((p[1], p[2]), (pos2(-100.0, 0.0), pos2(-100.0, 0.0)));
+    }
+
+    #[test]
+    fn label_sits_at_the_curve_midpoint_and_cuts_at_32_chars() {
+        let forty = "a description that is forty chars long!!";
+        assert_eq!(forty.chars().count(), 40);
+        let (shown, cut) = label_text(forty);
+        assert!(cut);
+        assert_eq!(shown.chars().count(), 32);
+        assert!(shown.ends_with('…'));
+        assert_eq!(shown.trim_end_matches('…'), &forty[..31]);
+        let exact: String = "x".repeat(32);
+        assert_eq!(label_text(&exact), (exact.clone(), false));
+
+        let alpha = format!("---\nx: 0\ny: 0\nh: 300\n---\nOne [[Beta|{forty}]].\n\nTwo [[Beta]].\n");
+        let view = view_of(
+            &["A"],
+            vec![("A/Alpha.md", alpha.as_str()), ("A/Beta.md", "---\nx: 600\ny: 0\n---\nBeta.\n")],
+        );
+        let mut space = Space::default();
+        fitted(&mut space, &view, "A");
+        let described: Vec<_> = space.edges.iter().filter(|e| e.label.is_some()).collect();
+        assert_eq!(space.edges.len(), 2, "{:?}", space.edges);
+        assert_eq!(described.len(), 1, "a plain link draws no label");
+        let e = described[0];
+        let (shown, full) = e.label.clone().unwrap();
+        assert_eq!((shown.as_str(), full.as_str()), (label_text(forty).0.as_str(), forty));
+        let mid = curve(e.points, 1.0, 1.0).sample(0.5);
+        let rect = e.label_rect.unwrap();
+        assert!((rect.center() - mid).length() < 1e-3, "{rect:?} vs {mid:?}");
+        // The pill pads the text by 4 local units on each side.
+        assert!(rect.width() > 8.0 * e.ppl);
+    }
+
+    #[test]
+    fn edge_is_picked_within_six_px_and_not_beyond() {
+        let straight = EdgeGeom {
+            link: 7,
+            source: "a.md".into(),
+            span: 0..9,
+            points: [pos2(100.0, 100.0), pos2(140.0, 100.0), pos2(260.0, 100.0), pos2(300.0, 100.0)],
+            label: Some(("x".into(), "x".into())),
+            label_rect: Some(Rect::from_center_size(pos2(200.0, 100.0), vec2(30.0, 16.0))),
+            label_pt: 12.0,
+            ppl: 1.0,
+            stroke: IDLE_PX,
+            alpha: 1.0,
+        };
+        assert!(edge_hit(&straight, pos2(150.0, 105.5), EDGE_PICK_PX));
+        assert!(edge_hit(&straight, pos2(150.0, 94.5), EDGE_PICK_PX));
+        assert!(!edge_hit(&straight, pos2(150.0, 106.5), EDGE_PICK_PX));
+        assert!(!edge_hit(&straight, pos2(306.5, 100.0), EDGE_PICK_PX));
+
+        let frames = Frames::default();
+        let camera = Camera::default();
+        let rows = HashMap::new();
+        let edges = [straight];
+        let hit = |items: &[Drawn], pos| pick::pick(items, &rows, &edges, &frames, &camera, canvas(), pos);
+        assert_eq!(hit(&[], pos2(150.0, 105.5)), Hit::Edge { link: 7 });
+        assert!(matches!(hit(&[], pos2(150.0, 106.5)), Hit::Empty { .. }));
+        assert_eq!(hit(&[], pos2(205.0, 106.0)), Hit::EdgeLabel { link: 7 });
+        // A card drawn over the curve wins there; the label stays on top.
+        let over = Drawn {
+            rect: Rect::from_min_max(pos2(120.0, 60.0), pos2(180.0, 160.0)),
+            item: card("a.md"),
+            folder: String::new(),
+            depth: 0,
+            lod: Lod::Title,
+            px_per_local: 1.0,
+        };
+        assert!(matches!(
+            hit(std::slice::from_ref(&over), pos2(150.0, 101.0)),
+            Hit::Card { part: CardPart::Body { .. }, .. }
+        ));
+        assert_eq!(hit(std::slice::from_ref(&over), pos2(250.0, 101.0)), Hit::Edge { link: 7 });
+    }
+
+    #[test]
+    fn unresolved_self_and_embed_links_draw_no_edge() {
+        let alpha = "---\nx: 0\ny: 0\nh: 300\n---\n\
+                     [[Nowhere|lost]] and [[Alpha|me]] and ![[Beta]].\n\nReal [[Beta|kept]].\n";
+        let view = view_of(
+            &["A"],
+            vec![("A/Alpha.md", alpha), ("A/Beta.md", "---\nx: 600\ny: 0\n---\nBeta.\n")],
+        );
+        assert_eq!(index_of(&view).links.len(), 4);
+        let mut space = Space::default();
+        fitted(&mut space, &view, "A");
+        assert_eq!(space.edges.len(), 1, "{:?}", space.edges);
+        assert_eq!(space.edges[0].label.as_ref().unwrap().1, "kept");
+    }
+
+    #[test]
+    fn edges_fall_back_to_lod_blocks_and_ancestor_frames() {
+        let view = nested_view();
+        let index = index_of(&view);
+        let gamma_local = {
+            let g = index.notes["A/B/C/Gamma.md"].placed;
+            DVec2::new(g.x + g.w / 2.0, g.y + g.h / 2.0)
+        };
+
+        // Gamma as a block: the curve ends at the block's centre.
+        let mut space = Space::default();
+        frame(&mut space, &view, None);
+        let camera = Camera::centered_on(&space.frames, "A/B/C", gamma_local, 0.25 * 0.125);
+        frame(&mut space, &view, Some(camera));
+        let gamma = drawn(&space, &card("A/B/C/Gamma.md")).clone();
+        assert_eq!(gamma.lod, Lod::Block);
+        let e = edge_from(&space, "A/Alpha.md").expect("Alpha's edge reaches the canvas");
+        assert!((e.points[3] - gamma.rect.center()).length() < 1e-3, "{:?} vs {:?}", e.points[3], gamma.rect);
+
+        // A/B/C culled: the curve ends at A/B's frame centre.
+        let mut space = Space::default();
+        frame(&mut space, &view, None);
+        let ab = space.frames.get("A/B").unwrap().bounds;
+        let center = DVec2::new(ab.x + ab.w / 2.0, ab.y + ab.h / 2.0);
+        let camera = Camera::centered_on(&space.frames, "A/B", center, 0.05 * 0.5);
+        frame(&mut space, &view, Some(camera));
+        assert!(!space.items.iter().any(|d| d.item == Item::Frame { folder: "A/B/C".into() }));
+        let ab = drawn(&space, &Item::Frame { folder: "A/B".into() }).rect;
+        let e = edge_from(&space, "A/Alpha.md").expect("an edge to the ancestor frame");
+        assert!((e.points[3] - ab.center()).length() < 1e-3);
+
+        // A link to Topic/Topic.md ends at Topic's header.
+        let view = nested_view_with(&[("Topic/Linker.md", "Points at [[Topic|the folder]].\n")]);
+        let mut space = Space::default();
+        fitted(&mut space, &view, "Topic");
+        let header = drawn(&space, &Item::Header { folder: "Topic".into() }).rect;
+        let e = edge_from(&space, "Topic/Linker.md").expect("an edge to the folder note");
+        assert!((e.points[3] - header.center()).length() < 1e-3);
+    }
+
+    #[test]
+    fn both_endpoints_tiny_draws_faint_without_label() {
+        let view = nested_view();
+        let mut space = Space::default();
+        // Alpha a block and A/B/C culled: both ends under 8 px.
+        at_a(&mut space, &view, DVec2::new(600.0, 2000.0), 0.05);
+        assert_eq!(drawn(&space, &card("A/Alpha.md")).lod, Lod::Block);
+        let e = edge_from(&space, "A/Alpha.md").expect("Alpha's edge");
+        assert_eq!((e.stroke, e.alpha), (FAINT_PX, FAINT_ALPHA));
+        assert_eq!((&e.label, e.label_rect), (&None, None));
+
+        // Alpha full but the label under 8 pt: the curve has no label.
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(115.0, 75.0), 0.6);
+        assert_eq!(drawn(&space, &card("A/Alpha.md")).lod, Lod::Full);
+        let e = edge_from(&space, "A/Alpha.md").expect("Alpha's edge");
+        assert_eq!((e.stroke, e.alpha), (IDLE_PX, 1.0));
+        assert!(cards::quantize_pt(LABEL_PT * 0.6).is_none_or(|q| q < LABEL_FLOOR_PT));
+        assert_eq!(e.label, None);
+        // At one px per unit it has one.
+        let mut space = Space::default();
+        at_a(&mut space, &view, DVec2::new(115.0, 75.0), 1.0);
+        assert!(edge_from(&space, "A/Alpha.md").unwrap().label.is_some());
+    }
+
+    #[test]
+    fn clicking_a_curve_or_label_selects_it() {
+        let alpha = "---\nx: 0\ny: 0\nh: 300\n---\nTo [[Beta|the neighbour]].\n";
+        let view = view_of(
+            &["A"],
+            vec![("A/Alpha.md", alpha), ("A/Beta.md", "---\nx: 600\ny: 0\n---\nBeta.\n")],
+        );
+        let mut space = Space::default();
+        fitted(&mut space, &view, "A");
+        let e = space.edges[0].clone();
+        let selected = crate::space::Selection::Edge {
+            source: "A/Alpha.md".into(),
+            span: e.span.clone(),
+        };
+        let click = |pos: Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        };
+        let mut h = Headless::new();
+        h.frame(&mut space, &view, canvas(), 1.0, click(e.label_rect.unwrap().center()));
+        assert_eq!(space.selection(), Some(&selected));
+        let away = vec![egui::Event::PointerMoved(pos2(1.0, 1.0))];
+        let shapes = h.frame(&mut space, &view, canvas(), 1.1, away);
+        let widths: Vec<f32> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::CubicBezier(c) => Some(c.stroke.width),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(widths, vec![SELECTED_PX]);
+        assert!(
+            shapes.iter().any(|s| matches!(s, egui::epaint::Shape::Rect(r)
+                if r.fill == crate::PAPER && r.stroke == Stroke::new(1.0, crate::RULE_LINE))),
+            "the selected label has its outline"
+        );
+        // Empty canvas clears it; a click on the curve selects it again.
+        let empty = pos2(5.0, 5.0);
+        assert!(matches!(space.pick(empty), Hit::Empty { .. }));
+        h.frame(&mut space, &view, canvas(), 1.2, click(empty));
+        assert_eq!(space.selection(), None);
+        let on_curve = curve(e.points, 1.0, 1.0).sample(0.2);
+        assert_eq!(space.pick(on_curve), Hit::Edge { link: e.link });
+        h.frame(&mut space, &view, canvas(), 1.3, click(on_curve));
+        assert_eq!(space.selection(), Some(&selected));
+        // Hovering it thickens it to 2 px (not selected).
+        space.selection = None;
+        let hover = vec![egui::Event::PointerMoved(on_curve)];
+        let shapes = h.frame(&mut space, &view, canvas(), 1.4, hover);
+        assert!(shapes.iter().any(|s| {
+            matches!(s, egui::epaint::Shape::CubicBezier(c) if c.stroke.width == HOVER_PX)
+        }));
+    }
+
+    #[test]
+    fn off_canvas_curves_are_culled() {
+        let view = view_of(
+            &[],
+            vec![
+                ("a.md", "---\nx: 0\ny: 0\n---\nTo [[b|bee]].\n"),
+                ("b.md", "---\nx: 300\ny: 0\n---\nBee.\n"),
+            ],
+        );
+        let mut space = Space::default();
+        let shapes = frame(&mut space, &view, None);
+        assert_eq!(space.edges.len(), 1);
+        assert!(shapes.iter().any(|s| matches!(s, egui::epaint::Shape::CubicBezier(_))));
+        let far = Camera {
+            focus: String::new(),
+            center: DVec2::new(5000.0, 5000.0),
+            zoom: 1.0,
+        };
+        let shapes = frame(&mut space, &view, Some(far));
+        assert!(space.edges.is_empty(), "{:?}", space.edges);
+        assert!(!shapes.iter().any(|s| matches!(s, egui::epaint::Shape::CubicBezier(_))));
     }
 }
