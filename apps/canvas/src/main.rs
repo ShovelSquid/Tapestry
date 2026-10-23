@@ -1701,6 +1701,10 @@ impl eframe::App for App {
             if let Some(rel) = out.select_in_explorer {
                 self.explorer.selected = Some(rel);
             }
+            // Open link: an http(s) URL only (the space checked the scheme).
+            if let Some(url) = out.open_url {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
             self.marks.keep_clear(out.canvas);
         }
         // On every destination: research batches, statuses and saved

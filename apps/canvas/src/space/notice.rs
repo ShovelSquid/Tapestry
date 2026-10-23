@@ -18,6 +18,7 @@ pub const COPY_REMOVED: &str = "Connection removed.";
 pub const COPY_RESEARCH_FAILED: &str =
     "Couldn’t add the sources research found. Check that the vault folder is writable.";
 pub const COPY_SOURCE_KEPT: &str = "Source kept.";
+pub const COPY_SOURCE_DISMISSED: &str = "Source dismissed. It won’t be suggested again.";
 
 pub const INFO_SECONDS: f64 = 3.0;
 pub const ERROR_SECONDS: f64 = 6.0;
@@ -219,6 +220,7 @@ mod tests {
             COPY_CREATE_FAILED,
             COPY_UNDO_CONFLICT,
             COPY_LINK_REFUSED,
+            COPY_SOURCE_DISMISSED,
         ] {
             assert!(copy.contains('’') && !copy.contains('\''), "{copy}");
         }

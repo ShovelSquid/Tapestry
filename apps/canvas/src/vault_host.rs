@@ -412,6 +412,66 @@ fn classify_changed_paths(store: &mut Store, paths: &[String]) -> bool {
     external
 }
 
+/// Which dismissed-ledger rule a command follows, read before the Store
+/// takes it (research Pattern 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LedgerCmd {
+    Dismiss,
+    Restore,
+    Other,
+}
+
+impl LedgerCmd {
+    fn of(cmd: &VaultCmd) -> Self {
+        match cmd {
+            VaultCmd::CardDismissed { .. } => LedgerCmd::Dismiss,
+            VaultCmd::Restore { .. } => LedgerCmd::Restore,
+            _ => LedgerCmd::Other,
+        }
+    }
+}
+
+/// One change to `.tapestry/research/dismissed.jsonl`, by source key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LedgerEdit {
+    Append(String),
+    Remove(String),
+}
+
+/// The ledger changes an applied command makes: a dismissed source card's
+/// key is appended; a Restore that brings a source card back (undo of a
+/// dismiss) removes its key, and one that sends it away again (redo)
+/// appends it. Nothing else touches the ledger.
+fn ledger_edits(kind: LedgerCmd, outcome: &Outcome) -> Vec<LedgerEdit> {
+    let key = |text: &str| {
+        let meta = tapestry_source_meta::read(text)?;
+        Some(tapestry_source_meta::source_key(&meta)).filter(|k| !k.is_empty())
+    };
+    outcome
+        .files
+        .iter()
+        .filter_map(|f| match (kind, f.before.as_deref(), f.after.as_deref()) {
+            (LedgerCmd::Dismiss | LedgerCmd::Restore, Some(card), None) => key(card).map(LedgerEdit::Append),
+            (LedgerCmd::Restore, None, Some(card)) => key(card).map(LedgerEdit::Remove),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Applies `edits` to the vault's ledger. An IO error is printed once and
+/// fails nothing: the card is already trashed or restored.
+fn apply_ledger(root: &Path, edits: Vec<LedgerEdit>) {
+    for edit in edits {
+        let done = match &edit {
+            LedgerEdit::Append(key) => tapestry_research::dismissed::append(root, key),
+            LedgerEdit::Remove(key) => tapestry_research::dismissed::remove(root, key),
+        };
+        if let Err(error) = done {
+            eprintln!("tapestry: couldn't update the dismissed sources ledger ({edit:?}): {error}");
+        }
+    }
+}
+
 /// The worker's ends of the write queue and the report channel.
 struct Writes {
     jobs: Receiver<WriteJob>,
@@ -420,7 +480,10 @@ struct Writes {
 
 /// Apply every queued write batch in ticket order, publish one snapshot when
 /// any of them wrote a file, then send the reports. A batch stops at its
-/// first failing command; the commands before it stay applied.
+/// first failing command; the commands before it stay applied. Each
+/// applied command's dismissed-ledger edits land before the snapshot is
+/// published, so research never sees a dismissed card gone but its key
+/// missing (research Pitfall 3).
 fn apply_queued_writes(
     writes: &Writes,
     active: &mut Option<ActiveVault>,
@@ -446,8 +509,10 @@ fn apply_queued_writes(
             }
             Some(active) => {
                 for (index, cmd) in job.cmds.into_iter().enumerate() {
+                    let ledger = LedgerCmd::of(&cmd);
                     match active.store.apply(cmd) {
                         Ok(outcome) => {
+                            apply_ledger(&active.root, ledger_edits(ledger, &outcome));
                             wrote |= !outcome.files.is_empty();
                             report.outcomes.push(outcome);
                         }
@@ -963,6 +1028,90 @@ mod tests {
             "hello\n"
         );
         assert_eq!(host.view().snapshot.unwrap().index.notes["note.md"].rect, None);
+        finish(root, host);
+    }
+
+    fn spring_card() -> (String, String) {
+        let rel = "Topic/Spring embedder.md";
+        let text = std::fs::read_to_string(crate::space::test_support::research_fixture_root().join(rel)).unwrap();
+        let key = tapestry_source_meta::source_key(&tapestry_source_meta::read(&text).unwrap());
+        (text, key)
+    }
+
+    fn files(files: Vec<FileChange>) -> Outcome {
+        Outcome {
+            files,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ledger_edits_follow_the_command() {
+        let (card, key) = spring_card();
+        let rel = "Topic/Spring embedder.md";
+        let change = |before: Option<&str>, after: Option<&str>| FileChange {
+            rel: rel.into(),
+            before: before.map(str::to_owned),
+            after: after.map(str::to_owned),
+        };
+        let trashed = files(vec![change(Some(&card), None)]);
+        let back = files(vec![change(None, Some(&card))]);
+        assert_eq!(ledger_edits(LedgerCmd::Dismiss, &trashed), vec![LedgerEdit::Append(key.clone())]);
+        assert_eq!(ledger_edits(LedgerCmd::Restore, &back), vec![LedgerEdit::Remove(key.clone())]);
+        assert_eq!(ledger_edits(LedgerCmd::Restore, &trashed), vec![LedgerEdit::Append(key)]);
+        // A note that is not a source card, a keep's rewrite and anything
+        // else leave the ledger alone.
+        let plain = FileChange {
+            rel: "Topic/Graphs.md".into(),
+            before: None,
+            after: Some("# Graphs\n".into()),
+        };
+        assert_eq!(ledger_edits(LedgerCmd::Restore, &files(vec![plain])), vec![]);
+        let kept = card.replace("suggested: true", "suggested: false");
+        assert_eq!(ledger_edits(LedgerCmd::Restore, &files(vec![change(Some(&card), Some(&kept))])), vec![]);
+        assert_eq!(ledger_edits(LedgerCmd::Other, &back), vec![]);
+        assert_eq!(ledger_edits(LedgerCmd::Other, &trashed), vec![]);
+        assert_eq!(LedgerCmd::of(&VaultCmd::CreateNote { rel: rel.into(), body: card }), LedgerCmd::Other);
+        assert_eq!(LedgerCmd::of(&VaultCmd::CardDismissed { rel: rel.into(), base_hash: None }), LedgerCmd::Dismiss);
+        assert_eq!(LedgerCmd::of(&VaultCmd::Restore { files: Vec::new() }), LedgerCmd::Restore);
+    }
+
+    #[test]
+    fn dismiss_ledger() {
+        use tapestry_research::dismissed;
+        let root = crate::space::test_support::temp_research_vault("dismiss-ledger");
+        let host = VaultHost::start_with(root.clone(), false, Duration::from_secs(60), egui::Context::default());
+        let rel = "Topic/Spring embedder.md";
+        wait_for(&host, |v| v.snapshot.as_ref().is_some_and(|s| s.index.notes.contains_key(rel)));
+        let (card, key) = spring_card();
+        assert!(!dismissed::load(&root).contains(&key));
+        let hash = tapestry_vault::layout::fnv1a64(card.as_bytes());
+        host.write(vec![VaultCmd::CardDismissed { rel: rel.into(), base_hash: Some(hash) }]).unwrap();
+        // The first snapshot without the card already finds its key.
+        wait_for(&host, |v| {
+            let gone = v.snapshot.as_ref().is_some_and(|s| !s.index.notes.contains_key(rel));
+            if gone {
+                assert!(dismissed::load(&root).contains(&key), "published before the ledger was written");
+            }
+            gone
+        });
+        let report = wait_for_reports(&host, 1).remove(0);
+        assert_eq!(report.failure, None);
+        let change = report.outcomes[0].files[0].clone();
+        assert_eq!((change.before.as_deref(), change.after.as_deref()), (Some(card.as_str()), None));
+
+        // Undo brings the card back and takes its key out; redo puts it back.
+        let restore = |text: Option<String>, expect: Option<u64>| VaultCmd::Restore {
+            files: vec![tapestry_vault::RestoreFile { rel: rel.into(), expect, text }],
+        };
+        host.write(vec![restore(change.before.clone(), None)]).unwrap();
+        assert_eq!(wait_for_reports(&host, 1).remove(0).failure, None);
+        assert_eq!(std::fs::read_to_string(root.join(rel)).unwrap(), card);
+        assert!(!dismissed::load(&root).contains(&key), "undo removes the key");
+        host.write(vec![restore(None, Some(hash))]).unwrap();
+        assert_eq!(wait_for_reports(&host, 1).remove(0).failure, None);
+        assert!(!root.join(rel).exists());
+        assert!(dismissed::load(&root).contains(&key), "redo appends it again");
         finish(root, host);
     }
 

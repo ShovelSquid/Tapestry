@@ -18,7 +18,7 @@ use super::Selection;
 use super::cards::is_link_block;
 use super::describe::{DescribeMode, DescribeOutcome, DescriptionField};
 use super::pick::{CardPart, Hit};
-use super::sources::FooterButton;
+use super::sources::{CardLook, FooterButton};
 
 /// The resize clamp, in local units (UI-SPEC: padding, title, rule, one line).
 pub const MIN_CARD_W: f64 = 120.0;
@@ -284,6 +284,21 @@ pub fn edge_menu_items() -> [&'static str; 2] {
 
 /// The action of each edge menu item, in the order of [`edge_menu_items`].
 pub const EDGE_MENU_ACTIONS: [EdgeAction; 2] = [EdgeAction::EditDescription, EdgeAction::Remove];
+
+/// The card context menu of a source card, in order (UI-SPEC copy): a
+/// suggested card keeps or dismisses; any source card opens its link when
+/// it is http(s). Normal notes have no card menu (empty).
+pub fn source_menu_items(look: CardLook, openable: bool) -> Vec<(&'static str, SourceAction)> {
+    let mut items = Vec::new();
+    if look == CardLook::Suggested {
+        items.push(("Keep source", SourceAction::Keep));
+        items.push(("Dismiss source", SourceAction::Dismiss));
+    }
+    if look.is_source() && openable {
+        items.push(("Open link", SourceAction::OpenLink));
+    }
+    items
+}
 
 /// The key that acts on a selected connection with the keyboard free.
 pub fn edge_key_action(key: egui::Key) -> Option<EdgeAction> {

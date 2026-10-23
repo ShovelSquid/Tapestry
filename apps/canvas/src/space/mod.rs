@@ -134,6 +134,8 @@ fn edit_failure_copy(op: Op, kind: WriteFailureKind) -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceOverlay {
     Kept,
+    /// Hidden from the visible list (pick and paint) with its provenance edge.
+    Dismissed,
 }
 
 /// A source write waiting until no editor holds a note (RSRCH-04): the
@@ -153,6 +155,8 @@ pub struct SpaceOutput {
     /// A card a click selected: the explorer selects its row too, without
     /// a navigation (the camera stays put).
     pub select_in_explorer: Option<String>,
+    /// A source card's http(s) link to open in a new tab, once.
+    pub open_url: Option<String>,
 }
 
 /// The graph destination: the camera, the frames of the snapshot it last
@@ -230,6 +234,12 @@ pub struct Space {
     remembered: HashMap<String, (u64, usize)>,
     /// Source writes waiting for an editor to let go of a note.
     pending_sources: Vec<PendingSource>,
+    /// The source card a right-click opened the card menu on.
+    menu_card: Option<String>,
+    /// Esc closed an open context menu; egui's popup closes next frame.
+    close_menu: bool,
+    /// An Open link to hand the app, until `show` returns it.
+    open_url: Option<String>,
 }
 
 impl Default for Space {
@@ -271,6 +281,9 @@ impl Default for Space {
             source_overlay: HashMap::new(),
             remembered: HashMap::new(),
             pending_sources: Vec::new(),
+            menu_card: None,
+            close_menu: false,
+            open_url: None,
         }
     }
 }
@@ -354,6 +367,8 @@ impl Space {
             self.source_overlay.clear();
             self.remembered.clear();
             self.pending_sources.clear();
+            self.menu_card = None;
+            self.open_url = None;
             self.edges.clear();
             self.menu_edge = None;
             self.menu_open = false;
@@ -372,6 +387,7 @@ impl Space {
             let sources = &self.sources;
             self.source_overlay.retain(|rel, overlay| match overlay {
                 SourceOverlay::Kept => sources.look(rel) == CardLook::Suggested,
+                SourceOverlay::Dismissed => index.notes.contains_key(rel),
             });
             // Computed rects keep their first placement; an entry goes once
             // its note is positioned or gone.
@@ -526,6 +542,12 @@ impl Space {
         let (overlay, memo) = (&self.interaction.overlay, &self.memo);
         let rect_of = |n: &NoteMeta| drawn_rect(overlay, memo, n);
         self.items = pick::visible(&index, &self.frames, &self.camera, canvas, &rect_of, raised);
+        // A dismiss on its way hides its card at once.
+        let overlay = &self.source_overlay;
+        self.items.retain(|d| match &d.item {
+            Item::Card { rel } => overlay.get(rel) != Some(&SourceOverlay::Dismissed),
+            _ => true,
+        });
         // The autosave: once the buffer has been idle long enough.
         if let Some(request) = self.editor.as_mut().and_then(|e| e.due_save(now)) {
             self.outbox.push(Sent::new(request));
@@ -590,6 +612,14 @@ impl Space {
             if let Some(editor) = &mut self.editor {
                 editor.refocus();
             }
+            return;
+        }
+        // An open context menu (edge or card) closes, the selection stays.
+        if self.menu_open && (self.menu_edge.is_some() || self.menu_card.is_some()) {
+            self.menu_edge = None;
+            self.menu_card = None;
+            self.menu_open = false;
+            self.close_menu = true;
             return;
         }
         if self.interaction.cancel() {
@@ -701,6 +731,15 @@ impl Space {
                             span: edge.span.clone(),
                         });
                     }
+                    // Only source cards have a card menu; it selects them.
+                    self.menu_card = match &hit {
+                        Hit::Card { rel, .. } if self.look_of(rel).is_source() => Some(rel.clone()),
+                        _ => None,
+                    };
+                    if let Some(rel) = &self.menu_card {
+                        self.selection = Some(Selection::Card(rel.clone()));
+                        self.explorer_sync = Some(rel.clone());
+                    }
                 }
                 self.interaction.on_press(hit, pos, button);
                 Vec::new()
@@ -787,6 +826,7 @@ impl Space {
 
     /// Keep, Dismiss or Open link on the source card `rel`: the one entry
     /// point of the footer, the card menu and the palette.
+    #[allow(dead_code)] // the Cmd-K palette's Keep, Dismiss and Open source link (04-06)
     pub fn source_action(&mut self, view: &VaultView, rel: &str, action: SourceAction) {
         let Some(index) = self.sync(view) else {
             return;
@@ -807,7 +847,45 @@ impl Space {
         }
         match action {
             SourceAction::Keep => self.keep_source(index, rel),
-            SourceAction::Dismiss | SourceAction::OpenLink => {}
+            SourceAction::Dismiss => self.dismiss_source(index, rel),
+            SourceAction::OpenLink => self.open_link(rel),
+        }
+    }
+
+    /// Dismiss (CR-2): one CardDismissed for a suggested card; the card and
+    /// its provenance edge go at once and its selection clears. The vault
+    /// thread trashes it and adds its key to the dismissed ledger.
+    fn dismiss_source(&mut self, index: &VaultIndex, rel: &str) {
+        if self.look_of(rel) != CardLook::Suggested {
+            return;
+        }
+        let Some(note) = index.notes.get(rel) else {
+            return;
+        };
+        self.outbox.push(Sent::new(WriteRequest {
+            kind: WriteKind::Edit(Op::DismissSource),
+            cmds: vec![VaultCmd::CardDismissed {
+                rel: rel.to_owned(),
+                base_hash: Some(note.hash),
+            }],
+        }));
+        self.source_overlay.insert(rel.to_owned(), SourceOverlay::Dismissed);
+        if self.selection == Some(Selection::Card(rel.to_owned())) {
+            self.selection = None;
+        }
+        if self.menu_card.as_deref() == Some(rel) {
+            self.menu_card = None;
+        }
+    }
+
+    /// Open link: a source card's URL, only when it is http or https; any
+    /// other scheme has nothing to open. It never keeps the card.
+    fn open_link(&mut self, rel: &str) {
+        if !self.look_of(rel).is_source() {
+            return;
+        }
+        if let Some(url) = self.sources.get(rel).and_then(sources::openable_url) {
+            self.open_url = Some(url.to_owned());
         }
     }
 
@@ -1193,6 +1271,10 @@ impl Space {
                             let kept = Notice::info(notice::COPY_SOURCE_KEPT, now);
                             self.notice = Some(kept.with_action(NoticeAction::Undo));
                         }
+                        if *op == Op::DismissSource {
+                            let dismissed = Notice::info(notice::COPY_SOURCE_DISMISSED, now);
+                            self.notice = Some(dismissed.with_action(NoticeAction::Undo));
+                        }
                     }
                     Some(kind) => {
                         self.snap_back(&request);
@@ -1516,6 +1598,22 @@ impl Space {
                 self.act_on_edge(action, &edge);
             }
         }
+        // With the keyboard free, Delete or Backspace dismisses a selected
+        // suggested source card; on a kept card or an own note they do nothing.
+        if self.editor.is_none()
+            && self.interaction.describe.is_none()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && let Some(Selection::Card(rel)) = self.selection.clone()
+            && self.look_of(&rel) == CardLook::Suggested
+            && let Some(index) = self.index.clone()
+        {
+            let pressed = [egui::Key::Delete, egui::Key::Backspace]
+                .into_iter()
+                .any(|k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k)));
+            if pressed {
+                self.act_on_source(&index, &rel, SourceAction::Dismiss);
+            }
+        }
         // Enter with the keyboard free edits the selected card.
         if self.editor.is_none()
             && self.interaction.describe.is_none()
@@ -1761,7 +1859,11 @@ impl Space {
         // pointer (research Pattern 2 draw order).
         self.show_editor(ui, view, now);
         self.show_describe(ui);
+        if std::mem::take(&mut self.close_menu) {
+            egui::Popup::close_id(ui.ctx(), egui::Popup::context_menu(&response).get_id());
+        }
         self.show_edge_menu(ui, &response);
+        self.show_card_menu(ui, &response);
 
         // The Phase 2 status lines.
         match &view.status {
@@ -1834,6 +1936,7 @@ impl Space {
         SpaceOutput {
             canvas,
             select_in_explorer: self.explorer_sync.take(),
+            open_url: self.open_url.take(),
         }
     }
 }
@@ -2092,13 +2195,7 @@ impl Space {
         let built = edges::build_edges(&scene, &measure);
         // Provenance edges share the slot under the cards but never join
         // `self.edges`, so pick, hover and menus only know connections.
-        let mut provenance = sources::build_provenance(&scene, &self.sources, &index);
-        // A Keep on its way draws its edge solid already.
-        for g in &mut provenance {
-            if self.source_overlay.get(&g.card) == Some(&SourceOverlay::Kept) {
-                g.dashed = false;
-            }
-        }
+        let provenance = self.provenance_geoms(&scene, &index);
         let pending: Vec<[egui::Pos2; 4]> = self
             .pending_connects()
             .into_iter()
@@ -2239,6 +2336,60 @@ impl Space {
             self.menu_open = false;
             self.act_on_edge(action, &edge);
         }
+    }
+
+    /// The card menu of a right-clicked source card: Keep source, Dismiss
+    /// source and Open link, as available (the same actions as the footer).
+    fn show_card_menu(&mut self, ui: &egui::Ui, response: &egui::Response) {
+        let Some(rel) = self.menu_card.clone() else {
+            return;
+        };
+        let items = self.card_menu_items(&rel);
+        if items.is_empty() {
+            self.menu_card = None;
+            return;
+        }
+        let mut picked = None;
+        let shown = response.context_menu(|ui| {
+            for (label, action) in &items {
+                if ui.button(*label).clicked() {
+                    picked = Some(*action);
+                    ui.close();
+                }
+            }
+        });
+        if shown.is_some() {
+            self.menu_open = true;
+        } else if self.menu_open || !ui.input(|i| i.pointer.secondary_down()) {
+            self.menu_card = None;
+            self.menu_open = false;
+        }
+        if let Some(action) = picked {
+            self.menu_card = None;
+            self.menu_open = false;
+            if let Some(index) = self.index.clone() {
+                self.act_on_source(&index, &rel, action);
+            }
+        }
+    }
+
+    /// The card menu items of `rel` as it looks now.
+    fn card_menu_items(&self, rel: &str) -> Vec<(&'static str, SourceAction)> {
+        let openable = self.sources.get(rel).and_then(sources::openable_url).is_some();
+        interact::source_menu_items(self.look_of(rel), openable)
+    }
+
+    /// This frame's provenance edges, as the pending overlays show them: a
+    /// Keep on its way draws solid, a Dismiss on its way draws nothing.
+    fn provenance_geoms(&self, scene: &edges::Scene, index: &VaultIndex) -> Vec<sources::ProvenanceGeom> {
+        let mut geoms = sources::build_provenance(scene, &self.sources, index);
+        geoms.retain(|g| self.source_overlay.get(&g.card) != Some(&SourceOverlay::Dismissed));
+        for g in &mut geoms {
+            if self.source_overlay.get(&g.card) == Some(&SourceOverlay::Kept) {
+                g.dashed = false;
+            }
+        }
+        geoms
     }
 
     /// The description field of a connection being made, at its curve's
@@ -5446,7 +5597,7 @@ mod tests {
         let (overlay, memo) = (&space.interaction.overlay, &space.memo);
         let rect_of = |n: &NoteMeta| drawn_rect(overlay, memo, n);
         let scene = space.scene(&index, &rect_of);
-        sources::build_provenance(&scene, &space.sources, &index)
+        space.provenance_geoms(&scene, &index)
     }
 
     fn link_dashes(shapes: &[egui::epaint::Shape], stroke: egui::Stroke) -> Vec<[egui::Pos2; 2]> {
@@ -5921,6 +6072,225 @@ mod tests {
         assert!(kept.contains("suggested: false") && kept.contains("A note of my own."), "{kept}");
         assert_eq!(space.notice_text(), Some(notice::COPY_SOURCE_KEPT));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn spring_key() -> String {
+        let text = read(&test_support::research_fixture_root().join(SPRING));
+        tapestry_source_meta::source_key(&tapestry_source_meta::read(&text).unwrap())
+    }
+
+    #[test]
+    fn dismiss_from_the_footer_end_to_end() {
+        let (root, host, view) = research_host("dismiss-footer");
+        let card_path = root.join(SPRING);
+        let card0 = read(&card_path);
+        let mut space = sources_at(&view, 1.0);
+        frame(&mut space, &view);
+        assert!(provenance_of(&space).iter().any(|g| g.card == SPRING));
+        let dismiss = button_at(&space, SPRING, sources::FooterButton::Dismiss);
+        click(&mut space, &view, dismiss);
+        assert_eq!(space.outbox.len(), 1);
+        assert_eq!(
+            space.outbox[0].request,
+            WriteRequest {
+                kind: WriteKind::Edit(Op::DismissSource),
+                cmds: vec![VaultCmd::CardDismissed {
+                    rel: SPRING.into(),
+                    base_hash: Some(index_of(&view).notes[SPRING].hash),
+                }],
+            }
+        );
+        // Gone at once, with its provenance edge; nothing picks it.
+        frame(&mut space, &view);
+        assert_eq!(space.card_screen_rect(SPRING), None);
+        assert!(!space.footers.contains_key(SPRING));
+        assert!(!provenance_of(&space).iter().any(|g| g.card == SPRING));
+        assert_eq!(provenance_of(&space).len(), 2);
+
+        pump_ok(&mut space, &host);
+        assert!(!card_path.exists());
+        let trash = root.join(".tapestry/trash");
+        let trashed = std::fs::read_dir(&trash)
+            .unwrap()
+            .filter_map(|e| std::fs::read_to_string(e.unwrap().path()).ok())
+            .any(|text| text == card0);
+        assert!(trashed, "the note sits in .tapestry/trash/");
+        assert!(tapestry_research::dismissed::load(&root).contains(&spring_key()));
+        let notice = space.notice.clone().unwrap();
+        assert_eq!(notice.text, "Source dismissed. It won’t be suggested again.");
+        assert_eq!(notice.action, Some(NoticeAction::Undo));
+
+        space.undo();
+        pump_ok(&mut space, &host);
+        assert_eq!(read(&card_path), card0, "back byte for byte");
+        assert!(!tapestry_research::dismissed::load(&root).contains(&spring_key()));
+        assert_eq!(space.notice_text(), Some("Undid dismiss source."));
+        let view = host.view();
+        frame(&mut space, &view);
+        assert!(space.card_screen_rect(SPRING).is_some(), "drawn again");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_dismisses_only_a_selected_suggestion() {
+        let view = test_support::research_view();
+        let index = index_of(&view);
+        for (rel, pressed, dismissed) in [
+            (SPRING, egui::Key::Delete, true),
+            (DRAWING, egui::Key::Backspace, true),
+            (FORCE, egui::Key::Delete, false),
+            (FORCE, egui::Key::Backspace, false),
+            (OWN, egui::Key::Delete, false),
+        ] {
+            let mut space = sources_at(&view, 1.0);
+            space.selection = Some(Selection::Card(rel.into()));
+            Headless::new().frame(&mut space, &view, canvas(), 0.0, vec![key(pressed)]);
+            if dismissed {
+                assert_eq!(space.outbox.len(), 1, "{rel}");
+                assert_eq!(
+                    space.outbox[0].request.cmds,
+                    vec![VaultCmd::CardDismissed { rel: rel.into(), base_hash: Some(index.notes[rel].hash) }]
+                );
+                assert_eq!(space.selection(), None, "{rel}: its selection clears");
+                assert_eq!(space.card_screen_rect(rel), None, "{rel} is hidden at once");
+            } else {
+                assert!(space.outbox.is_empty(), "{rel}: {:?}", space.outbox);
+                assert_eq!(space.selection(), Some(&Selection::Card(rel.into())));
+            }
+        }
+    }
+
+    #[test]
+    fn a_dismissed_source_is_not_suggested_again() {
+        let (root, host, view) = research_host("dismissed-not-again");
+        let mut space = sources_at(&view, 1.0);
+        space.source_action(&view, SPRING, SourceAction::Dismiss);
+        pump_ok(&mut space, &host);
+        let view = host.view();
+        space.prepare(&view, canvas(), 1.0);
+        let meta = tapestry_source_meta::read(&index_of(&test_support::research_view()).notes[SPRING].text).unwrap();
+        let rect = layout::Rect { x: 0.0, y: 540.0, w: 230.0, h: 240.0 };
+        let again = |rel: &str, meta: &tapestry_source_meta::SourceMeta| VaultCmd::CreateNote {
+            rel: rel.into(),
+            body: tapestry_source_meta::render(meta, "Spring embedder", "Found once more.", Some(rect)),
+        };
+        let batch = |cmd| ResearchBatch { prompting_rel: OWN.into(), cmds: vec![cmd] };
+        space.queue_research(&view, batch(again("Topic/Spring embedder again.md", &meta)), 1.0);
+        assert!(space.outbox.is_empty(), "the dismissed source is dropped");
+        // Another source still comes through.
+        let mut other = meta.clone();
+        other.arxiv = Some("2310.05555".into());
+        other.url = "https://arxiv.org/abs/2310.05555".into();
+        assert_ne!(tapestry_source_meta::source_key(&other), spring_key());
+        space.queue_research(&view, batch(again("Topic/Another embedder.md", &other)), 1.0);
+        assert_eq!(space.outbox.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    const SCRIPT: &str = "Topic/Script.md";
+    const LOCAL: &str = "Topic/Local file.md";
+
+    /// The research fixture plus a suggested card with a javascript: URL and
+    /// a kept card with a file: URL, both drawn at zoom 1.
+    fn odd_links_view() -> VaultView {
+        let script = "---\nsource: \"duckduckgo\"\nurl: \"javascript:alert(1)\"\nquery: \"graphs\"\n\
+                      found: \"2026-10-22T12:09:00Z\"\nprompted-by: \"Topic/Graphs.md\"\nsuggested: true\n\
+                      x: 520\ny: 270\nw: 230\nh: 240\n---\n# Script\n\nSource: javascript:alert(1)\n";
+        let local = "---\nsource: \"wikipedia\"\nurl: \"file:///etc/passwd\"\nquery: \"graphs\"\n\
+                     found: \"2026-10-22T12:09:00Z\"\nprompted-by: \"Topic/Graphs.md\"\nsuggested: false\n\
+                     x: 0\ny: 270\nw: 230\nh: 240\n---\n# Local file\n\nSource: file:///etc/passwd\n";
+        test_support::research_view_with(&[(SCRIPT, script), (LOCAL, local)])
+    }
+
+    /// A right-click at `pos` over two frames, then one more frame; the
+    /// shapes of the last.
+    fn right_click(h: &mut Headless, space: &mut Space, view: &VaultView, pos: egui::Pos2) -> Vec<egui::epaint::Shape> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.frame(space, view, canvas(), 0.1, vec![egui::Event::PointerMoved(pos), button(true)]);
+        h.frame(space, view, canvas(), 0.2, vec![button(false)]);
+        h.frame(space, view, canvas(), 0.3, Vec::new())
+    }
+
+    #[test]
+    fn source_card_menu_lists_its_actions() {
+        let view = odd_links_view();
+        let labels = |items: Vec<(&'static str, SourceAction)>| items.into_iter().map(|(l, _)| l).collect::<Vec<_>>();
+        for (rel, want) in [
+            (SPRING, vec!["Keep source", "Dismiss source", "Open link"]),
+            (FORCE, vec!["Open link"]),
+            (SCRIPT, vec!["Keep source", "Dismiss source"]),
+            (LOCAL, vec![]),
+            (OWN, vec![]),
+        ] {
+            let mut space = sources_at(&view, 1.0);
+            let mut h = Headless::new();
+            h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+            let body = space.card_screen_rect(rel).unwrap().center();
+            let shapes = right_click(&mut h, &mut space, &view, body);
+            let painted = |label: &str| texts_of(&shapes, label).len();
+            if want.is_empty() {
+                assert_eq!(space.menu_card, None, "{rel} has no card menu");
+                assert_eq!(painted("Keep source") + painted("Dismiss source"), 0, "{rel}");
+                continue;
+            }
+            assert_eq!(space.menu_card.as_deref(), Some(rel));
+            assert!(space.menu_open, "{rel}: the menu shows");
+            assert_eq!(labels(space.card_menu_items(rel)), want, "{rel}");
+            for label in &want {
+                assert!(painted(label) >= 1, "{rel}: {label} is painted");
+            }
+            if !want.contains(&"Keep source") {
+                assert_eq!(painted("Keep source"), 0, "{rel}");
+            }
+            assert_eq!(space.selection(), Some(&Selection::Card(rel.into())));
+            // Esc closes it and keeps the selection.
+            space.cancel();
+            assert_eq!(space.menu_card, None);
+            assert_eq!(space.selection(), Some(&Selection::Card(rel.into())));
+        }
+        // Picking Dismiss source dismisses, as the footer does.
+        let mut space = sources_at(&view, 1.0);
+        let mut h = Headless::new();
+        h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        let body = space.card_screen_rect(SPRING).unwrap().center();
+        let shapes = right_click(&mut h, &mut space, &view, body);
+        let (item, _) = texts_of(&shapes, "Dismiss source")[0];
+        let pos = item.center();
+        h.frame(&mut space, &view, canvas(), 0.4, pointer(pos, None));
+        h.frame(&mut space, &view, canvas(), 0.5, pointer(pos, Some(true)));
+        h.frame(&mut space, &view, canvas(), 0.6, pointer(pos, Some(false)));
+        assert_eq!(space.outbox.len(), 1, "{:?}", space.outbox);
+        assert!(matches!(&space.outbox[0].request.cmds[..], [VaultCmd::CardDismissed { rel, .. }] if rel == SPRING));
+    }
+
+    #[test]
+    fn open_link_reaches_only_the_web() {
+        let view = odd_links_view();
+        let mut h = Headless::new();
+        for (rel, want) in [
+            (FORCE, Some("https://openalex.org/W2100000001")),
+            (SPRING, Some("https://arxiv.org/abs/2310.01234")),
+            (LOCAL, None),
+            (SCRIPT, None),
+            (OWN, None),
+        ] {
+            let mut space = sources_at(&view, 1.0);
+            space.source_action(&view, rel, SourceAction::OpenLink);
+            let (_, out) = h.run(&mut space, &view, canvas(), 0.0, Vec::new());
+            assert_eq!(out.open_url.as_deref(), want, "{rel}");
+            let (_, out) = h.run(&mut space, &view, canvas(), 0.1, Vec::new());
+            assert_eq!(out.open_url, None, "{rel}: handed over once");
+            assert!(space.outbox.is_empty(), "{rel}: opening a link writes nothing");
+        }
+        // Opening a suggested card's link does not keep it.
+        let mut space = sources_at(&view, 1.0);
+        space.source_action(&view, SPRING, SourceAction::OpenLink);
+        assert_eq!(space.look_of(SPRING), CardLook::Suggested);
     }
 
     #[test]
