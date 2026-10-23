@@ -2,7 +2,7 @@
 stream: research
 status: in-progress
 plans_total: 4
-plans_done: 3
+plans_done: 4
 updated: 2026-10-22
 ---
 
@@ -17,10 +17,10 @@ Base: `ws/shared` (S0 crates `tapestry-embed`, `tapestry-source-meta`).
 | 01 | Crate skeleton, `Deriver`, `plan_sources` | 1, 7 | done |
 | 02 | `Http`, providers, fixtures, live smoke | 2, 8 | done |
 | 03 | Clock, spacing, cache, persistent state | 3, 5, 6 | done |
-| 04 | Worker thread, fallback order | 4, 5, 6 | next |
+| 04 | Worker thread, fallback order | 4, 5, 6 | done |
 
 ## Position
-Next step: execute 04-PLAN.md.
+Next step: final check (every done-item test, crate tests, workspace build), write DONE.md, set status: done.
 
 ## Decisions
 - D-R1 (2026-10-22): Topic-shift fallback when `embed` returns `None` is
@@ -33,6 +33,7 @@ Next step: execute 04-PLAN.md.
 - D-R4: `Hit.provider` is `String` (cacheable as JSON).
 - D-R5: cleaned this worktree's own `target/` (2.2 GB) when the disk filled.
 - D-R6: OpenAlex low credits: return the last hits, refuse the next search once (02-SUMMARY).
+- D-R7..D-R10 (04): cap counts only network triggers; paused/out-of-searches notes retry on next edit; provider parking rules; status rules (04-SUMMARY).
 
 ## Contract change requests
 None yet (CR-1, CR-2 in the contract are already on the Board).
