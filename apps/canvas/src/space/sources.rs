@@ -7,13 +7,15 @@
 //! prefilter (research Pattern 5). Suggested cards are drawn quieter than
 //! the user's notes: a dashed outline and a `Suggested` footer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use eframe::egui;
 use egui::{FontId, Pos2, Rect, Shape, Stroke, pos2};
 use tapestry_source_meta::SourceMeta;
 use tapestry_vault::VaultIndex;
+use tapestry_vault::blocks::BlockKind;
+use tapestry_vault::index::NoteMeta;
 
 use super::cards::{self, LABEL_PT};
 use super::edges::{self, Scene};
@@ -314,6 +316,7 @@ pub fn paint_footer(
     d: &Drawn,
     meta: &SourceMeta,
     look: CardLook,
+    hovered: Option<FooterButton>,
 ) -> Option<SourceFooter> {
     if d.lod != Lod::Full || !look.is_source() {
         return None;
@@ -331,7 +334,7 @@ pub fn paint_footer(
     let q = cards::quantize_pt(LABEL_PT * d.px_per_local)?;
     let pad = (CARD_PAD * ppl) as f32;
     let row_y = (bottom - FOOTER_ROW * ppl / 2.0) as f32;
-    let place = |text: &str, color: egui::Color32, right: Option<f32>| {
+    let place = |text: &str, color: egui::Color32, right: Option<f32>, underline: bool| {
         let galley = painter.layout_no_wrap(text.to_owned(), FontId::proportional(q), color);
         let size = galley.size();
         let x = match right {
@@ -340,24 +343,72 @@ pub fn paint_footer(
         };
         let at = pos2(x, row_y - size.y / 2.0);
         painter.galley(at, galley, color);
-        Rect::from_min_size(at, size)
+        let rect = Rect::from_min_size(at, size);
+        // A hovered button is underlined in its own colour (UI-SPEC).
+        if underline {
+            let y = (rect.max.y - 1.0).round() + 0.5;
+            painter.line_segment([pos2(rect.min.x, y), pos2(rect.max.x, y)], Stroke::new(1.0, color));
+        }
+        rect
     };
-    let label = place(&footer_label(meta, local_offset(meta)), crate::FAINT, None);
+    let label = place(&footer_label(meta, local_offset(meta)), crate::FAINT, None, false);
     let mut buttons = Vec::new();
     if q >= BUTTON_MIN_PT {
         let right = r.max.x - pad;
         let gap = (BUTTON_GAP * ppl) as f32;
+        let lit = |b: FooterButton| hovered == Some(b);
         if look == CardLook::Suggested {
-            let dismiss = place(COPY_DISMISS, crate::MUTED, Some(right));
-            let keep = place(COPY_KEEP, crate::INK, Some(dismiss.min.x - gap));
+            let dismiss = place(COPY_DISMISS, crate::MUTED, Some(right), lit(FooterButton::Dismiss));
+            let keep = place(COPY_KEEP, crate::INK, Some(dismiss.min.x - gap), lit(FooterButton::Keep));
             buttons.push((FooterButton::Keep, keep.expand(BUTTON_HIT_PAD)));
             buttons.push((FooterButton::Dismiss, dismiss.expand(BUTTON_HIT_PAD)));
         } else if openable_url(meta).is_some() {
-            let open = place(COPY_OPEN_LINK, crate::MUTED, Some(right));
+            let open = place(COPY_OPEN_LINK, crate::MUTED, Some(right), lit(FooterButton::OpenLink));
             buttons.push((FooterButton::OpenLink, open.expand(BUTTON_HIT_PAD)));
         }
     }
     Some(SourceFooter { label, buttons })
+}
+
+/// The file line Keep anchors provenance on in the prompting note `note`,
+/// for a card found by `query` (UI-SPEC Keep: which line; research A5):
+/// - the remembered caret line of the note's last save, when `remembered`
+///   holds the note's current hash and that line is in a paragraph or list
+///   item;
+/// - else the first line of the paragraph or list item holding the most
+///   distinct query keywords (ties: the first);
+/// - `None` when no paragraph or list item shares a keyword.
+///
+/// Headings, fences, comments and rules are never chosen.
+pub fn keep_line(note: &NoteMeta, query: &str, remembered: Option<(u64, usize)>) -> Option<usize> {
+    let blocks = tapestry_vault::blocks::segment(&note.text);
+    let prose = |b: &&tapestry_vault::blocks::Block| {
+        matches!(b.kind, BlockKind::Paragraph | BlockKind::ListItem) && !b.lines.is_empty()
+    };
+    if let Some((hash, line)) = remembered
+        && hash == note.hash
+        && blocks.iter().filter(prose).any(|b| b.lines.contains(&line))
+    {
+        return Some(line);
+    }
+    let wanted: BTreeSet<String> = tapestry_research::keywords(query, 16).into_iter().collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = note.text.split('\n').collect();
+    let mut best: Option<(usize, usize)> = None;
+    for block in blocks.iter().filter(prose) {
+        let text = lines
+            .get(block.lines.clone())
+            .map(|ls| ls.join("\n"))
+            .unwrap_or_default();
+        let words: BTreeSet<String> = tapestry_research::keywords(&text, usize::MAX).into_iter().collect();
+        let score = wanted.intersection(&words).count();
+        if score > 0 && best.is_none_or(|(top, _)| score > top) {
+            best = Some((score, block.lines.start));
+        }
+    }
+    best.map(|(_, line)| line)
 }
 
 /// The local time zone's offset at the card's found time (0 without one).
@@ -383,6 +434,36 @@ mod tests {
             prompted_by: "Topic/Graphs.md#^g1".into(),
             suggested: false,
         }
+    }
+
+    #[test]
+    fn keep_line_picks_the_paragraph_with_most_query_words() {
+        let view = research_view();
+        let index = index_of(&view);
+        let graphs = &index.notes["Topic/Graphs.md"];
+        let line_of = |needle: &str| {
+            graphs.text.split('\n').position(|l| l.contains(needle)).expect(needle)
+        };
+        let (g1, spring, heading) = (line_of("^g1"), line_of("A spring embedder"), line_of("# Graphs"));
+        assert_eq!((g1, spring, heading), (8, 10, 6));
+        // spring, embedder, graph, layout: four words in the spring paragraph,
+        // two in the ^g1 one.
+        assert_eq!(keep_line(graphs, "spring embedder graph layout", None), Some(spring));
+        // graph, drawing: both in the ^g1 paragraph, one in the other.
+        assert_eq!(keep_line(graphs, "graph drawing", None), Some(g1));
+        // A tie goes to the first paragraph.
+        assert_eq!(keep_line(graphs, "nodes", None), Some(g1));
+        // No shared word: no anchor. Only the heading says "graphs".
+        assert_eq!(keep_line(graphs, "quantum chromodynamics", None), None);
+        assert_eq!(keep_line(graphs, "graphs", None), None, "a heading is never chosen");
+        assert_eq!(keep_line(graphs, "", None), None);
+        // The remembered caret line wins while the note is unchanged and the
+        // line is prose; a stale hash or a heading falls back to the words.
+        let fresh = Some((graphs.hash, spring));
+        assert_eq!(keep_line(graphs, "graph drawing", fresh), Some(spring));
+        assert_eq!(keep_line(graphs, "graph drawing", Some((graphs.hash ^ 1, spring))), Some(g1));
+        assert_eq!(keep_line(graphs, "graph drawing", Some((graphs.hash, heading))), Some(g1));
+        assert_eq!(keep_line(graphs, "graph drawing", Some((graphs.hash, 9))), Some(g1), "a blank line");
     }
 
     #[test]

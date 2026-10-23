@@ -41,12 +41,12 @@ use edit::{CardEditor, CompleteStage, LinkComplete};
 use frames::Frames;
 use interact::{
     CanvasIntent, CardAt, EditCursor, EdgeAction, EdgeRef, FolderAt, Gesture, Interaction, Op,
-    Place, WriteKind, WriteRequest,
+    Place, SourceAction, WriteKind, WriteRequest,
 };
 use notice::{Notice, NoticeAction};
 use pick::{CardPart, Drawn, Hit, Item};
-use sources::{SourceCache, SourceFooter};
-use tapestry_vault::{Outcome, VaultCmd};
+use sources::{CardLook, SourceCache, SourceFooter};
+use tapestry_vault::{KeptAnchor, Outcome, VaultCmd};
 use undo::{UndoEntry, UndoStack};
 
 /// Connection elements only (UI-SPEC accent).
@@ -121,9 +121,19 @@ fn edit_failure_copy(op: Op, kind: WriteFailureKind) -> &'static str {
     match (op, kind) {
         (Op::CreateNote, _) => notice::COPY_CREATE_FAILED,
         (_, WriteFailureKind::Conflict) => notice::COPY_CONFLICT,
+        // Keep and Dismiss use the Phase 3 write-failed copy for anything
+        // else, a refused anchor included (UI-SPEC Copywriting).
+        (Op::KeepSource | Op::DismissSource, _) => notice::COPY_WRITE_FAILED,
         (_, WriteFailureKind::LinkRefused) => notice::COPY_LINK_REFUSED,
         _ => notice::COPY_WRITE_FAILED,
     }
+}
+
+/// A Keep or Dismiss on its way: the look it gives the card until a
+/// snapshot shows the change or the write fails (UI-SPEC loading).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceOverlay {
+    Kept,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -203,6 +213,8 @@ pub struct Space {
     /// This frame's painted source-card footers by rel: the provenance
     /// tooltip and footer clicks.
     footers: HashMap<String, SourceFooter>,
+    /// Keeps and dismisses on their way, by card rel.
+    source_overlay: HashMap<String, SourceOverlay>,
 }
 
 impl Default for Space {
@@ -241,6 +253,7 @@ impl Default for Space {
             found: None,
             sources: SourceCache::default(),
             footers: HashMap::new(),
+            source_overlay: HashMap::new(),
         }
     }
 }
@@ -321,6 +334,7 @@ impl Space {
             self.bodies.clear();
             self.rows.clear();
             self.footers.clear();
+            self.source_overlay.clear();
             self.edges.clear();
             self.menu_edge = None;
             self.menu_open = false;
@@ -335,6 +349,11 @@ impl Space {
         if !same {
             let index = &snapshot.index;
             self.sources.refresh(index);
+            // A pending look clears once the snapshot shows the change.
+            let sources = &self.sources;
+            self.source_overlay.retain(|rel, overlay| match overlay {
+                SourceOverlay::Kept => sources.look(rel) == CardLook::Suggested,
+            });
             // Computed rects keep their first placement; an entry goes once
             // its note is positioned or gone.
             self.memo
@@ -600,7 +619,17 @@ impl Space {
     }
 
     fn pick(&self, pos: egui::Pos2) -> Hit {
-        pick::pick(&self.items, &self.rows, &self.edges, &self.frames, &self.camera, self.canvas, pos)
+        pick::footer_hit(&self.items, &self.footers, pos).unwrap_or_else(|| {
+            pick::pick(&self.items, &self.rows, &self.edges, &self.frames, &self.camera, self.canvas, pos)
+        })
+    }
+
+    /// How `rel` is drawn: a Keep on its way shows the kept look at once.
+    fn look_of(&self, rel: &str) -> CardLook {
+        match (self.source_overlay.get(rel), self.sources.look(rel)) {
+            (Some(SourceOverlay::Kept), CardLook::Suggested) => CardLook::Kept,
+            (_, look) => look,
+        }
     }
 
     /// Feeds one pointer gesture to the state machine, picking against the
@@ -633,6 +662,7 @@ impl Space {
             items: &self.items,
             rows: &self.rows,
             edges: &self.edges,
+            footers: &self.footers,
         };
         let intents = match gesture {
             Gesture::Press { pos, button, .. } => {
@@ -731,7 +761,58 @@ impl Space {
             CanvasIntent::Edit { rel, cursor } => self.request_edit(index, &rel, cursor),
             CanvasIntent::ExitEdit => self.exit_edit(),
             CanvasIntent::FlyFit { folder } => self.fly_fit(&folder),
+            CanvasIntent::SourceAction { rel, action } => self.act_on_source(index, &rel, action),
         }
+    }
+
+    /// Keep, Dismiss or Open link on the source card `rel`: the one entry
+    /// point of the footer, the card menu and the palette.
+    pub fn source_action(&mut self, view: &VaultView, rel: &str, action: SourceAction) {
+        let Some(index) = self.sync(view) else {
+            return;
+        };
+        self.act_on_source(&index, rel, action);
+    }
+
+    fn act_on_source(&mut self, index: &VaultIndex, rel: &str, action: SourceAction) {
+        match action {
+            SourceAction::Keep => self.keep_source(index, rel),
+            SourceAction::Dismiss | SourceAction::OpenLink => {}
+        }
+    }
+
+    /// Keep (CR-1): one CardKept for a suggested card, anchoring its
+    /// provenance on the prompting line (`sources::keep_line`); the card
+    /// looks kept at once.
+    fn keep_source(&mut self, index: &VaultIndex, rel: &str) {
+        if self.look_of(rel) != CardLook::Suggested {
+            return;
+        }
+        let (Some(note), Some(meta)) = (index.notes.get(rel), self.sources.get(rel)) else {
+            return;
+        };
+        let (path, _) = tapestry_source_meta::prompted_target(&meta.prompted_by);
+        let anchor = index
+            .notes
+            .get(path)
+            .filter(|p| !p.rel.eq_ignore_ascii_case(rel))
+            .and_then(|p| {
+                let line = sources::keep_line(p, &meta.query, None)?;
+                Some(KeptAnchor {
+                    prompting_rel: p.rel.clone(),
+                    line,
+                    base_hash: Some(p.hash),
+                })
+            });
+        self.outbox.push(Sent::new(WriteRequest {
+            kind: WriteKind::Edit(Op::KeepSource),
+            cmds: vec![VaultCmd::CardKept {
+                rel: rel.to_owned(),
+                base_hash: Some(note.hash),
+                anchor,
+            }],
+        }));
+        self.source_overlay.insert(rel.to_owned(), SourceOverlay::Kept);
     }
 
     /// Flies to `folder` fitted to FOLDER_FIT of the canvas (the root fits
@@ -901,6 +982,7 @@ impl Space {
             items: &self.items,
             rows: &self.rows,
             edges: &self.edges,
+            footers: &self.footers,
         };
         self.interaction.refresh(&place);
     }
@@ -982,6 +1064,10 @@ impl Space {
                         if *op == Op::RemoveConnection {
                             let removed = Notice::info(notice::COPY_REMOVED, now);
                             self.notice = Some(removed.with_action(NoticeAction::Undo));
+                        }
+                        if *op == Op::KeepSource {
+                            let kept = Notice::info(notice::COPY_SOURCE_KEPT, now);
+                            self.notice = Some(kept.with_action(NoticeAction::Undo));
                         }
                     }
                     Some(kind) => {
@@ -1111,6 +1197,10 @@ impl Space {
                 VaultCmd::SetFolderWorld { folder, .. } => {
                     self.interaction.folder_overlay.remove(folder);
                 }
+                // A Keep or Dismiss that failed: the card looks as it was.
+                VaultCmd::CardKept { rel, .. } | VaultCmd::CardDismissed { rel, .. } => {
+                    self.source_overlay.remove(rel);
+                }
                 _ => {}
             }
         }
@@ -1119,6 +1209,7 @@ impl Space {
     fn clear_overlays(&mut self, entry: &UndoEntry) {
         for file in &entry.files {
             self.interaction.overlay.remove(&file.rel);
+            self.source_overlay.remove(&file.rel);
             if frames::is_folder_note(&file.rel)
                 && let Some((folder, _)) = file.rel.rsplit_once('/')
             {
@@ -1400,6 +1491,10 @@ impl Space {
                     ..
                 }) => Some(egui::CursorIcon::ResizeNwSe),
                 Some(Hit::Card {
+                    part: CardPart::Footer { .. },
+                    ..
+                }) => Some(egui::CursorIcon::PointingHand),
+                Some(Hit::Card {
                     part: CardPart::Port { .. },
                     ..
                 }) => Some(egui::CursorIcon::Crosshair),
@@ -1458,7 +1553,7 @@ impl Space {
                     cards::CardState::Idle
                 };
                 let edited = editing.as_deref() == Some(rel.as_str());
-                let look = self.sources.look(rel);
+                let look = self.look_of(rel);
                 if let Some(body) = cards::paint_card(&painter, d, note, index, state, edited, look) {
                     if let Some(area) = cards::body_area_with(d, look.footer_local()) {
                         let area = area.intersect(canvas);
@@ -1467,8 +1562,15 @@ impl Space {
                     }
                     self.bodies.insert(rel.clone(), body);
                 }
+                let lit = match &hover {
+                    Some(Hit::Card {
+                        rel: r,
+                        part: CardPart::Footer { button },
+                    }) if r == rel && !self.interaction.is_armed() => Some(*button),
+                    _ => None,
+                };
                 if let Some(meta) = self.sources.get(rel)
-                    && let Some(footer) = sources::paint_footer(&painter, d, meta, look)
+                    && let Some(footer) = sources::paint_footer(&painter, d, meta, look, lit)
                 {
                     self.footers.insert(rel.clone(), footer);
                 }
@@ -1641,6 +1743,7 @@ impl Space {
             return;
         };
         let (Some(area), Some(q)) = (
+            // Kept or suggested, a source card's body ends at the footer.
             cards::body_area_with(d, self.sources.look(&editor.rel).footer_local()),
             cards::quantize_pt(cards::BODY_PT * d.px_per_local),
         ) else {
@@ -1843,7 +1946,13 @@ impl Space {
         let built = edges::build_edges(&scene, &measure);
         // Provenance edges share the slot under the cards but never join
         // `self.edges`, so pick, hover and menus only know connections.
-        let provenance = sources::build_provenance(&scene, &self.sources, &index);
+        let mut provenance = sources::build_provenance(&scene, &self.sources, &index);
+        // A Keep on its way draws its edge solid already.
+        for g in &mut provenance {
+            if self.source_overlay.get(&g.card) == Some(&SourceOverlay::Kept) {
+                g.dashed = false;
+            }
+        }
         let pending: Vec<[egui::Pos2; 4]> = self
             .pending_connects()
             .into_iter()
@@ -2062,6 +2171,7 @@ struct SpacePlace<'a> {
     items: &'a [Drawn],
     rows: &'a HashMap<String, cards::CardRows>,
     edges: &'a [EdgeGeom],
+    footers: &'a HashMap<String, SourceFooter>,
 }
 
 impl Place for SpacePlace<'_> {
@@ -2088,7 +2198,9 @@ impl Place for SpacePlace<'_> {
     }
 
     fn hit(&self, pos: egui::Pos2) -> Hit {
-        pick::pick(self.items, self.rows, self.edges, self.frames, self.camera, self.canvas, pos)
+        pick::footer_hit(self.items, self.footers, pos).unwrap_or_else(|| {
+            pick::pick(self.items, self.rows, self.edges, self.frames, self.camera, self.canvas, pos)
+        })
     }
 
     fn index(&self) -> &VaultIndex {
@@ -5332,6 +5444,143 @@ mod tests {
         assert_near(g.points[0], d.rect.center(), 0.01);
         assert_eq!(g.dot, None);
         assert!(link_dots(&shapes).is_empty());
+    }
+
+    // ---- 04-05: Keep, Dismiss and Open link ----
+
+    /// A host on a fresh copy of the research fixture, once ready.
+    fn research_host(label: &str) -> (PathBuf, VaultHost, VaultView) {
+        let root = test_support::temp_research_vault(label);
+        let host = VaultHost::start_at(root.clone(), egui::Context::default());
+        let view = wait_snapshot(&host, |v| {
+            v.status == VaultStatus::Ready && v.snapshot.is_some()
+        });
+        (root, host, view)
+    }
+
+    /// One headless frame, so the footers of this camera are recorded.
+    fn frame(space: &mut Space, view: &VaultView) -> Vec<egui::epaint::Shape> {
+        paint(space, view, canvas(), space.now)
+    }
+
+    /// The centre of `rel`'s footer button `button`, as last painted.
+    fn button_at(space: &Space, rel: &str, button: sources::FooterButton) -> egui::Pos2 {
+        let footer = space.footers.get(rel).unwrap_or_else(|| panic!("{rel} has no footer"));
+        footer
+            .buttons
+            .iter()
+            .find(|(b, _)| *b == button)
+            .unwrap_or_else(|| panic!("{rel} has no {button:?}"))
+            .1
+            .center()
+    }
+
+    /// A primary press and release at `pos`.
+    fn click(space: &mut Space, view: &VaultView, pos: egui::Pos2) {
+        let press = Gesture::Press { pos, button: PointerButton::Primary, time: 0.0 };
+        space.apply_gesture(view, press, space.now);
+        space.apply_gesture(view, Gesture::Release { pos, time: 0.0 }, space.now);
+    }
+
+    fn is_dashed(space: &Space, shapes: &[egui::epaint::Shape], rel: &str) -> bool {
+        let card = space.card_screen_rect(rel).unwrap();
+        let ppl = space.ppl("Topic") as f32;
+        outline_dashes(shapes, card, ppl, egui::Stroke::new(1.2, crate::MUTED)) > 0
+            && !has_solid_stroke(shapes, card)
+    }
+
+    #[test]
+    fn keep_from_the_footer_end_to_end() {
+        let (root, host, view) = research_host("keep-footer");
+        let (card_path, own_path) = (root.join(SPRING), root.join(OWN));
+        let (card0, own0) = (read(&card_path), read(&own_path));
+        let mut space = sources_at(&view, 1.0);
+        space.selection = Some(Selection::Card(OWN.into()));
+        frame(&mut space, &view);
+        let keep = button_at(&space, SPRING, sources::FooterButton::Keep);
+        assert_eq!(
+            space.pick(keep),
+            Hit::Card { rel: SPRING.into(), part: CardPart::Footer { button: sources::FooterButton::Keep } }
+        );
+        click(&mut space, &view, keep);
+        assert_eq!(space.selection(), Some(&Selection::Card(OWN.into())), "a footer click selects nothing");
+        assert_eq!(space.outbox.len(), 1);
+        let index = index_of(&view);
+        let spring_line = index.notes[OWN].text.split('\n').position(|l| l.starts_with("A spring")).unwrap();
+        assert_eq!(
+            space.outbox[0].request,
+            WriteRequest {
+                kind: WriteKind::Edit(Op::KeepSource),
+                cmds: vec![VaultCmd::CardKept {
+                    rel: SPRING.into(),
+                    base_hash: Some(index.notes[SPRING].hash),
+                    anchor: Some(KeptAnchor {
+                        prompting_rel: OWN.into(),
+                        line: spring_line,
+                        base_hash: Some(index.notes[OWN].hash),
+                    }),
+                }],
+            }
+        );
+        // Before the report: the kept look, as a pending overlay.
+        let shapes = frame(&mut space, &view);
+        assert!(has_solid_stroke(&shapes, space.card_screen_rect(SPRING).unwrap()), "kept at once");
+        assert!(!is_dashed(&space, &shapes, SPRING));
+
+        let report = pump_ok(&mut space, &host);
+        let id = report.outcomes[0].id.clone().expect("a new ^id");
+        assert_ne!(id, "g1");
+        let card1 = card0
+            .replace("suggested: true", "suggested: false")
+            .replace("prompted-by: \"Topic/Graphs.md\"", &format!("prompted-by: \"Topic/Graphs.md#^{id}\""));
+        assert_ne!(card1, card0);
+        assert_eq!(read(&card_path), card1, "only suggested and prompted-by changed");
+        let own1 = own0.replace("between nodes.\n", &format!("between nodes. ^{id}\n"));
+        assert_eq!(read(&own_path), own1, "the ^id ends the spring-embedder paragraph");
+        let notice = space.notice.clone().unwrap();
+        assert_eq!(notice.text, notice::COPY_SOURCE_KEPT);
+        assert_eq!(notice.action, Some(NoticeAction::Undo));
+        assert_eq!(space.selection(), Some(&Selection::Card(OWN.into())));
+        let view = wait_snapshot(&host, |v| {
+            v.snapshot.as_ref().is_some_and(|s| *s.index.notes[SPRING].text == *card1)
+        });
+        space.prepare(&view, canvas(), 0.0);
+        assert!(space.source_overlay.is_empty(), "the snapshot shows the keep");
+        assert_eq!(space.look_of(SPRING), CardLook::Kept);
+
+        space.undo();
+        pump_ok(&mut space, &host);
+        assert_eq!((read(&card_path), read(&own_path)), (card0.clone(), own0.clone()), "byte for byte");
+        assert_eq!(space.notice_text(), Some("Undid keep source."));
+        space.redo();
+        pump_ok(&mut space, &host);
+        assert_eq!((read(&card_path), read(&own_path)), (card1, own1));
+        assert_eq!(space.notice_text(), Some("Redid keep source."));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keep_failure_reverts_the_look() {
+        let view = test_support::research_view();
+        for (kind, copy) in [
+            (WriteFailureKind::Failed, notice::COPY_WRITE_FAILED),
+            (WriteFailureKind::Conflict, notice::COPY_CONFLICT),
+            (WriteFailureKind::LinkRefused, notice::COPY_WRITE_FAILED),
+        ] {
+            let mut space = sources_at(&view, 1.0);
+            frame(&mut space, &view);
+            let keep = button_at(&space, SPRING, sources::FooterButton::Keep);
+            click(&mut space, &view, keep);
+            let shapes = frame(&mut space, &view);
+            assert!(!is_dashed(&space, &shapes, SPRING), "the kept look while it runs");
+            let tickets = send_fake(&mut space);
+            space.on_report(&failed(tickets[0], kind));
+            let shapes = frame(&mut space, &view);
+            assert!(is_dashed(&space, &shapes, SPRING), "{kind:?}: the dashed look is back");
+            assert_eq!(space.notice_text(), Some(copy), "{kind:?}");
+            assert_eq!(space.undo.undo_len(), 0, "{kind:?}");
+            assert!(space.source_overlay.is_empty());
+        }
     }
 
     #[test]

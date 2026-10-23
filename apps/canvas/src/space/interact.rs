@@ -18,6 +18,7 @@ use super::Selection;
 use super::cards::is_link_block;
 use super::describe::{DescribeMode, DescribeOutcome, DescriptionField};
 use super::pick::{CardPart, Hit};
+use super::sources::FooterButton;
 
 /// The resize clamp, in local units (UI-SPEC: padding, title, rule, one line).
 pub const MIN_CARD_W: f64 = 120.0;
@@ -38,6 +39,10 @@ pub enum Op {
     EditDescription,
     RemoveConnection,
     MoveFolder,
+    /// A suggested source card made the user's own (CR-1).
+    KeepSource,
+    /// A suggested source card sent to the trash for good (CR-2).
+    DismissSource,
 }
 
 impl Op {
@@ -50,6 +55,8 @@ impl Op {
             Op::EditDescription => "edit description",
             Op::RemoveConnection => "remove connection",
             Op::MoveFolder => "move folder",
+            Op::KeepSource => "keep source",
+            Op::DismissSource => "dismiss source",
         }
     }
 }
@@ -84,6 +91,28 @@ pub enum CanvasIntent {
     ExitEdit,
     /// Fly to `folder`, fitted to FOLDER_FIT of the canvas.
     FlyFit { folder: String },
+    /// Keep, Dismiss or Open link on the source card `rel` (a footer
+    /// click; the card menu and the palette call the same entry point).
+    SourceAction { rel: String, action: SourceAction },
+}
+
+/// What can be done to a source card (UI-SPEC Keep, Dismiss and Open link).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceAction {
+    Keep,
+    Dismiss,
+    OpenLink,
+}
+
+impl SourceAction {
+    /// The action of a footer button.
+    pub fn of(button: FooterButton) -> Self {
+        match button {
+            FooterButton::Keep => SourceAction::Keep,
+            FooterButton::Dismiss => SourceAction::Dismiss,
+            FooterButton::OpenLink => SourceAction::OpenLink,
+        }
+    }
 }
 
 /// Where the cursor starts when a card opens for editing.
@@ -297,7 +326,10 @@ fn link_target(hit: &Hit, source: &str, index: &VaultIndex) -> Option<LinkTarget
         CardPart::Body { line: Some(line) } | CardPart::Port { line } => {
             anchorable_line(&note.text, *line)
         }
-        CardPart::Title | CardPart::Body { line: None } | CardPart::Resize => None,
+        CardPart::Title
+        | CardPart::Body { line: None }
+        | CardPart::Resize
+        | CardPart::Footer { .. } => None,
     };
     Some(LinkTarget {
         rel: rel.clone(),
@@ -340,6 +372,15 @@ enum Drag {
         grab: DVec2,
         start: (f64, f64),
         level_scale: f64,
+    },
+    /// Pressed on a source card's footer button: it acts on a release
+    /// within DRAG_START_PX, and never moves, pans or selects.
+    Footer {
+        rel: String,
+        button: FooterButton,
+        start: Pos2,
+        /// The pointer went DRAG_START_PX or more from `start`.
+        strayed: bool,
     },
     /// From the port of line `line` of `source_rel` (pressed at `from`).
     Link {
@@ -392,6 +433,18 @@ impl Interaction {
                 from: pos,
                 over: None,
             },
+            (
+                PointerButton::Primary,
+                Hit::Card {
+                    rel,
+                    part: CardPart::Footer { button },
+                },
+            ) => Drag::Footer {
+                rel: rel.clone(),
+                button: *button,
+                start: pos,
+                strayed: false,
+            },
             (PointerButton::Primary | PointerButton::Middle, _) => Drag::Pending {
                 hit,
                 start: pos,
@@ -407,6 +460,11 @@ impl Interaction {
             return Vec::new();
         }
         self.pointer = Some(pos);
+        if let Drag::Footer { start, strayed, .. } = &mut self.drag
+            && (pos - *start).length() >= DRAG_START_PX
+        {
+            *strayed = true;
+        }
         if let Drag::Pending { hit, start, button } = &self.drag {
             if (pos - *start).length() < DRAG_START_PX {
                 return Vec::new();
@@ -522,7 +580,7 @@ impl Interaction {
                 *over = link_target(&place.hit(pos), source_rel, place.index());
                 Vec::new()
             }
-            Drag::None | Drag::Pending { .. } => Vec::new(),
+            Drag::None | Drag::Pending { .. } | Drag::Footer { .. } => Vec::new(),
         }
     }
 
@@ -533,6 +591,20 @@ impl Interaction {
         out.retain(|i| matches!(i, CanvasIntent::PanBy(_)));
         match std::mem::take(&mut self.drag) {
             Drag::None | Drag::Pan { .. } => {}
+            // A click on a footer button acts; a press that strayed does nothing.
+            Drag::Footer {
+                rel,
+                button,
+                start,
+                strayed,
+            } => {
+                if !strayed && (pos - start).length() < DRAG_START_PX {
+                    out.push(CanvasIntent::SourceAction {
+                        rel,
+                        action: SourceAction::of(button),
+                    });
+                }
+            }
             Drag::Pending { hit, button, .. } => {
                 if button == PointerButton::Primary {
                     match hit {
@@ -801,7 +873,7 @@ impl Interaction {
                 true
             }
             Drag::Link { .. } => true,
-            Drag::None | Drag::Pending { .. } | Drag::Pan { .. } => false,
+            Drag::None | Drag::Pending { .. } | Drag::Pan { .. } | Drag::Footer { .. } => false,
         }
     }
 
@@ -1595,6 +1667,47 @@ mod tests {
     }
 
     #[test]
+    fn footer_press_never_moves_or_selects() {
+        let place = flat();
+        let footer = || Hit::Card {
+            rel: "A/Beta.md".into(),
+            part: CardPart::Footer {
+                button: FooterButton::Keep,
+            },
+        };
+        let p0 = center(place.card("A/Beta.md").unwrap().rect);
+        // A click within 6 px acts once on release.
+        let mut it = Interaction::default();
+        it.on_press(footer(), p0, PointerButton::Primary);
+        assert!(it.is_armed());
+        assert!(it.on_move(p0 + egui::vec2(4.0, 0.0), &place).is_empty());
+        assert!(it.overlay.is_empty() && it.dragged().is_none() && !it.is_panning());
+        let out = it.on_release(p0 + egui::vec2(4.0, 0.0), &place);
+        assert_eq!(
+            out,
+            vec![CanvasIntent::SourceAction {
+                rel: "A/Beta.md".into(),
+                action: SourceAction::Keep
+            }]
+        );
+        assert!(it.overlay.is_empty() && !it.is_armed());
+        // A drag past 6 px does nothing at all, even back over the button.
+        let mut it = Interaction::default();
+        it.on_press(footer(), p0, PointerButton::Primary);
+        let moved = it.on_move(p0 + egui::vec2(10.0, 0.0), &place);
+        assert!(moved.is_empty(), "{moved:?}");
+        assert!(it.overlay.is_empty() && it.dragged().is_none() && !it.is_panning());
+        assert!(it.on_release(p0 + egui::vec2(10.0, 0.0), &place).is_empty());
+        let mut it = Interaction::default();
+        it.on_press(footer(), p0, PointerButton::Primary);
+        it.on_move(p0 + egui::vec2(10.0, 0.0), &place);
+        assert!(it.on_release(p0, &place).is_empty(), "strayed, then back");
+        // Each footer button names its action.
+        assert_eq!(SourceAction::of(FooterButton::Dismiss), SourceAction::Dismiss);
+        assert_eq!(SourceAction::of(FooterButton::OpenLink), SourceAction::OpenLink);
+    }
+
+    #[test]
     fn op_labels_match_the_undo_copy() {
         let all = [
             (Op::CreateNote, "create note"),
@@ -1604,6 +1717,8 @@ mod tests {
             (Op::EditDescription, "edit description"),
             (Op::RemoveConnection, "remove connection"),
             (Op::MoveFolder, "move folder"),
+            (Op::KeepSource, "keep source"),
+            (Op::DismissSource, "dismiss source"),
         ];
         for (op, label) in all {
             assert_eq!(op.label(), label);

@@ -17,6 +17,7 @@ use super::camera::Camera;
 use super::cards::CardRows;
 use super::edges::{self, EDGE_PICK_PX, EdgeGeom};
 use super::frames::{self, Frames, HEADER_BAND};
+use super::sources::{FooterButton, SourceFooter};
 
 /// Card screen height below which a card is a filled block.
 pub const LOD_BLOCK_PX: f32 = 8.0;
@@ -59,6 +60,10 @@ pub enum CardPart {
     /// Within PORT_HIT_PX of a linkable line's port on the right edge.
     Port {
         line: usize,
+    },
+    /// A source card's footer button, as last frame painted it.
+    Footer {
+        button: FooterButton,
     },
 }
 
@@ -224,6 +229,22 @@ pub fn visible(
     let mut out = Vec::new();
     walk.folder("", &mut out);
     out
+}
+
+/// A source card's footer button under `pos`, from last frame's footers,
+/// when that card is the top item there (a card or frame drawn over it
+/// hides its buttons). Only cards painted at Full LOD record buttons.
+pub fn footer_hit(items: &[Drawn], footers: &HashMap<String, SourceFooter>, pos: Pos2) -> Option<Hit> {
+    let top = items.iter().rev().find(|d| d.rect.contains(pos))?;
+    let Item::Card { rel } = &top.item else {
+        return None;
+    };
+    let footer = footers.get(rel)?;
+    let (button, _) = footer.buttons.iter().find(|(_, r)| r.contains(pos))?;
+    Some(Hit::Card {
+        rel: rel.clone(),
+        part: CardPart::Footer { button: *button },
+    })
 }
 
 /// What is under `pos`, in reverse draw order: edge labels, then the
