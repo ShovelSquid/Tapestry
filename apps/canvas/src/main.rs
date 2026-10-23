@@ -1738,7 +1738,11 @@ impl eframe::App for App {
             ui.input_mut(|i| i.events.extend(events));
         }
         let editor_tabs: Vec<_> = self.ide.buffers.keys().cloned().collect();
-        let entries = shell::palette_entries(&self.vault_host.view(), &editor_tabs);
+        let mut entries = shell::palette_entries(&self.vault_host.view(), &editor_tabs);
+        // Research commands follow the worker's state and the selected source card.
+        let paused = self.research.status() == Some(&tapestry_research::ResearchStatus::Paused);
+        let selected = self.space.selected_source().map(|(_, look, openable)| (look, openable));
+        entries.extend(shell::research_palette_entries(self.research.running(), paused, selected));
         if let Some(action) = shell::palette(ui.ctx(), &mut self.palette, &entries) {
             self.palette_action(action);
         }
@@ -1811,6 +1815,20 @@ impl App {
             }
             shell::PaletteAction::OpenExplorer => self.explorer.reopen(),
             shell::PaletteAction::NewNote => self.space.new_note(&self.vault_host.view()),
+            shell::PaletteAction::ToggleResearch { pause } => self.research.pause(pause),
+            shell::PaletteAction::ResearchSettings => self.space.open_research_popover(),
+            shell::PaletteAction::KeepSource
+            | shell::PaletteAction::DismissSource
+            | shell::PaletteAction::OpenSourceLink => {
+                let source = match action {
+                    shell::PaletteAction::KeepSource => space::interact::SourceAction::Keep,
+                    shell::PaletteAction::DismissSource => space::interact::SourceAction::Dismiss,
+                    _ => space::interact::SourceAction::OpenLink,
+                };
+                if let Some((rel, _, _)) = self.space.selected_source() {
+                    self.space.source_action(&self.vault_host.view(), &rel, source);
+                }
+            }
             shell::PaletteAction::OpenSimulation
             | shell::PaletteAction::OpenRules
             | shell::PaletteAction::OpenFiles

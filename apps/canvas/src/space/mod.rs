@@ -6736,4 +6736,261 @@ mod tests {
         drop(again);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// The research fixture at zoom 1 with the chip idle and its popover open.
+    fn popover_on(view: &VaultView, ui: ResearchUi) -> (Space, Headless, Vec<egui::epaint::Shape>) {
+        let mut space = sources_at(view, 1.0);
+        space.set_research(ui);
+        space.open_research_popover();
+        let mut h = Headless::new();
+        h.frame(&mut space, view, canvas(), 0.0, Vec::new());
+        let shapes = h.frame(&mut space, view, canvas(), 0.02, Vec::new());
+        assert!(space.popover_open);
+        (space, h, shapes)
+    }
+
+    fn text_event(text: &str) -> egui::Event {
+        egui::Event::Text(text.to_owned())
+    }
+
+    #[test]
+    fn popover_rows_sit_below_the_chip_and_wrap_inside() {
+        let view = test_support::research_view();
+        let (space, _h, shapes) = popover_on(&view, idle_ui());
+        let chip = space.chip_at.unwrap();
+        let pop = space.popover_rect.unwrap();
+        assert!((pop.width() - chip::POPOVER_W).abs() < 0.5, "{pop:?}");
+        assert!((pop.right() - chip.right()).abs() < 0.5, "right-aligned with the chip");
+        assert!((pop.top() - (chip.bottom() + 8.0)).abs() < 0.5, "8 below the chip");
+        let texts: Vec<String> = text_shapes(&shapes)
+            .into_iter()
+            .filter(|(_, r)| pop.contains_rect(*r))
+            .map(|(t, _)| t.galley.text().to_owned())
+            .collect();
+        for want in [
+            chip::status_sentence(&tapestry_research::ResearchStatus::Idle),
+            chip::usage_line(0, 30),
+            chip::COPY_PAUSE.to_owned(),
+            chip::COPY_CAP_LABEL.to_owned(),
+            "30".to_owned(),
+            "2 suggested sources waiting".to_owned(),
+            chip::COPY_SHOW.to_owned(),
+            chip::disclosure(false),
+        ] {
+            assert!(texts.contains(&want), "{want:?} missing from {texts:?}");
+        }
+        // Long sentences wrap within the 248 px inner width, never scroll.
+        for (t, r) in text_shapes(&shapes) {
+            if pop.contains_rect(r) {
+                assert!(r.width() <= 248.5, "{:?} is {} wide", t.galley.text(), r.width());
+            }
+        }
+        let (_, sentence) = text_shapes(&shapes)
+            .into_iter()
+            .find(|(t, _)| t.galley.text().starts_with("Research is on."))
+            .unwrap();
+        assert!(sentence.height() > 30.0, "the idle sentence wraps");
+        // The hairline between the rows and the disclosure.
+        assert!(
+            shapes.iter().any(|s| matches!(s, egui::epaint::Shape::LineSegment { stroke, .. }
+                if *stroke == egui::Stroke::new(1.0, crate::RULE_LINE).into())),
+            "the RULE_LINE hairline"
+        );
+        // With a Tavily key the disclosure says so.
+        let (_, _, shapes) = popover_on(&view, ResearchUi { tavily: true, ..idle_ui() });
+        assert!(text_shapes(&shapes).iter().any(|(t, _)| t.galley.text() == chip::disclosure(true)));
+        // With no suggested card the waiting row is gone.
+        let kept_only = test_support::research_view_with(&[]);
+        let index = index_of(&kept_only);
+        let mut space = sources_at(&kept_only, 1.0);
+        space.source_overlay.insert(SPRING.into(), SourceOverlay::Dismissed);
+        space.source_overlay.insert(DRAWING.into(), SourceOverlay::Dismissed);
+        assert!(index.notes.contains_key(SPRING));
+        space.set_research(idle_ui());
+        space.open_research_popover();
+        let mut h = Headless::new();
+        h.frame(&mut space, &kept_only, canvas(), 0.0, Vec::new());
+        let shapes = h.frame(&mut space, &kept_only, canvas(), 0.02, Vec::new());
+        assert!(!text_shapes(&shapes).iter().any(|(t, _)| t.galley.text().contains("waiting")));
+        assert!(!text_shapes(&shapes).iter().any(|(t, _)| t.galley.text() == chip::COPY_SHOW));
+    }
+
+    #[test]
+    fn cap_field_sends_once_on_release() {
+        let view = test_support::research_view();
+        let (mut space, mut h, _) = popover_on(&view, idle_ui());
+        let field = space.cap_field.unwrap();
+        let mut t = 0.04;
+        let mut shown = Vec::new();
+        let mut step = |space: &mut Space, h: &mut Headless, events: Vec<egui::Event>| {
+            shown = h.frame(space, &view, canvas(), t, events);
+            t += 0.02;
+            (space.take_research_intents(), shown.clone())
+        };
+        let mut step = |space: &mut Space, h: &mut Headless, events: Vec<egui::Event>| step(space, h, events).0;
+
+        // A drag: nothing while it moves, one SetCap on release.
+        let from = field.center();
+        assert!(step(&mut space, &mut h, click_at(from, true)).is_empty());
+        for i in 1..=8 {
+            let at = from + egui::vec2(10.0 * i as f32, 0.0);
+            assert!(step(&mut space, &mut h, pointer(at, None)).is_empty(), "a SetCap while dragging");
+        }
+        let sent = step(&mut space, &mut h, click_at(from + egui::vec2(80.0, 0.0), false));
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let ResearchIntent::SetCap(n) = sent[0] else { panic!("{sent:?}") };
+        assert!((1..=100).contains(&n) && n != 30, "{n}");
+        assert!(space.popover_open, "dragging the field keeps the popover");
+        // The new value shows at once, before the worker answers.
+        assert!(step(&mut space, &mut h, Vec::new()).is_empty());
+        assert_eq!(space.cap_sent, Some(n));
+        assert_eq!(space.research_ui.cap, 30, "no worker answered");
+
+        // Typed values are clamped and sent once, on Enter.
+        let field = space.cap_field.unwrap();
+        for (typed, want) in [("0", 1), ("250", 100)] {
+            assert!(step(&mut space, &mut h, click_at(field.center(), true)).is_empty());
+            assert!(step(&mut space, &mut h, click_at(field.center(), false)).is_empty());
+            assert!(step(&mut space, &mut h, Vec::new()).is_empty());
+            assert!(step(&mut space, &mut h, vec![text_event(typed)]).is_empty(), "nothing while typing");
+            let mut sent = step(&mut space, &mut h, vec![key(egui::Key::Enter)]);
+            sent.extend(step(&mut space, &mut h, Vec::new()));
+            assert_eq!(sent, vec![ResearchIntent::SetCap(want)], "typed {typed}");
+        }
+        // Frames with no change send nothing.
+        for _ in 0..10 {
+            assert!(step(&mut space, &mut h, Vec::new()).is_empty());
+        }
+    }
+
+    #[test]
+    fn lowering_the_cap_shows_out_of_searches_in_the_chip() {
+        use crate::research_host::test_support::{RouteHttp, fake_host, keyless};
+        use tapestry_research::{FakeClock, ResearchStatus};
+
+        let (root, _host, view) = research_host("chip-cap");
+        let clock = Arc::new(FakeClock::new(RESEARCH_T0, 0));
+        let mut research = fake_host(clock.clone(), RouteHttp::good(), keyless);
+        poll_until(&mut research, &view, |r| r.status().is_some());
+        research.edited(OWN.into(), format!("{}{GRAPHS}", index_of(&view).notes[OWN].text));
+        clock.advance(3000);
+        poll_until(&mut research, &view, |r| {
+            r.counters() == (1, 30) && r.status() == Some(&ResearchStatus::Idle)
+        });
+        let mut space = sources_at(&view, 1.0);
+        let mut h = Headless::new();
+        research_frame(&mut h, &mut space, &view, &mut research, 0.0, Vec::new());
+        let shapes = research_frame(&mut h, &mut space, &view, &mut research, 0.01, Vec::new());
+        assert!(chip_texts(&shapes).contains(&("1/30".into(), crate::FAINT)), "{:?}", chip_texts(&shapes));
+
+        forward(&research, vec![ResearchIntent::SetCap(1)]);
+        poll_until(&mut research, &view, |r| r.status() == Some(&ResearchStatus::OutOfSearches));
+        let shapes = research_frame(&mut h, &mut space, &view, &mut research, 0.02, Vec::new());
+        let texts = chip_texts(&shapes);
+        assert!(texts.contains(&("Out of searches".into(), crate::INK)), "{texts:?}");
+        assert!(texts.contains(&("1/1".into(), crate::FAINT)), "{texts:?}");
+        assert_eq!(space.notice, None, "never a notice");
+        let state = tapestry_research::state::State::load(&root);
+        assert_eq!((state.today, state.cap), (1, 1), "the cap and count are saved");
+        drop(research);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn show_flies_to_the_newest_suggestion() {
+        let view = test_support::research_view();
+        let (mut space, mut h, shapes) = popover_on(&view, idle_ui());
+        assert!(space.selection().is_none());
+        let index = index_of(&view);
+        let want = space.target_camera(&index, &Resolved::Note(DRAWING.into()), canvas());
+        let show = text_center(&shapes, chip::COPY_SHOW);
+        h.frame(&mut space, &view, canvas(), 0.04, click_at(show, true));
+        h.frame(&mut space, &view, canvas(), 0.06, click_at(show, false));
+        assert!(space.take_research_intents().is_empty(), "Show is the space's own");
+        h.frame(&mut space, &view, canvas(), 0.08, Vec::new());
+        let fly = space.fly.clone().expect("a fly");
+        assert_eq!(fly.to, want, "to Graph drawing, found last");
+        assert_eq!(space.selection(), Some(&Selection::Card(DRAWING.into())));
+        assert!(!space.popover_open);
+    }
+
+    #[test]
+    fn breadcrumb_never_overlaps_the_chip() {
+        let names: Vec<String> = (1..=6).map(|i| format!("Long folder name no{i}")).collect();
+        assert_eq!(names.iter().map(|n| n.chars().count()).sum::<usize>(), 120);
+        let mut folders = Vec::new();
+        let mut rel = String::new();
+        for name in &names {
+            rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            folders.push(rel.clone());
+        }
+        let deepest = rel.clone();
+        let card = format!("{deepest}/Card.md");
+        let folder_refs: Vec<&str> = folders.iter().map(String::as_str).collect();
+        let view = view_of(&folder_refs, vec![(card.as_str(), "---\nx: 0\ny: 0\n---\nA card.\n")]);
+        let mut space = Space::default();
+        space.prepare(&view, canvas(), 0.0);
+        space.camera = Camera::fit_folder(&space.frames, &deepest, canvas(), 0.9);
+        space.prepare(&view, canvas(), 0.0);
+        assert_eq!(space.camera.focus, deepest);
+        let (_, slot) = workspace_overlay_rects(canvas(), false, true);
+        let slot = slot.unwrap();
+        for status in [
+            tapestry_research::ResearchStatus::Idle,
+            tapestry_research::ResearchStatus::ProviderExhausted("wikipedia"),
+        ] {
+            space.set_research(ResearchUi { status: Some(status), ..ResearchUi::default() });
+            let mut h = Headless::new();
+            h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+            let shapes = h.frame(&mut space, &view, canvas(), 0.02, Vec::new());
+            let chip = chip_of(&shapes).expect("the chip");
+            let crumbs: Vec<(String, egui::Rect)> = text_shapes(&shapes)
+                .into_iter()
+                .filter(|(_, r)| slot.expand(2.0).contains_rect(*r) && !chip.intersects(*r))
+                .map(|(t, r)| (t.galley.text().to_owned(), r))
+                .collect();
+            assert!(crumbs.iter().any(|(t, _)| t == "Long folder name no6"), "{crumbs:?}");
+            for (text, r) in &crumbs {
+                assert!(r.right() <= chip.left() - 16.0 + 0.5, "{text:?} ends at {} by the chip at {}", r.right(), chip.left());
+            }
+        }
+    }
+
+    #[test]
+    fn esc_closes_the_research_popover_first() {
+        let view = test_support::research_view();
+        let (mut space, mut h, _) = popover_on(&view, idle_ui());
+        space.selection = Some(Selection::Card(OWN.into()));
+        space.cancel();
+        assert!(!space.popover_open, "Esc closes the popover");
+        assert_eq!(space.selection(), Some(&Selection::Card(OWN.into())), "and keeps the selection");
+        space.cancel();
+        assert_eq!(space.selection(), None);
+
+        // Esc while writing in a card closes the popover before edit mode.
+        let index = index_of(&view);
+        space.open_research_popover();
+        space.request_edit(&index, OWN, EditCursor::End);
+        h.frame(&mut space, &view, canvas(), 0.04, Vec::new());
+        h.frame(&mut space, &view, canvas(), 0.06, vec![key(egui::Key::Escape)]);
+        assert!(!space.popover_open);
+        assert_eq!(space.editing(), Some(OWN), "edit mode stays for the next Esc");
+
+        // A click outside the popover and the chip closes it; a second
+        // click on the chip does too.
+        space.cancel();
+        space.open_research_popover();
+        h.frame(&mut space, &view, canvas(), 0.08, Vec::new());
+        let outside = empty_point_in(&space, "Topic");
+        h.frame(&mut space, &view, canvas(), 0.10, click_at(outside, true));
+        h.frame(&mut space, &view, canvas(), 0.12, click_at(outside, false));
+        assert!(!space.popover_open, "a click outside closes it");
+        let chip = space.chip_at.unwrap().center();
+        h.frame(&mut space, &view, canvas(), 0.50, click_at(chip, true));
+        h.frame(&mut space, &view, canvas(), 0.52, click_at(chip, false));
+        assert!(space.popover_open, "the chip opens it");
+        h.frame(&mut space, &view, canvas(), 0.90, click_at(chip, true));
+        h.frame(&mut space, &view, canvas(), 0.92, click_at(chip, false));
+        assert!(!space.popover_open, "a second click closes it");
+    }
 }

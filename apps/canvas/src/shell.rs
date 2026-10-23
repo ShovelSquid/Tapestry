@@ -4,6 +4,7 @@ use eframe::egui;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use crate::space::sources::CardLook;
 use crate::vault_host::{VaultStatus, VaultView};
 
 const FAINT: egui::Color32 = egui::Color32::from_rgb(0x68, 0x6a, 0x66);
@@ -57,6 +58,14 @@ pub enum PaletteAction {
     OpenVault,
     OpenExplorer,
     NewNote,
+    /// Pause research (`pause: true`) or resume it.
+    ToggleResearch { pause: bool },
+    /// Opens the research popover.
+    ResearchSettings,
+    /// Keep, Dismiss or Open the link of the selected source card.
+    KeepSource,
+    DismissSource,
+    OpenSourceLink,
 }
 
 /// What fills the main window. The graph workspace is the default; every
@@ -165,7 +174,12 @@ pub fn route_palette_action(_current: &Destination, action: &PaletteAction) -> D
         PaletteAction::Navigate(_)
         | PaletteAction::OpenVault
         | PaletteAction::OpenExplorer
-        | PaletteAction::NewNote => Destination::Graph,
+        | PaletteAction::NewNote
+        | PaletteAction::ToggleResearch { .. }
+        | PaletteAction::ResearchSettings
+        | PaletteAction::KeepSource
+        | PaletteAction::DismissSource
+        | PaletteAction::OpenSourceLink => Destination::Graph,
     }
 }
 
@@ -468,6 +482,46 @@ pub fn palette_entries(view: &VaultView, editor_tabs: &[PathBuf]) -> Vec<Palette
                     )),
                 }),
         );
+    }
+    entries
+}
+
+/// The research commands (UI-SPEC Cmd-K commands): Pause research or
+/// Resume research (following the state) and Research settings… while a
+/// research worker runs; Keep source and Dismiss source while a suggested
+/// source card is selected, and Open source link while the selected source
+/// card has an http(s) link (`selected`: its look and that).
+pub fn research_palette_entries(
+    running: bool,
+    paused: bool,
+    selected: Option<(CardLook, bool)>,
+) -> Vec<PaletteEntry> {
+    let mut entries = Vec::new();
+    if running {
+        let label = if paused { "Resume research" } else { "Pause research" };
+        entries.push(palette_entry(
+            label,
+            PaletteGroup::Commands,
+            PaletteAction::ToggleResearch { pause: !paused },
+        ));
+        entries.push(palette_entry(
+            "Research settings…",
+            PaletteGroup::Commands,
+            PaletteAction::ResearchSettings,
+        ));
+    }
+    if let Some((look, openable)) = selected {
+        if look == CardLook::Suggested {
+            entries.push(palette_entry("Keep source", PaletteGroup::Commands, PaletteAction::KeepSource));
+            entries.push(palette_entry("Dismiss source", PaletteGroup::Commands, PaletteAction::DismissSource));
+        }
+        if look.is_source() && openable {
+            entries.push(palette_entry(
+                "Open source link",
+                PaletteGroup::Commands,
+                PaletteAction::OpenSourceLink,
+            ));
+        }
     }
     entries
 }
@@ -1495,6 +1549,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn research_palette_entries_follow_the_state() {
+        let labels = |entries: &[PaletteEntry]| -> Vec<String> {
+            entries.iter().map(|e| e.label.clone()).collect()
+        };
+        let running = research_palette_entries(true, false, None);
+        assert_eq!(labels(&running), ["Pause research", "Research settings…"]);
+        assert_eq!(running[0].action, PaletteAction::ToggleResearch { pause: true });
+        assert_eq!(running[1].action, PaletteAction::ResearchSettings);
+        let paused = research_palette_entries(true, true, None);
+        assert_eq!(labels(&paused), ["Resume research", "Research settings…"]);
+        assert_eq!(paused[0].action, PaletteAction::ToggleResearch { pause: false });
+        assert!(research_palette_entries(false, false, None).is_empty(), "no worker, no research commands");
+
+        let suggested = research_palette_entries(true, false, Some((CardLook::Suggested, true)));
+        assert_eq!(
+            labels(&suggested),
+            ["Pause research", "Research settings…", "Keep source", "Dismiss source", "Open source link"]
+        );
+        let actions: Vec<&PaletteAction> = suggested.iter().map(|e| &e.action).collect();
+        assert_eq!(
+            actions[2..],
+            [&PaletteAction::KeepSource, &PaletteAction::DismissSource, &PaletteAction::OpenSourceLink]
+        );
+        let kept = research_palette_entries(true, false, Some((CardLook::Kept, true)));
+        assert_eq!(labels(&kept)[2..], ["Open source link"]);
+        assert_eq!(
+            labels(&research_palette_entries(false, false, Some((CardLook::Suggested, false)))),
+            ["Keep source", "Dismiss source"],
+            "no http(s) link: nothing to open; source actions need no worker"
+        );
+        assert!(research_palette_entries(false, false, Some((CardLook::Kept, false))).is_empty());
+        assert!(research_palette_entries(false, false, Some((CardLook::Note, true))).is_empty());
+
+        let all = research_palette_entries(true, false, Some((CardLook::Suggested, true)));
+        for entry in all.iter().chain(&paused) {
+            assert_eq!(entry.group, PaletteGroup::Commands);
+            for start in [Destination::Graph, Destination::Files, Destination::Simulation] {
+                assert_eq!(route_palette_action(&start, &entry.action), Destination::Graph, "{}", entry.label);
+            }
+        }
+        // The vault's own entries are unchanged.
+        let view = VaultView { status: VaultStatus::Loading, snapshot: None };
+        assert!(!palette_entries(&view, &[]).iter().any(|e| e.label.contains("research")));
+    }
 
     fn tool_actions() -> Vec<(PaletteAction, Destination)> {
         let file = PathBuf::from("/vault/drafts/open.md");
