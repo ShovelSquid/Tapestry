@@ -1210,6 +1210,30 @@ fn card_dismissed_refuses_a_non_source_note() {
 }
 
 #[test]
+fn card_dismissed_refuses_a_literature_note_and_a_kept_card() {
+    let literature = "---\nsource: \"Some Book\"\nurl: https://example.org\n---\n# My notes\n";
+    let kept = source_card("Topic/Notes.md").replace("suggested: true", "suggested: false");
+    let root = note_vault(
+        "store-card-dismissed-literature",
+        &[("Lit.md", literature), ("Kept.md", &kept)],
+    );
+    let mut store = store_at(&root);
+    for rel in ["Lit.md", "Kept.md"] {
+        let refused = store.apply(VaultCmd::CardDismissed {
+            rel: rel.into(),
+            base_hash: None,
+        });
+        assert!(
+            matches!(&refused, Err(WriteError::NotFound(r)) if r == rel),
+            "{rel}: {refused:?}"
+        );
+    }
+    assert_eq!(read(&root, "Lit.md"), literature);
+    assert_eq!(read(&root, "Kept.md"), kept);
+    assert!(events(&root).is_empty());
+}
+
+#[test]
 fn card_dismissed_conflict_writes_nothing() {
     let card = source_card("Topic/Notes.md");
     let root = note_vault("store-card-dismissed-conflict", &[("Card.md", &card)]);

@@ -1068,9 +1068,10 @@ impl Store {
 
     /// CR-2: dismiss a source card by moving it into the vault trash. It
     /// journals `CardDismissed` then `NoteDeleted`, and reports the file as
-    /// gone so the existing whole-file undo restores it. A note with no
-    /// `source` key is refused as `NotFound` and left alone: Dismiss can
-    /// never trash a user's own note, and nothing is ever unlinked.
+    /// gone so the existing whole-file undo restores it. A note that is not
+    /// a source card, or one already kept (`suggested` not literally
+    /// `true`), is refused as `NotFound` and left alone: Dismiss can never
+    /// trash a user's own note, and nothing is ever unlinked.
     fn card_dismissed(&mut self, rel: String, base_hash: Option<u64>) -> Result<Outcome, WriteError> {
         check_rel(&rel)?;
         let path = self.existing_note(&rel)?;
@@ -1078,7 +1079,7 @@ impl Store {
         if base_hash.is_some_and(|hash| hash != fnv1a64(text.as_bytes())) {
             return Err(WriteError::Conflict { rel });
         }
-        if !frontmatter::is_source_card(&text) {
+        if !frontmatter::is_source_card(&text) || !frontmatter::is_suggested(&text) {
             return Err(WriteError::NotFound(rel));
         }
         let now = (self.clock)();

@@ -354,18 +354,40 @@ pub fn splice_layout(text: &str, patch: &LayoutPatch) -> Result<Option<String>, 
     }
 }
 
-/// The note is a source card: its frontmatter parses and has a `source`
-/// key with a non-empty scalar value (the rule `source_meta::read` uses for
-/// the provider). Keep and Dismiss only ever act on such notes.
+/// The providers research names in a source card's `source` key.
+pub const SOURCE_PROVIDERS: [&str; 5] = ["openalex", "arxiv", "wikipedia", "tavily", "duckduckgo"];
+
+/// The note is a source card: its frontmatter parses and carries research's
+/// own markers (see [`is_source_map`]). Keep and Dismiss only ever act on
+/// such notes.
 pub fn is_source_card(text: &str) -> bool {
     let Frontmatter::Parsed { map, .. } = split(text) else {
         return false;
     };
-    match map.get("source") {
-        Some(Value::String(s)) => !s.trim().is_empty(),
-        Some(Value::Number(_) | Value::Bool(_)) => true,
-        _ => false,
-    }
+    is_source_map(&map)
+}
+
+/// The note's `suggested` is literally `true`: a source card not yet kept.
+pub fn is_suggested(text: &str) -> bool {
+    let Frontmatter::Parsed { map, .. } = split(text) else {
+        return false;
+    };
+    matches!(map.get("suggested"), Some(Value::Bool(true)))
+}
+
+/// The one rule for "research wrote this note", shared with
+/// `source_meta::read`: `source` names a known provider, and the `found` and
+/// boolean `suggested` keys research always writes are both there. A user's
+/// own literature note with `source: "Some Book"` or `source: https://…` is
+/// not a source card.
+pub fn is_source_map(map: &Mapping) -> bool {
+    let provider = match map.get("source") {
+        Some(Value::String(s)) => s.trim(),
+        _ => return false,
+    };
+    SOURCE_PROVIDERS.contains(&provider)
+        && map.get("found").is_some_and(|v| matches!(v, Value::String(_)))
+        && matches!(map.get("suggested"), Some(Value::Bool(_)))
 }
 
 /// Keeps a source card: `suggested: true` becomes `suggested: false` (the

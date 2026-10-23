@@ -32,11 +32,16 @@ pub struct SourceMeta {
     pub suggested: bool,
 }
 
-/// The card's source record, or `None` when the note has no `source` key.
+/// The card's source record, or `None` when the note is not a source card
+/// (`frontmatter::is_source_map`: a known provider in `source`, plus the
+/// `found` and `suggested` keys research writes).
 pub fn read(note_text: &str) -> Option<SourceMeta> {
     let Frontmatter::Parsed { map, .. } = frontmatter::split(note_text) else {
         return None;
     };
+    if !frontmatter::is_source_map(&map) {
+        return None;
+    }
     let get = |key: &str| map.get(Value::String(key.to_owned()));
     let text = |key: &str| get(key).and_then(scalar_text).filter(|s| !s.is_empty());
     let provider = text("source")?;
@@ -404,7 +409,7 @@ mod tests {
 
     #[test]
     fn read_ignores_unknown_keys_and_non_source_notes() {
-        let text = "---\ntags: [ml]\nsource: arxiv\nurl: https://arxiv.org/abs/2310.01234v2\narxiv: 2310.01234v2\nreferenced-works: W9\nx: 10\nmy-own: keep me\n---\nBody\n";
+        let text = "---\ntags: [ml]\nsource: arxiv\nurl: https://arxiv.org/abs/2310.01234v2\narxiv: 2310.01234v2\nreferenced-works: W9\nfound: \"2026-10-22T00:00:00Z\"\nsuggested: false\nx: 10\nmy-own: keep me\n---\nBody\n";
         let meta = read(text).unwrap();
         assert_eq!(meta.provider, "arxiv");
         assert_eq!(meta.referenced_works, ["W9"]);
@@ -414,6 +419,23 @@ mod tests {
         assert_eq!(read("No frontmatter at all\n"), None);
         assert_eq!(read("---\nsource: [unclosed\n---\n"), None);
         assert_eq!(read("---\nsource: \"\"\n---\n"), None);
+    }
+
+    #[test]
+    fn a_users_own_source_key_is_not_a_source_card() {
+        // Obsidian literature notes often carry `source:`; only research's
+        // own markers (a known provider, `found`, a boolean `suggested`) count.
+        for text in [
+            "---\nsource: \"Some Book\"\nfound: \"x\"\nsuggested: true\n---\nBody\n",
+            "---\nsource: https://example.org/paper\nsuggested: true\n---\nBody\n",
+            "---\nsource: openalex\nurl: https://openalex.org/W1\n---\nBody\n",
+            "---\nsource: openalex\nfound: \"x\"\nsuggested: \"yes\"\n---\nBody\n",
+        ] {
+            assert_eq!(read(text), None, "{text:?}");
+            assert!(!frontmatter::is_source_card(text), "{text:?}");
+        }
+        let card = "---\nsource: openalex\nfound: \"x\"\nsuggested: true\n---\nBody\n";
+        assert!(read(card).is_some() && frontmatter::is_source_card(card));
     }
 
     #[test]

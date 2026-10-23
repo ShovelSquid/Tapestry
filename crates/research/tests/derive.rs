@@ -79,7 +79,9 @@ fn notes_keep_separate_topics() {
 
 #[test]
 fn source_cards_are_never_researched() {
-    let card = format!("---\nsource: \"openalex\"\nurl: \"https://x.org\"\n---\n# T\n\n{GRAPHS}\n");
+    let card = format!(
+        "---\nsource: \"openalex\"\nurl: \"https://x.org\"\nfound: \"2026-10-22T00:00:00Z\"\nsuggested: true\n---\n# T\n\n{GRAPHS}\n"
+    );
     let mut d = deriver();
     assert!(d.observe("card.md", &card, 0).is_none());
     assert!(d.tick(10_000).is_none());

@@ -90,7 +90,7 @@ fn unknown_prompting_note_gives_nothing() {
 fn skips_present_dismissed_and_repeated_sources() {
     let existing = source_meta::render(
         &source_meta::read(&format!(
-            "---\nsource: \"openalex\"\nurl: \"https://x.org/1\"\ndoi: \"10.1/1\"\n---\n"
+            "---\nsource: \"openalex\"\nurl: \"https://x.org/1\"\ndoi: \"10.1/1\"\nfound: \"t\"\nsuggested: true\n---\n"
         ))
         .unwrap(),
         "Paper 1",
