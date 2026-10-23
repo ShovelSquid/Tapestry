@@ -132,3 +132,15 @@ fn keywords_rank_and_filter() {
     let q = d.tick(3000).unwrap();
     assert!(!q.text.contains("example") && !q.text.contains("blockid"), "{}", q.text);
 }
+
+#[test]
+fn short_or_empty_bodies_never_search() {
+    let mut d = deriver();
+    d.observe("empty.md", "", 0);
+    d.observe("blank.md", "   \n\t", 0);
+    d.observe("word.md", "Graphs.", 0);
+    d.observe("fm.md", "---\nx: 10\ny: 20\ntags: [graph, drawing, spring, forces, layout]\n---\n", 0);
+    assert!(d.tick(2500).is_none());
+    assert!(d.tick(10_000).is_none());
+    assert_eq!(d.next_deadline(), None);
+}

@@ -66,3 +66,28 @@ fn system_clock_local_day_is_near_utc() {
     let near = [utc_day(now - 86_400_000), utc_day(now), utc_day(now + 86_400_000)];
     assert!(near.contains(&local), "{local} vs {near:?}");
 }
+
+#[test]
+fn pacing_is_exact_at_the_boundary() {
+    let spacing = Duration::from_millis(3000);
+    let clock = FakeClock::new(10_000, 0);
+    let mut pacer = Pacer::new();
+    pacer.wait("arxiv", spacing, &clock);
+    clock.set(13_000);
+    pacer.wait("arxiv", spacing, &clock);
+    assert_eq!(clock.now_ms(), 13_000, "exactly min_spacing later is sent without waiting");
+    clock.set(13_000 + 2999);
+    pacer.wait("arxiv", spacing, &clock);
+    assert_eq!(clock.now_ms(), 13_000 + 3000, "one millisecond early waits exactly that millisecond");
+}
+
+#[test]
+fn local_offset_matches_the_local_day() {
+    use tapestry_research::SystemClock;
+    use tapestry_research::clock::local_offset_ms;
+    let c = SystemClock;
+    let t = c.now_ms();
+    let offset = local_offset_ms(t);
+    assert!(offset.abs() <= 14 * 3_600_000, "{offset}");
+    assert_eq!(utc_day(t + offset), c.local_day());
+}

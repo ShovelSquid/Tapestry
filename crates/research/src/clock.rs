@@ -24,19 +24,27 @@ impl Clock for SystemClock {
     }
 
     fn local_day(&self) -> String {
-        let secs = (self.now_ms() / 1000) as libc::time_t;
-        // SAFETY: `localtime_r` writes only into `tm`, which outlives the call.
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
-        if !ok {
-            return utc_day(self.now_ms());
-        }
-        format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday)
+        let now = self.now_ms();
+        utc_day(now + local_offset_ms(now))
     }
 
     fn sleep(&self, d: Duration) {
         std::thread::sleep(d);
     }
+}
+
+/// The local time zone's offset from UTC at `utc_ms`, in milliseconds
+/// (`tm_gmtoff` from `localtime_r`), or 0 when the local time can't be
+/// read. `utc_day(ms + local_offset_ms(ms))` is the local date.
+pub fn local_offset_ms(utc_ms: i64) -> i64 {
+    let secs = utc_ms.div_euclid(1000) as libc::time_t;
+    // SAFETY: `localtime_r` writes only into `tm`, which outlives the call.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
+    if !ok {
+        return 0;
+    }
+    tm.tm_gmtoff as i64 * 1000
 }
 
 /// A clock that only moves when told to; `sleep` moves it forward.
