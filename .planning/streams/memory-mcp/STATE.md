@@ -1,6 +1,6 @@
 ---
 stream: memory-mcp
-status: in-progress
+status: done
 plans_total: 3
 plans_done: 3
 updated: 2026-10-22
@@ -12,9 +12,9 @@ Contract: `.planning/streams/memory-mcp.md`. Loop: `.planning/streams/STREAM-LOO
 Base: `ws/shared` (S0 crates `tapestry-embed`, `tapestry-source-meta`).
 
 ## Position
-01-03 done (server + schemas, write tools, recall + seed fixture + full
-session); 21 tests pass. Next step: final check (every DoD test, crate
-tests, workspace build) and DONE.md.
+Done. Plans 01-03 complete; final check passed (21 tests, workspace
+build). See DONE.md. Waiting for the orchestrator's merge (S4 merges first
+after Phase 3) and for Kaelen to register the server (HUMAN-QUESTIONS #1).
 
 ## Decisions
 - D-1: Hand-rolled JSON-RPC over newline-delimited stdio (no MCP crate in
