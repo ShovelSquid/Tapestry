@@ -23,6 +23,13 @@ fn refused(what: &Path) -> std::io::Error {
     )
 }
 
+fn refused_write(what: &Path, why: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("refusing to write {}: {why}", what.display()),
+    )
+}
+
 fn refused_read(what: &Path, why: &str) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::PermissionDenied,
@@ -93,7 +100,8 @@ pub(crate) fn read_small(vault_root: &Path, path: &Path, cap: u64) -> std::io::R
 /// Replaces `path` with `bytes` through a temp file in the same folder,
 /// opened with `create_new` under a name no one can guess ahead of time, so
 /// a link planted at a temp name is never opened. Refuses when `path` is a
-/// symlink.
+/// symlink. `path` itself is never opened, so a FIFO or device there is
+/// swapped out by the rename rather than blocked on.
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if is_symlink(path) {
         return Err(refused(path));
@@ -122,19 +130,29 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Appends `bytes` to `path`, creating it when missing. Refuses when `path`
-/// is a symlink, and on unix opens with `O_NOFOLLOW` so a link planted
-/// between the check and the open is refused too.
+/// is a symlink or anything but a regular file (a FIFO, a device), so a
+/// planted file can't hang the write. On unix the open uses `O_NOFOLLOW` and
+/// `O_NONBLOCK` and the opened file is checked again, so a link or FIFO
+/// swapped in between the check and the open is refused too (a FIFO with no
+/// reader fails the open with `ENXIO` instead of blocking).
 pub(crate) fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if is_symlink(path) {
-        return Err(refused(path));
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => return Err(refused(path)),
+        Ok(m) if !m.file_type().is_file() => return Err(refused_write(path, "it is not a regular file")),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut file = options.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(refused_write(path, "it is not a regular file"));
+    }
     file.write_all(bytes)
 }

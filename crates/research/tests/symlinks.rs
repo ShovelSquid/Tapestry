@@ -110,14 +110,15 @@ fn cache_put_never_writes_through_a_planted_temp() {
 }
 
 /// Runs `f` on its own thread and fails the test if it takes more than a
-/// few seconds, so a read that would hang or eat memory fails cleanly.
+/// few seconds, so a read or write that would hang or eat memory fails
+/// cleanly.
 fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
     rx.recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap_or_else(|_| panic!("{what} did not return: it read through the planted file"))
+        .unwrap_or_else(|_| panic!("{what} did not return: it blocked on the planted file"))
 }
 
 /// A FIFO outside the vault with no writer: opening it to read blocks.
@@ -188,6 +189,55 @@ fn dismissed_reads_refuse_a_ledger_linked_to_dev_zero_or_a_fifo() {
     assert!(within("dismissed::load on a FIFO", move || dismissed::load(&v)).is_empty());
     let v = vault.clone();
     assert!(within("dismissed::remove on a FIFO", move || dismissed::remove(&v, "doi:10.1/a")).is_err());
+}
+
+/// Makes a FIFO at `path` with no reader and no writer.
+fn fifo_at(path: &Path) {
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+}
+
+fn is_fifo(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_fifo())
+}
+
+#[test]
+fn dismissed_writes_refuse_a_ledger_that_is_itself_a_fifo() {
+    // A FIFO planted as dismissed.jsonl itself (a tar can carry one): with
+    // no reader, a blocking open for writing would never return and would
+    // stall the vault thread behind it.
+    let vault = temp_dir("write-dismissed-own-fifo");
+    let ledger = research_dir(&vault).join("dismissed.jsonl");
+    fifo_at(&ledger);
+    let v = vault.clone();
+    assert!(within("dismissed::load on its own FIFO", move || dismissed::load(&v)).is_empty());
+    let v = vault.clone();
+    let appended = within("dismissed::append on its own FIFO", move || dismissed::append(&v, "doi:10.1/a"));
+    assert!(appended.is_err(), "append refuses a FIFO ledger: {appended:?}");
+    let v = vault.clone();
+    let removed = within("dismissed::remove on its own FIFO", move || dismissed::remove(&v, "doi:10.1/a"));
+    assert!(removed.is_err(), "remove refuses a FIFO ledger: {removed:?}");
+    assert!(is_fifo(&ledger), "the planted FIFO is left as it is");
+
+    // The ledger still works once the FIFO is gone.
+    std::fs::remove_file(&ledger).unwrap();
+    dismissed::append(&vault, "doi:10.1/a").unwrap();
+    assert_eq!(dismissed::load(&vault), ["doi:10.1/a".to_owned()].into());
+}
+
+#[test]
+fn state_save_replaces_a_state_json_that_is_a_fifo_without_opening_it() {
+    // `replace` writes a fresh temp file and renames it over the target, so
+    // a FIFO at state.json is swapped out, never opened.
+    let vault = temp_dir("write-state-own-fifo");
+    research_dir(&vault);
+    fifo_at(&state::path(&vault));
+    let paused = State { paused: true, ..State::default() };
+    let (v, s) = (vault.clone(), paused.clone());
+    within("State::save over its own FIFO", move || s.save(&v)).unwrap();
+    assert!(!is_fifo(&state::path(&vault)));
+    assert_eq!(State::load(&vault), paused);
 }
 
 #[test]
