@@ -1397,8 +1397,9 @@ impl Space {
                 }
             }
             // Research arrives quietly: no undo entry, selection or fly,
-            // and a failed batch is never retried. Commands before a failed
-            // one stay applied and count.
+            // and a failed card is never retried. Each card is its own job,
+            // so one collision never drops the rest of its batch; cards
+            // that land within the Found window add up.
             (WriteKind::Research { .. }, failure) => {
                 let created = request
                     .cmds
@@ -1410,7 +1411,11 @@ impl Space {
                     })
                     .count();
                 if created > 0 {
-                    self.found = Some((created, now));
+                    let earlier = match self.found {
+                        Some((n, at)) if now - at < chip::FOUND_SECONDS => n,
+                        _ => 0,
+                    };
+                    self.found = Some((earlier + created, now));
                 }
                 match failure {
                     None | Some(WriteFailureKind::Exists) => {}
@@ -1747,14 +1752,15 @@ impl Space {
             dismissed,
             pending: &pending,
         };
-        let cmds = crate::research_host::fresh_sources(&known, &prompting_rel, cmds);
-        if cmds.is_empty() {
-            return;
+        // One job per card: the vault thread stops a job at its first
+        // failing command, and a name collision (`Exists`, silent) must not
+        // drop the cards after it for good.
+        for cmd in crate::research_host::fresh_sources(&known, &prompting_rel, cmds) {
+            self.outbox.push(Sent::new(WriteRequest {
+                kind: WriteKind::Research { prompting_rel: prompting_rel.clone() },
+                cmds: vec![cmd],
+            }));
         }
-        self.outbox.push(Sent::new(WriteRequest {
-            kind: WriteKind::Research { prompting_rel },
-            cmds,
-        }));
     }
 
     /// The Cmd-K New note command: a note at the canvas centre in the
@@ -5488,6 +5494,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// WR-06: a name collision on the first card leaves the others to land.
+    #[test]
+    fn a_research_collision_does_not_drop_the_rest_of_the_batch() {
+        let (root, host, view) = research_host("research-collision");
+        let mut space = sources_at(&view, 1.0);
+        let taken = "Topic/Taken.md";
+        std::fs::write(root.join(taken), "Typed just now.\n").unwrap();
+        let cmds = vec![
+            source_card(taken, "https://taken.example"),
+            source_card("Topic/Second.md", "https://second.example"),
+            source_card("Topic/Third.md", "https://third.example"),
+        ];
+        let batch = ResearchBatch { prompting_rel: OWN.into(), cmds };
+        space.queue_research(&view, batch, 2.0);
+        assert_eq!(space.outbox.len(), 3, "one job per card");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut reports = Vec::new();
+        while reports.len() < 3 {
+            reports.extend(space.pump(&host));
+            assert!(std::time::Instant::now() < deadline, "{reports:?}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(matches!(&reports[0].failure, Some(f) if f.kind == WriteFailureKind::Exists), "{reports:?}");
+        assert_eq!(read(&root.join(taken)), "Typed just now.\n");
+        assert!(root.join("Topic/Second.md").exists() && root.join("Topic/Third.md").exists());
+        assert_eq!(space.research_found().map(|(n, _)| n), Some(2));
+        assert_eq!(space.notice, None, "a collision is quiet");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn research_batch_counts_found_cards() {
         let (root, view) = research_view("research-found");
@@ -5499,6 +5535,7 @@ mod tests {
         ];
         space.queue_research(&view, batch(cmds), 5.0);
         let tickets = send_fake(&mut space);
+        assert_eq!(tickets.len(), 2, "one job per card");
         let created = |rel: &str| Outcome {
             written: vec![rel.into()],
             files: vec![tapestry_vault::FileChange {
@@ -5508,12 +5545,10 @@ mod tests {
             }],
             ..Outcome::default()
         };
-        space.on_report(&WriteReport {
-            ticket: tickets[0],
-            outcomes: vec![created("A/One.md"), created("A/Two.md")],
-            failure: None,
-        });
-        assert_eq!(space.research_found(), Some((2, 5.0)));
+        for (ticket, rel) in tickets.iter().zip(["A/One.md", "A/Two.md"]) {
+            space.on_report(&WriteReport { ticket: *ticket, outcomes: vec![created(rel)], failure: None });
+        }
+        assert_eq!(space.research_found(), Some((2, 5.0)), "the batch's cards add up");
         assert_eq!(space.notice, None, "arrival is quiet");
         assert_eq!(space.undo.undo_len(), 0);
 
