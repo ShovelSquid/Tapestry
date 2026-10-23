@@ -110,10 +110,16 @@ pub struct WriteReport {
 
 struct WriteJob {
     ticket: u64,
+    /// The vault the commands were made for. A job for another vault than
+    /// the active one (queued just before a switch) is refused as Stopped,
+    /// so it can never land in the new vault. `None` applies to whichever
+    /// vault is active.
+    root: Option<PathBuf>,
     cmds: Vec<VaultCmd>,
 }
 
 const NO_VAULT: &str = "No vault is open.";
+const OTHER_VAULT: &str = "This change was for a vault that is no longer open.";
 
 /// Shown once the worker has stopped, over the last snapshot it published.
 const WORKER_STOPPED: &str =
@@ -341,11 +347,22 @@ impl VaultHost {
     /// stopped worker refuses it. The batch's `WriteReport` arrives through
     /// `drain_reports` once the snapshot showing it is published.
     pub fn write(&self, cmds: Vec<VaultCmd>) -> Result<u64, SelectError> {
+        self.send_job(None, cmds)
+    }
+
+    /// Like [`write`](Self::write), for the vault at `root` only: when
+    /// another vault is active by the time the job runs, nothing is written
+    /// and the report fails as Stopped.
+    pub fn write_to(&self, root: &Path, cmds: Vec<VaultCmd>) -> Result<u64, SelectError> {
+        self.send_job(Some(root.to_owned()), cmds)
+    }
+
+    fn send_job(&self, root: Option<PathBuf>, cmds: Vec<VaultCmd>) -> Result<u64, SelectError> {
         // VaultHost is not Sync (it owns the report Receiver), so one thread
         // takes tickets and sends: jobs reach the worker in ticket order.
         let ticket = self.write_sent.fetch_add(1, Ordering::SeqCst) + 1;
         self.writes
-            .send(WriteJob { ticket, cmds })
+            .send(WriteJob { ticket, root, cmds })
             .map_err(|_| SelectError::Stopped)?;
         Ok(ticket)
     }
@@ -505,6 +522,13 @@ fn apply_queued_writes(
                     index: 0,
                     kind: WriteFailureKind::Stopped,
                     message: NO_VAULT.into(),
+                });
+            }
+            Some(active) if job.root.as_ref().is_some_and(|root| *root != active.root) => {
+                report.failure = Some(WriteFailure {
+                    index: 0,
+                    kind: WriteFailureKind::Stopped,
+                    message: OTHER_VAULT.into(),
                 });
             }
             Some(active) => {
@@ -1374,6 +1398,46 @@ mod tests {
         drop(host);
         thread::sleep(POLL_INTERVAL + Duration::from_millis(20));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// WR-08: a write made for vault A that runs after the switch to vault
+    /// B is refused as Stopped and creates nothing in B.
+    #[test]
+    fn a_write_for_the_old_vault_never_lands_in_the_new_one() {
+        let one = temp_root("write-root-one");
+        let two = temp_root("write-root-two");
+        for root in [&one, &two] {
+            std::fs::create_dir_all(root.join("Topic")).unwrap();
+        }
+        let host = VaultHost::start_with(one.clone(), false, Duration::from_secs(60), egui::Context::default());
+        let first = wait_for(&host, |view| matches!(view.status, VaultStatus::Ready));
+        let old_root = first.snapshot.unwrap().root;
+        let ticket = host.select_root(two.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while host.settled() < ticket {
+            assert!(Instant::now() < deadline, "the switch never settled");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let create = || VaultCmd::CreateNote { rel: "Topic/Card.md".into(), body: "x\n".into() };
+        host.write_to(&old_root, vec![create()]).unwrap();
+        let reports = wait_for_reports(&host, 1);
+        assert!(
+            matches!(&reports[0].failure, Some(f) if f.kind == WriteFailureKind::Stopped),
+            "{reports:?}"
+        );
+        assert!(!two.join("Topic/Card.md").exists() && !one.join("Topic/Card.md").exists());
+
+        // A write for the vault that is open still lands.
+        let new_root = two.canonicalize().unwrap();
+        host.write_to(&new_root, vec![create()]).unwrap();
+        let reports = wait_for_reports(&host, 1);
+        assert_eq!(reports[0].failure, None, "{reports:?}");
+        assert!(two.join("Topic/Card.md").exists());
+
+        drop(host);
+        thread::sleep(POLL_INTERVAL + Duration::from_millis(20));
+        let _ = std::fs::remove_dir_all(one);
+        let _ = std::fs::remove_dir_all(two);
     }
 
     #[test]

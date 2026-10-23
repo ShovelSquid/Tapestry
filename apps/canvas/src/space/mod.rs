@@ -1269,7 +1269,15 @@ impl Space {
     /// arrived. Returns those reports (tests wait on them).
     pub fn pump(&mut self, host: &crate::vault_host::VaultHost) -> Vec<WriteReport> {
         for sent in std::mem::take(&mut self.outbox) {
-            match host.write(sent.request.cmds.clone()) {
+            // Each job names the vault it was made for, so one queued just
+            // before a vault switch is refused rather than applied to the
+            // new vault.
+            let cmds = sent.request.cmds.clone();
+            let ticket = match &self.root {
+                Some(root) => host.write_to(root, cmds),
+                None => host.write(cmds),
+            };
+            match ticket {
                 Ok(ticket) => {
                     self.in_flight.insert(ticket, sent);
                 }
