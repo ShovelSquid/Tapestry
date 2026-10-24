@@ -16,9 +16,11 @@
 //! Ids are structural paths from the seed (`trunk.2.0.1`), never counters, so
 //! the same vector has the same name however much of the object was grown.
 //!
-//! `vectors` is a port of spike 015's `gen.mjs`; its tests check the port
-//! against hashes the spike itself wrote (`tests/golden.json`).
+//! `vectors` ports spike 015's grower and `strokes` spike 018's stroke fitter
+//! (pen strokes to seeds, knots and mass). Their tests check each port
+//! against output the JS spike itself wrote (`tests/*.json`).
 
+pub mod strokes;
 pub mod vectors;
 
 pub use vectors::{

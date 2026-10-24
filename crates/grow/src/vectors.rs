@@ -35,19 +35,19 @@ fn rand(id: &str, salt: u32) -> f64 {
 
 // --- vector maths (exact-rounding operations only) -------------------------
 
-fn add(a: V3, b: V3) -> V3 {
+pub(crate) fn add(a: V3, b: V3) -> V3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
-fn sub(a: V3, b: V3) -> V3 {
+pub(crate) fn sub(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
-fn mul(a: V3, s: f64) -> V3 {
+pub(crate) fn mul(a: V3, s: f64) -> V3 {
     [a[0] * s, a[1] * s, a[2] * s]
 }
-fn dot(a: V3, b: V3) -> f64 {
+pub(crate) fn dot(a: V3, b: V3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-fn length(a: V3) -> f64 {
+pub(crate) fn length(a: V3) -> f64 {
     dot(a, a).sqrt()
 }
 fn unit_or(a: V3, fallback: V3) -> V3 {
@@ -97,6 +97,9 @@ pub struct SeedSpec {
     /// or seeks it, but it never branches. A ground, a wall, a skeleton.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grow: Option<bool>,
+    /// The pen stroke this seed was fitted from, if it was drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

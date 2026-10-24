@@ -41,7 +41,8 @@ the timeline, and growth level can follow time ("it grew over a season").
    against hashes the JS spike wrote.
    - [x] 015 grower: `crates/grow/src/vectors.rs`. It matches the spike at levels 0-6 on all
      three presets, regional growth included (`tests/golden.rs`).
-   - [ ] 018 strokes to seeds
+   - [x] 018 strokes to seeds: `crates/grow/src/strokes.rs`. It fits the same descriptions and grows the same
+     vectors as the spike on both pen sessions (`tests/strokes.rs`).
    - [ ] 016a/017 surface
    - [ ] 019c/020 multi-view
 2. **A world pane** in `apps/canvas`: wgpu mesh rendering through `WorldView`. Draw on a
