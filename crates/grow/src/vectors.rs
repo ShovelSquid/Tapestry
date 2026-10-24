@@ -698,3 +698,25 @@ pub fn stage(growth: &Growth, settled: impl Fn(&Vector) -> bool, level: u32, fra
         })
         .collect()
 }
+
+/// Like [`stage`], with each vector's own share of growth: `fraction(v)` is
+/// 0 for not yet started (left out), 1 for whole, and in between extends it
+/// from its start. For growth on a clock, where each branch began growing at
+/// its own moment.
+pub fn stage_with(growth: &Growth, fraction: impl Fn(&Vector) -> f64) -> Vec<Vector> {
+    growth
+        .all()
+        .filter_map(|v| {
+            let f = fraction(v).clamp(0.0, 1.0);
+            if f >= 1.0 {
+                return Some(v.clone());
+            }
+            (f > 0.0).then(|| {
+                let mut g = v.clone();
+                g.len = v.len * f;
+                g.radius = v.radius * f.sqrt();
+                g
+            })
+        })
+        .collect()
+}

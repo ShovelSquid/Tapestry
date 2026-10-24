@@ -157,3 +157,18 @@ fn growing_into_the_form_ends_at_the_form() {
         assert_eq!(early.len(), g.all().filter(|v| v.seed == desc.seeds[0].id).count(), "{name}");
     }
 }
+
+#[test]
+fn staging_by_vector_matches_staging_by_level() {
+    use tapestry_grow::{stage, stage_with};
+    for (name, desc) in presets() {
+        let g = expand(&desc, 4).unwrap();
+        let by_level = stage(&g, |_| false, 3, 0.4);
+        let by_vector = stage_with(&g, |v| match v.level {
+            l if l < 3 => 1.0,
+            3 => 0.4,
+            _ => 0.0,
+        });
+        assert_eq!(by_level, by_vector, "{name}");
+    }
+}

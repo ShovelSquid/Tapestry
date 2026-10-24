@@ -8,14 +8,15 @@
 //! for, and rust ties two stems together. Strokes of one stem drawn on
 //! different planes fuse into one 3D stem when "join views" is on.
 //!
-//! Growing runs on a thread after each pen-up and is shown as it happens:
-//! each level extends from its parents over a few frames. Only what a new
-//! stroke adds grows; what was already whole stays.
+//! Growing starts under the pen and is shown as it happens: each level of a
+//! seed extends from its parent on a shared clock, so the stroke being drawn
+//! grows while it's drawn, and only what a stroke adds grows; what was
+//! already whole stays.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke as Line, pos2, vec2};
@@ -24,7 +25,7 @@ use glam::{Mat4, Vec3, Vec4Swizzles};
 use tapestry_grow::strokes::{Action, FitOptions, Sample, demo_session, fit_strokes, preset_brushes};
 use tapestry_grow::surface::{SurfaceOptions, mesh};
 use tapestry_grow::views::fit_session;
-use tapestry_grow::{Description, Vector, expand, stage};
+use tapestry_grow::{Description, Vector, expand, stage_with};
 use tapestry_render::{Camera, MeshInput, MeshRenderer};
 
 use crate::{FAINT, INK, MUTED};
@@ -162,6 +163,20 @@ struct Live {
     started: Instant,
 }
 
+impl Live {
+    /// The stroke as data-drawing actions, ended where the pen is now.
+    fn actions(&self, id: u32) -> [Action; 3] {
+        [
+            Action::StrokeBegin { stroke_id: id, brush_version_id: self.brush.version(), start_tick: 0, pressure_source: 0, plane: self.plane },
+            Action::StrokeSamples { stroke_id: id, samples: self.samples.clone() },
+            Action::StrokeEnd { stroke_id: id, end_tick: self.samples.last().map_or(0, |s| s.tick) },
+        ]
+    }
+}
+
+/// When each (seed, level) first appeared.
+type Births = HashMap<(String, u32), Instant>;
+
 /// What a growth job sends: a frame, or why it can't grow the drawing.
 type Frame = Result<Grown, String>;
 
@@ -169,8 +184,8 @@ type Frame = Result<Grown, String>;
 /// frame, which seeds and level are now whole.
 struct Grown {
     generation: u64,
-    /// The last frame; `seeds` and `level` say what is now fully grown.
-    done: Option<(HashSet<String>, u32)>,
+    /// The last frame: everything is fully grown.
+    done: bool,
     /// The level growing in this frame.
     growing_level: u32,
     positions: Vec<f32>,
@@ -201,9 +216,15 @@ pub struct World {
     /// The newest job's generation, so overtaken jobs stop meshing.
     latest: Arc<AtomicU64>,
     growing: Option<u32>,
-    /// Seeds already fully grown, and to which level: they don't grow again
-    /// when a stroke is added, only what's new does.
-    grown: (HashSet<String>, u32),
+    /// When each seed's level first appeared, shared with every job: growth
+    /// runs on this clock, so a newer job carries on where an older one was
+    /// rather than starting over.
+    births: Arc<Mutex<Births>>,
+    /// When the live stroke last started a job.
+    live_grown: Option<Instant>,
+    /// The newest job hasn't sent a frame yet. A fit can't be stopped
+    /// midway, so the pen waits for one before starting another.
+    waiting: bool,
     status: String,
     /// Where the drawing is kept between runs; `None` on a fresh or
     /// screenshot run, which must never write over the user's.
@@ -235,7 +256,9 @@ impl World {
             generation: 0,
             latest: Arc::new(AtomicU64::new(0)),
             growing: None,
-            grown: (HashSet::new(), 0),
+            births: Arc::default(),
+            live_grown: None,
+            waiting: false,
             status: String::new(),
             save_to,
         };
@@ -290,15 +313,22 @@ impl World {
     }
 
     fn regrow(&mut self, ctx: &egui::Context) {
+        self.grow_from(self.actions.clone(), ctx);
+    }
+
+    /// Starts growing `actions`: the drawing, or the drawing plus the stroke
+    /// still under the pen.
+    fn grow_from(&mut self, actions: Vec<Action>, ctx: &egui::Context) {
         self.generation += 1;
         self.latest.store(self.generation, Ordering::SeqCst);
         self.growing = Some(0);
+        self.waiting = true;
         let job = Job {
             generation: self.generation,
-            actions: self.actions.clone(),
+            actions,
             level: self.level,
             join_views: self.join_views,
-            grown: self.grown.clone(),
+            births: self.births.clone(),
             latest: self.latest.clone(),
         };
         let tx = self.jobs.0.clone();
@@ -311,6 +341,13 @@ impl World {
         });
     }
 
+    /// Everything grows again from nothing: a new drawing replaced the old.
+    fn replant(&mut self) {
+        if let Ok(mut b) = self.births.lock() {
+            b.clear();
+        }
+    }
+
     /// Takes in growth frames, keeping the newest; frames from a job that a
     /// newer drawing overtook are dropped.
     fn poll(&mut self) {
@@ -321,20 +358,21 @@ impl World {
                 Ok(_) => {}
                 Err(e) => {
                     self.growing = None;
+                    self.waiting = false;
                     self.status = format!("can't grow this: {e}");
                 }
             }
         }
         let Some(g) = newest else { return };
+        self.waiting = false;
         if let (Some(gpu), Some(r)) = (&self.gpu, &mut self.renderer) {
             let m = MeshInput { positions: &g.positions, normals: &g.normals, indices: &g.indices, color: WOOD };
             r.set_meshes(&gpu.device, &gpu.queue, &[m]);
         }
         match g.done {
-            None => self.growing = Some(g.growing_level),
-            Some(grown) => {
+            false => self.growing = Some(g.growing_level),
+            true => {
                 self.growing = None;
-                self.grown = grown;
                 self.status = if g.indices.is_empty() {
                     String::new()
                 } else {
@@ -412,6 +450,7 @@ impl World {
             }
             if ui.add_enabled(self.strokes() > 0, egui::Button::new("clear")).clicked() {
                 self.actions = preset_brushes();
+                self.replant();
                 self.changed(&ctx);
             }
             ui.menu_button("examples", |ui| {
@@ -419,6 +458,7 @@ impl World {
                     if ui.button(name).clicked() {
                         if let Some(a) = demo_session(name) {
                             self.actions = a;
+                            self.replant();
                             self.changed(&ctx);
                         }
                         ui.close();
@@ -573,21 +613,26 @@ impl World {
                 });
             }
         }
+        // Growth starts under the pen: the drawing plus the stroke so far,
+        // under the id it will keep, at most every LIVE_EVERY.
+        if response.dragged_by(egui::PointerButton::Primary)
+            && let Some(live) = &self.live
+            && live.samples.len() >= 2
+            && self.live_grown.is_none_or(|t| t.elapsed() >= LIVE_EVERY)
+            && !self.waiting
+        {
+            let mut actions = self.actions.clone();
+            actions.extend(live.actions(self.next_stroke_id()));
+            self.live_grown = Some(Instant::now());
+            self.grow_from(actions, ui.ctx());
+        }
         if response.drag_stopped_by(egui::PointerButton::Primary)
             && let Some(live) = self.live.take()
             && live.samples.len() >= 2
         {
             let id = self.next_stroke_id();
-            let end_tick = live.samples.last().map_or(0, |s| s.tick);
-            self.actions.push(Action::StrokeBegin {
-                stroke_id: id,
-                brush_version_id: live.brush.version(),
-                start_tick: 0,
-                pressure_source: 0,
-                plane: live.plane,
-            });
-            self.actions.push(Action::StrokeSamples { stroke_id: id, samples: live.samples });
-            self.actions.push(Action::StrokeEnd { stroke_id: id, end_tick });
+            self.actions.extend(live.actions(id));
+            self.live_grown = None;
             self.changed(ui.ctx());
         }
     }
@@ -682,29 +727,32 @@ fn project(view_proj: Mat4, rect: Rect, p: Vec3) -> Option<Pos2> {
     Some(pos2(rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(), rect.top() + (0.5 - ndc.y * 0.5) * rect.height()))
 }
 
-/// A drawing to grow, and what had already grown before it changed.
+/// A drawing to grow, on the shared birth clock.
 struct Job {
     generation: u64,
     actions: Vec<Action>,
     level: u32,
     join_views: bool,
-    grown: (HashSet<String>, u32),
+    births: Arc<Mutex<Births>>,
     latest: Arc<AtomicU64>,
 }
 
-/// Each step of growth is shown at least this long, so it reads as growing.
-const STEP: Duration = Duration::from_millis(70);
-/// Steps per level: how smoothly a level extends from its parents.
-const STEPS_PER_LEVEL: u32 = 4;
+/// How long one level takes to grow out of its parent.
+const LEVEL_TIME: Duration = Duration::from_millis(300);
+/// The shortest gap between frames.
+const FRAME: Duration = Duration::from_millis(33);
+/// How often the stroke under the pen starts a new job.
+const LIVE_EVERY: Duration = Duration::from_millis(120);
 
 impl Job {
-    /// Fits and grows the drawing, then meshes it growing into its form, one
-    /// frame per step, sending each. Seeds that were already whole stay whole
-    /// (up to the level they reached), so adding a stroke grows only what it
-    /// adds. Stops early once a newer job has started.
+    /// Fits and grows the drawing, then meshes it as it grows, sending each
+    /// frame until everything is whole. Growth runs on the birth clock: a
+    /// seed's level k starts when it first appeared or when level k-1
+    /// finished, whichever is later, so a new stroke grows only what it adds,
+    /// and a job that replaces another picks up exactly where it was. Stops
+    /// early once a newer job has started.
     fn run(self, send: impl Fn(Frame)) {
         let started = Instant::now();
-        let fail = |e: String| send(Err(e));
         let opts = FitOptions::default();
         let fitted = if self.join_views {
             fit_session(&self.actions, &opts, 0.1).map(|f| (f.description, f.stems.len()))
@@ -713,54 +761,42 @@ impl Job {
         };
         let (description, stems): (Description, usize) = match fitted {
             Ok(d) => d,
-            Err(e) => return fail(e),
+            Err(e) => return send(Err(e)),
         };
-        let seeds: HashSet<String> = description.seeds.iter().map(|s| s.id.clone()).collect();
-        let empty = |done| Grown {
-            generation: self.generation,
-            done,
-            growing_level: 0,
-            positions: Vec::new(),
-            normals: Vec::new(),
-            indices: Vec::new(),
-            seeds: 0,
-            vectors: 0,
-            stems,
-            millis: 0,
-        };
-        if description.seeds.is_empty() {
-            return send(Ok(empty(Some((seeds, self.level)))));
-        }
         let growth = match expand(&description, self.level) {
             Ok(g) => g,
-            Err(e) => return fail(e),
+            Err(e) => return send(Err(e)),
         };
-        let (old_seeds, old_level) = &self.grown;
-        let settled = |v: &Vector| old_seeds.contains(&v.seed) && v.level <= *old_level;
-        let first = growth.all().filter(|v| !settled(v)).map(|v| v.level).min();
-        let mut steps: Vec<(u32, f64)> = match first {
-            Some(lo) => (lo..=self.level)
-                .flat_map(|k| (1..=STEPS_PER_LEVEL).map(move |i| (k, i as f64 / STEPS_PER_LEVEL as f64)))
-                .collect(),
-            None => Vec::new(),
-        };
-        // Nothing new (a level lowered, an undo): just the form as it stands.
-        if steps.is_empty() {
-            steps.push((self.level, 1.0));
+        // When each seed's level starts growing.
+        let mut starts: HashMap<(String, u32), Instant> = HashMap::new();
+        {
+            let Ok(mut births) = self.births.lock() else { return };
+            let mut keys: Vec<(String, u32)> = growth.all().map(|v| (v.seed.clone(), v.level)).collect();
+            keys.sort();
+            keys.dedup();
+            for key in keys {
+                let born = *births.entry(key.clone()).or_insert(started);
+                let after_parent = key.1.checked_sub(1).and_then(|k| starts.get(&(key.0.clone(), k))).map(|&t| t + LEVEL_TIME);
+                starts.insert(key, after_parent.map_or(born, |p| p.max(born)));
+            }
         }
-        let last = steps.len() - 1;
-        for (i, (k, f)) in steps.into_iter().enumerate() {
+        loop {
             if self.latest.load(Ordering::SeqCst) != self.generation {
                 return;
             }
-            let shown = Instant::now();
-            let vectors = stage(&growth, settled, k, ease(f));
+            let now = Instant::now();
+            let share = |v: &Vector| {
+                let start = starts[&(v.seed.clone(), v.level)];
+                ease(now.saturating_duration_since(start).as_secs_f64() / LEVEL_TIME.as_secs_f64())
+            };
+            let vectors = stage_with(&growth, share);
+            let done = vectors.len() == growth.all().count() && growth.all().all(|v| share(v) >= 1.0);
+            let growing_level = growth.all().filter(|v| share(v) < 1.0).map(|v| v.level).min().unwrap_or(self.level);
             let m = mesh(&vectors, &SurfaceOptions { cell: CELL, normals: true, ..Default::default() });
-            let done = (i == last).then(|| (seeds.clone(), self.level));
             send(Ok(Grown {
                 generation: self.generation,
                 done,
-                growing_level: k,
+                growing_level,
                 positions: m.positions.iter().map(|&x| x as f32).collect(),
                 normals: m.normals.unwrap_or_default(),
                 indices: m.indices,
@@ -769,15 +805,17 @@ impl Job {
                 stems,
                 millis: started.elapsed().as_millis(),
             }));
-            if i != last {
-                std::thread::sleep(STEP.saturating_sub(shown.elapsed()));
+            if done {
+                return;
             }
+            std::thread::sleep(FRAME.saturating_sub(now.elapsed()));
         }
     }
 }
 
 /// Fast at first, settling at the end, like a shoot.
 fn ease(f: f64) -> f64 {
+    let f = f.clamp(0.0, 1.0);
     1.0 - (1.0 - f) * (1.0 - f)
 }
 
@@ -820,5 +858,51 @@ mod tests {
             });
             assert_eq!(preset.as_deref(), Some(b.name()));
         }
+    }
+
+    fn run(job: Job) -> Vec<Grown> {
+        let frames = std::sync::Mutex::new(Vec::new());
+        job.run(|f| frames.lock().unwrap().push(f.expect("grows")));
+        frames.into_inner().unwrap()
+    }
+
+    fn job(actions: Vec<Action>, births: &Arc<Mutex<Births>>) -> Job {
+        Job { generation: 1, actions, level: 2, join_views: true, births: births.clone(), latest: Arc::new(AtomicU64::new(1)) }
+    }
+
+    /// Growth runs on one clock across jobs: once grown, a drawing doesn't
+    /// grow again, and a new stroke grows only what it adds.
+    #[test]
+    fn growth_carries_on_across_jobs() {
+        let births: Arc<Mutex<Births>> = Arc::default();
+        let sapling = demo_session("sapling").unwrap();
+        let first = run(job(sapling.clone(), &births));
+        assert!(first.len() > 3, "it grew over {} frames", first.len());
+        assert!(first[0].indices.len() < first.last().unwrap().indices.len(), "it started small");
+        assert!(first.last().unwrap().done);
+        let whole = first.last().unwrap().indices.len();
+
+        let again = run(job(sapling.clone(), &births));
+        assert_eq!(again.len(), 1, "a grown drawing shows whole at once");
+        assert_eq!(again[0].indices.len(), whole);
+
+        // A new ink stroke beside it: the old growth is all there from the
+        // first frame, and only the new stroke grows.
+        let mut more = sapling;
+        let live = Live {
+            brush: Brush::Ink,
+            plane: [0, 0, 0, 65536, 0, 0, 0, 65536, 0],
+            origin: Vec3::ZERO,
+            right: Vec3::X,
+            up: Vec3::Y,
+            samples: (0..40)
+                .map(|i| Sample { tick: i, index: i as u32, pressure: 50000, u: (3.0 * Q) as i64 + i * 800, v: i * 4000, tilt_x: 0, tilt_y: 0, twist: 0, flags: 0 })
+                .collect(),
+            started: Instant::now(),
+        };
+        more.extend(live.actions(99));
+        let grown = run(job(more, &births));
+        assert!(grown.len() > 1, "the new stroke grew");
+        assert!(grown[0].indices.len() >= whole, "nothing old shrank back");
     }
 }
