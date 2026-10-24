@@ -47,7 +47,10 @@ the timeline, and growth level can follow time ("it grew over a season").
      (whole, regional, gradient normals, both pen sessions; `tests/surface.rs`). Pen-up to
      surface is about 95 ms for sapling and 240 ms for lantern, single-threaded
      (`examples/pen_up.rs`), against 236 and 478 ms in the JS spike.
-   - [ ] 019c/020 multi-view
+   - [x] 019c/020 multi-view: `crates/grow/src/views.rs`. Pairing, two-view fusion, any-view fusion,
+     grouping and the session fitter match the spikes bit for bit (`tests/views.rs`). The one
+     exception is a view outside the drawing tolerance: its `(t/r)^4` weight is fdlibm's `pow`
+     in V8 and `(x*x)*(x*x)` here, so it can differ in the last bit (points agree to 1e-12).
 2. **A world pane** in `apps/canvas`: wgpu mesh rendering through `WorldView`. Draw on a
    plane, orbit, draw again, watch it grow.
 3. **Grown objects become points in `tapestry_core`**, so `.tree` rule notes and the

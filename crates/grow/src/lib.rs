@@ -17,12 +17,14 @@
 //! the same vector has the same name however much of the object was grown.
 //!
 //! `vectors` ports spike 015's grower, `strokes` spike 018's stroke fitter
-//! (pen strokes to seeds, knots and mass) and `surface` spike 017's mesher. Their tests check each port
+//! (pen strokes to seeds, knots and mass), `surface` spike 017's mesher and
+//! `views` spikes 019c/020 (several views of a stem fused into one 3D stem). Their tests check each port
 //! against output the JS spike itself wrote (`tests/*.json`).
 
 pub mod strokes;
 pub mod surface;
 pub mod vectors;
+pub mod views;
 
 pub use vectors::{
     Attractor, Description, Growth, Knot, KnotKind, Options, RuleOverrides, Rules, SeedSpec, Vector,
