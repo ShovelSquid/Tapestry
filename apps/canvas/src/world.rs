@@ -187,6 +187,16 @@ impl Orbit {
     }
 }
 
+/// A point on a drawn stroke, under the pointer.
+#[derive(Clone, Copy, Debug)]
+struct Hover {
+    stroke: u32,
+    point: Vec3,
+}
+
+/// How near the pointer must be to a stroke on screen to pick it, in points.
+const PICK: f32 = 14.0;
+
 /// A stroke being drawn.
 struct Live {
     brush: Brush,
@@ -242,6 +252,10 @@ pub struct World {
     show_strokes: bool,
     orbit: Orbit,
     live: Option<Live>,
+    /// The drawn point under the pointer, if it's near a stroke on screen.
+    hover: Option<Hover>,
+    /// Where the camera is turning to look, eased there over a few frames.
+    aim: Option<Vec3>,
     gpu: Option<egui_wgpu::RenderState>,
     renderer: Option<MeshRenderer>,
     texture: Option<egui::TextureId>,
@@ -282,6 +296,8 @@ impl World {
             show_strokes: true,
             orbit: Orbit { target: Vec3::new(0.0, 2.0, 0.0), yaw: 0.6, pitch: 0.35, distance: 11.0 },
             live: None,
+            hover: None,
+            aim: None,
             gpu,
             renderer,
             texture: None,
@@ -431,8 +447,11 @@ impl World {
         self.toolbar(ui);
         ui.add_space(4.0);
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        self.keys(ui, &response);
+        let pointer = response.hover_pos().filter(|_| self.live.is_none() && !response.dragged());
+        self.hover = pointer.and_then(|p| self.pick_stroke(p, rect));
+        self.keys(ui, &response, rect);
         self.navigate(ui, &response, rect);
+        self.ease_aim(ui.ctx());
         let view_proj = self.orbit.camera().view_proj(rect.aspect_ratio().max(1e-3));
         self.draw_input(ui, &response, rect);
 
@@ -441,8 +460,11 @@ impl World {
         if self.show_strokes {
             self.stroke_lines(&painter, rect, view_proj);
         }
+        self.cursors(&painter, rect, view_proj, pointer);
         let hint = if self.strokes() == 0 && self.live.is_none() {
-            "Draw on the grid. Right-drag to turn, scroll to zoom. 1-4 brushes, F/S/T planes, R turns the plane to face you, [ ] move it."
+            "Draw on the grid. Right-drag to turn, scroll to zoom. 1-4 brushes, F/S/T planes, R turns the plane to face you, [ ] move it, C centres it under the pointer."
+        } else if self.hover.is_some() {
+            "C: centre the plane on this stroke"
         } else if let Some(level) = self.growing {
             &format!("growing · level {level}")
         } else {
@@ -531,7 +553,7 @@ impl World {
         self.changed(ctx);
     }
 
-    fn keys(&mut self, ui: &egui::Ui, response: &egui::Response) {
+    fn keys(&mut self, ui: &egui::Ui, response: &egui::Response, rect: Rect) {
         if !response.hovered() || ui.ctx().egui_wants_keyboard_input() {
             return;
         }
@@ -550,6 +572,17 @@ impl World {
             }
             if i.key_pressed(Key::R) && i.modifiers.is_none() {
                 self.face_camera();
+            }
+            if i.key_pressed(Key::C) && i.modifiers.is_none() {
+                // On a stroke: the plane moves there. Elsewhere: it slides
+                // within itself to the point under the pointer.
+                let target = self.hover.map(|h| h.point).or_else(|| {
+                    response.hover_pos().and_then(|p| self.on_plane(p, rect)).map(|(p, _, _)| p)
+                });
+                if let Some(c) = target {
+                    self.sheet.center = c;
+                    self.aim = Some(c);
+                }
             }
             if i.key_pressed(Key::OpenBracket) {
                 self.sheet.center -= self.sheet.normal() * 0.25;
@@ -727,27 +760,92 @@ impl World {
         out
     }
 
-    fn stroke_lines(&self, painter: &egui::Painter, rect: Rect, view_proj: Mat4) {
-        let mut brushes = std::collections::HashMap::new();
-        let mut planes = std::collections::HashMap::new();
+    /// Every finished stroke as world points, with its brush.
+    fn drawn(&self) -> Vec<(u32, Brush, Vec<Vec3>)> {
+        let mut begun = HashMap::new();
         for a in &self.actions {
             if let Action::StrokeBegin { stroke_id, brush_version_id, plane, .. } = a {
-                brushes.insert(*stroke_id, Brush::of_version(*brush_version_id));
-                planes.insert(*stroke_id, *plane);
+                begun.insert(*stroke_id, (Brush::of_version(*brush_version_id), *plane));
             }
         }
-        let point = |plane: &[i64; 9], s: &Sample| {
-            let f = |i: usize| plane[i] as f32 / Q as f32;
-            let (o, r, u) = (Vec3::new(f(0), f(1), f(2)), Vec3::new(f(3), f(4), f(5)), Vec3::new(f(6), f(7), f(8)));
-            o + r * (s.u as f64 / Q) as f32 + u * (s.v as f64 / Q) as f32
-        };
-        for a in &self.actions {
-            if let Action::StrokeSamples { stroke_id, samples } = a
-                && let (Some(b), Some(plane)) = (brushes.get(stroke_id), planes.get(stroke_id))
-            {
-                let pts: Vec<Pos2> = samples.iter().filter_map(|s| project(view_proj, rect, point(plane, s))).collect();
-                painter.add(egui::Shape::line(pts, Line::new(1.5, b.color().gamma_multiply(0.55))));
+        self.actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::StrokeSamples { stroke_id, samples } => {
+                    let (b, plane) = begun.get(stroke_id)?;
+                    let f = |i: usize| plane[i] as f32 / Q as f32;
+                    let (o, r, u) = (Vec3::new(f(0), f(1), f(2)), Vec3::new(f(3), f(4), f(5)), Vec3::new(f(6), f(7), f(8)));
+                    let pts = samples.iter().map(|s| o + r * (s.u as f64 / Q) as f32 + u * (s.v as f64 / Q) as f32).collect();
+                    Some((*stroke_id, *b, pts))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The drawn point nearest the pointer on screen, within `PICK`. Along a
+    /// segment the point is interpolated at the same fraction as on screen,
+    /// close enough for samples a pen's width apart.
+    fn pick_stroke(&self, pos: Pos2, rect: Rect) -> Option<Hover> {
+        let view_proj = self.orbit.camera().view_proj(rect.aspect_ratio().max(1e-3));
+        let mut best: Option<(f32, Hover)> = None;
+        for (id, _, pts) in self.drawn() {
+            for w in pts.windows(2) {
+                let (Some(a), Some(b)) = (project(view_proj, rect, w[0]), project(view_proj, rect, w[1])) else { continue };
+                let ab = b - a;
+                let t = if ab.length_sq() > 0.0 { ((pos - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
+                let d = (a + ab * t).distance(pos);
+                if d <= PICK && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, Hover { stroke: id, point: w[0].lerp(w[1], t) }));
+                }
             }
+        }
+        best.map(|(_, h)| h)
+    }
+
+    /// Turns the camera toward `aim` a little each frame.
+    fn ease_aim(&mut self, ctx: &egui::Context) {
+        let Some(aim) = self.aim else { return };
+        let gap = aim - self.orbit.target;
+        if gap.length() < 1e-3 {
+            self.orbit.target = aim;
+            self.aim = None;
+        } else {
+            self.orbit.target += gap * 0.25;
+            ctx.request_repaint();
+        }
+    }
+
+    /// The plane's centre, the hovered stroke (shown even with strokes
+    /// hidden, so you can see what you're placing against) and where the
+    /// pen would land.
+    fn cursors(&self, painter: &egui::Painter, rect: Rect, view_proj: Mat4, pointer: Option<Pos2>) {
+        let (c, r, u) = self.sheet.frame();
+        let cross = |p: Vec3, size: f32, color: Color32, width: f32| {
+            for axis in [r, u] {
+                if let (Some(a), Some(b)) = (project(view_proj, rect, p - axis * size), project(view_proj, rect, p + axis * size)) {
+                    painter.line_segment([a, b], Line::new(width, color));
+                }
+            }
+        };
+        cross(c, 0.25, crate::DOT.gamma_multiply(0.8), 1.5);
+        if let Some(h) = self.hover {
+            if let Some((_, b, pts)) = self.drawn().into_iter().find(|(id, _, _)| *id == h.stroke) {
+                let line: Vec<Pos2> = pts.iter().filter_map(|&p| project(view_proj, rect, p)).collect();
+                painter.add(egui::Shape::line(line, Line::new(3.0, b.color())));
+            }
+            if let Some(at) = project(view_proj, rect, h.point) {
+                painter.circle_stroke(at, 6.0, Line::new(2.0, crate::DOT));
+            }
+        } else if let Some((p, _, _)) = pointer.and_then(|p| self.on_plane(p, rect)) {
+            cross(p, 0.12, MUTED, 1.0);
+        }
+    }
+
+    fn stroke_lines(&self, painter: &egui::Painter, rect: Rect, view_proj: Mat4) {
+        for (_, b, pts) in self.drawn() {
+            let line: Vec<Pos2> = pts.iter().filter_map(|&p| project(view_proj, rect, p)).collect();
+            painter.add(egui::Shape::line(line, Line::new(1.5, b.color().gamma_multiply(0.55))));
         }
         if let Some(live) = &self.live {
             let pts: Vec<Pos2> = live
@@ -972,5 +1070,29 @@ mod tests {
         let toward_eye = (cam.eye - cam.target).normalize();
         assert!(w.sheet.normal().dot(toward_eye) > 0.999, "the plane faces the eye");
         assert!(w.sheet.right.dot(w.sheet.up).abs() < 1e-6 && (w.sheet.right.length() - 1.0).abs() < 1e-6);
+    }
+
+    /// Pointing at a drawn stroke picks the point under the pointer, from
+    /// any turn of the camera; pointing away picks nothing.
+    #[test]
+    fn the_pointer_picks_the_stroke_point_under_it() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let mut w = World::new(None, true);
+        w.actions = demo_session("lantern").unwrap();
+        for (yaw, pitch) in [(0.6, 0.35), (-1.0, 0.9), (2.2, -0.2)] {
+            w.orbit.yaw = yaw;
+            w.orbit.pitch = pitch;
+            let view_proj = w.orbit.camera().view_proj(rect.aspect_ratio());
+            for (id, _, pts) in w.drawn() {
+                let p = pts[pts.len() / 2];
+                let Some(at) = project(view_proj, rect, p) else { continue };
+                let h = w.pick_stroke(at, rect).expect("a stroke is under the pointer");
+                // Strokes can cross on screen; whichever is picked, the point
+                // is where the pointer is.
+                let seen = project(view_proj, rect, h.point).unwrap();
+                assert!(seen.distance(at) < 1.0, "stroke {id}: picked {:?} at {seen:?}, pointer at {at:?}", h.stroke);
+            }
+        }
+        assert!(w.pick_stroke(pos2(2.0, 2.0), rect).is_none());
     }
 }
