@@ -43,7 +43,10 @@ the timeline, and growth level can follow time ("it grew over a season").
      three presets, regional growth included (`tests/golden.rs`).
    - [x] 018 strokes to seeds: `crates/grow/src/strokes.rs`. It fits the same descriptions and grows the same
      vectors as the spike on both pen sessions (`tests/strokes.rs`).
-   - [ ] 016a/017 surface
+   - [x] 016a/017 surface: `crates/grow/src/surface.rs`. Its meshes are bit-identical to the spike's
+     (whole, regional, gradient normals, both pen sessions; `tests/surface.rs`). Pen-up to
+     surface is about 95 ms for sapling and 240 ms for lantern, single-threaded
+     (`examples/pen_up.rs`), against 236 and 478 ms in the JS spike.
    - [ ] 019c/020 multi-view
 2. **A world pane** in `apps/canvas`: wgpu mesh rendering through `WorldView`. Draw on a
    plane, orbit, draw again, watch it grow.

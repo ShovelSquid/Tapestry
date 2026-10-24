@@ -1,0 +1,258 @@
+{
+ "presets": {
+  "tree": {
+   "3": {
+    "whole": {
+     "sha256": "ea522eaf4bbe4b55eb1f82d1c6f4b42b69d35d948899297981d6f941b4dc20b6",
+     "vertices": 106306,
+     "triangles": 212620,
+     "watertight": true,
+     "stats": {
+      "capsules": 120,
+      "bricks": 10627,
+      "bricksKept": 3562,
+      "crossingCells": 35313,
+      "fieldEvaluations": 455877
+     }
+    },
+    "region": {
+     "center": [
+      0.12778249594355548,
+      4.247940357129164,
+      1.2927865303579904
+     ],
+     "radius": 0.8,
+     "sha256": "e9cfb1823a601395f0c2e4e695ef86efa615cb25e2699d0eadb2aa00acdf4f75",
+     "vertices": 6359,
+     "triangles": 12196,
+     "watertight": false,
+     "stats": {
+      "capsules": 120,
+      "bricks": 10627,
+      "bricksKept": 275,
+      "crossingCells": 2218,
+      "fieldEvaluations": 34958
+     }
+    }
+   },
+   "4": {
+    "whole": {
+     "sha256": "db3110550b9aa385b703cb8947eb583f6b9da6758bb4826490b5d31a513f40ac",
+     "vertices": 149932,
+     "triangles": 299892,
+     "watertight": true,
+     "stats": {
+      "capsules": 363,
+      "bricks": 12286,
+      "bricksKept": 4923,
+      "crossingCells": 50223,
+      "fieldEvaluations": 627661
+     }
+    },
+    "region": {
+     "center": [
+      0.12778249594355548,
+      4.247940357129164,
+      1.2927865303579904
+     ],
+     "radius": 0.8,
+     "sha256": "d1c4f3cf2b52060cd2f935b06c77381ac0121142ced55941baaddf850d7f0a03",
+     "vertices": 8445,
+     "triangles": 16306,
+     "watertight": false,
+     "stats": {
+      "capsules": 363,
+      "bricks": 12286,
+      "bricksKept": 356,
+      "crossingCells": 2961,
+      "fieldEvaluations": 45165
+     }
+    }
+   },
+   "normals_l2": "041e2bb005301b9fb53bfab86982d01421cd0af078d09e48a20c35c55a81d85a"
+  },
+  "bridge": {
+   "3": {
+    "whole": {
+     "sha256": "e655a53eec7910b78f9e2c70f29224cc79348526c9bcc8724105f5732ad58895",
+     "vertices": 66994,
+     "triangles": 133984,
+     "watertight": true,
+     "stats": {
+      "capsules": 81,
+      "bricks": 5720,
+      "bricksKept": 2183,
+      "crossingCells": 21882,
+      "fieldEvaluations": 278595
+     }
+    },
+    "region": {
+     "center": [
+      -1.1879723361363312,
+      1.7919499981921576,
+      0.40491519826347533
+     ],
+     "radius": 0.8,
+     "sha256": "1d1a03daf5986d620e2d357d8de5f337ca0bb5686a0469907903acd0e860c4b6",
+     "vertices": 8662,
+     "triangles": 16972,
+     "watertight": false,
+     "stats": {
+      "capsules": 81,
+      "bricks": 5720,
+      "bricksKept": 347,
+      "crossingCells": 2957,
+      "fieldEvaluations": 43929
+     }
+    }
+   },
+   "4": {
+    "whole": {
+     "sha256": "f8630d40a8d5e87492395e014bcd1baf796d73d5823c031ee075274987ea2f07",
+     "vertices": 93574,
+     "triangles": 187172,
+     "watertight": true,
+     "stats": {
+      "capsules": 189,
+      "bricks": 6533,
+      "bricksKept": 2859,
+      "crossingCells": 30778,
+      "fieldEvaluations": 363908
+     }
+    },
+    "region": {
+     "center": [
+      -1.1879723361363312,
+      1.7919499981921576,
+      0.40491519826347533
+     ],
+     "radius": 0.8,
+     "sha256": "381b1da5ca71ad3db34afb7b5bd76ed3263c9c6a7dfd2ff7f98941f8129bcf00",
+     "vertices": 13191,
+     "triangles": 25810,
+     "watertight": false,
+     "stats": {
+      "capsules": 189,
+      "bricks": 6533,
+      "bricksKept": 454,
+      "crossingCells": 4411,
+      "fieldEvaluations": 57386
+     }
+    }
+   },
+   "normals_l2": "53f181ba789ebd10fa8f4b3e4cfe0ca73a42a250f5e690308976ec6de2ba6f1d"
+  },
+  "coral": {
+   "3": {
+    "whole": {
+     "sha256": "783bc924219b9287c6f9465a75e58872486452af56666db9338acb8ea8969499",
+     "vertices": 69800,
+     "triangles": 139608,
+     "watertight": true,
+     "stats": {
+      "capsules": 135,
+      "bricks": 5465,
+      "bricksKept": 2598,
+      "crossingCells": 23020,
+      "fieldEvaluations": 330215
+     }
+    },
+    "region": {
+     "center": [
+      -1.5104686127666767,
+      3.106727905583735,
+      -0.6314838313981399
+     ],
+     "radius": 0.8,
+     "sha256": "ebbed6f30a55a0e3711a3672404baa2bd26034215759358a2aae6ec320b36fbb",
+     "vertices": 5758,
+     "triangles": 11276,
+     "watertight": false,
+     "stats": {
+      "capsules": 135,
+      "bricks": 5465,
+      "bricksKept": 290,
+      "crossingCells": 1789,
+      "fieldEvaluations": 36800
+     }
+    }
+   },
+   "4": {
+    "whole": {
+     "sha256": "abb7704f157e6ca4778c2d37970f5fddf0857975a31c7f0e2a477239fe09b177",
+     "vertices": 133936,
+     "triangles": 267944,
+     "watertight": true,
+     "stats": {
+      "capsules": 405,
+      "bricks": 7615,
+      "bricksKept": 4403,
+      "crossingCells": 44625,
+      "fieldEvaluations": 557990
+     }
+    },
+    "region": {
+     "center": [
+      -1.5104686127666767,
+      3.106727905583735,
+      -0.6314838313981399
+     ],
+     "radius": 0.8,
+     "sha256": "7ed606a8c3c887b2013e8155d4eae009fc1cdbd70dbce610470c68e61800a34b",
+     "vertices": 12630,
+     "triangles": 24596,
+     "watertight": false,
+     "stats": {
+      "capsules": 405,
+      "bricks": 7615,
+      "bricksKept": 523,
+      "crossingCells": 3958,
+      "fieldEvaluations": 66129
+     }
+    }
+   },
+   "normals_l2": "390547d783c55f7e9aab5233d71fea0cb8a356974cf7bd744fc35bbf39e3035b"
+  }
+ },
+ "sessions": {
+  "sapling": {
+   "sha256": "52425d409ddeba054772ed3b74bf61efe2b0ef5d269c54b05d1ddd25a4f51689",
+   "vertices": 63554,
+   "triangles": 127168,
+   "watertight": true,
+   "stats": {
+    "capsules": 361,
+    "bricks": 4163,
+    "bricksKept": 1746,
+    "crossingCells": 20391,
+    "fieldEvaluations": 222413
+   }
+  },
+  "lantern": {
+   "sha256": "20c62d45580548eed58a6e8b689641cb170f8efd7156c9e5deb7a3b2d6998780",
+   "vertices": 132728,
+   "triangles": 265664,
+   "watertight": true,
+   "stats": {
+    "capsules": 739,
+    "bricks": 9052,
+    "bricksKept": 3716,
+    "crossingCells": 43619,
+    "fieldEvaluations": 473552
+   }
+  }
+ },
+ "control": {
+  "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "vertices": 0,
+  "triangles": 0,
+  "watertight": true,
+  "stats": {
+   "capsules": 363,
+   "bricks": 12286,
+   "bricksKept": 0,
+   "crossingCells": 0,
+   "fieldEvaluations": 12286
+  }
+ }
+}
