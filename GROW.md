@@ -51,8 +51,18 @@ the timeline, and growth level can follow time ("it grew over a season").
      grouping and the session fitter match the spikes bit for bit (`tests/views.rs`). The one
      exception is a view outside the drawing tolerance: its `(t/r)^4` weight is fdlibm's `pow`
      in V8 and `(x*x)*(x*x)` here, so it can differ in the last bit (points agree to 1e-12).
-2. **A world pane** in `apps/canvas`: wgpu mesh rendering through `WorldView`. Draw on a
-   plane, orbit, draw again, watch it grow.
+2. **A world pane** in `apps/canvas`. Draw on a plane, orbit, draw again, watch it grow.
+   - [x] `World` in the Cmd-K palette (`apps/canvas/src/world.rs`). Brushes ink, lead, clay, rust
+     (1-4); front, side and top planes (F/S/T, `[` `]` move the plane); right-drag turns, shift
+     right-drag pans, scroll zooms; growth level, join views, undo, clear, examples. Each pen-up
+     regrows on a thread. The drawing is kept in `~/.local/state/tapestry/world/drawing.json`
+     until step 4 gives it a note.
+   - [x] `MeshRenderer` in `crates/render`: lit meshes and depth-tested guide lines, offscreen
+     like the blobs (`examples/grown.rs` renders the demos to PNG).
+   - [ ] Drawing by hand hasn't been tried yet; the pen-to-plane mapping is covered by a
+     round-trip test. Screenshots: `TAPESTRY_FILL=world TAPESTRY_WORLD=sapling
+     TAPESTRY_SHOT=out.png:4`.
+   - Not yet through `WorldView`: grown objects aren't points in a world until step 3.
 3. **Grown objects become points in `tapestry_core`**, so `.tree` rule notes and the
    timeline act on them.
 4. **A world is a vault folder.** Each object's note card sits on the canvas; click it to fly
@@ -69,3 +79,9 @@ the timeline, and growth level can follow time ("it grew over a season").
    automatically at first; a rust stroke makes a knot, and a link only shows it.
 3. **Is growth tied to time?** Should the default be fully grown at once, or grow over the
    timeline as strokes land?
+4. **Is a stroke on a new plane a new stem or another view?** Spike 018's lantern draws four
+   stems on two planes; spike 020's automatic grouping reads a front and a side stroke as two
+   views of one stem and grows two. Both are reasonable readings of the same strokes. Options:
+   automatic (today, "join views" on), explicit (select a stem, then draw its other view), or
+   automatic with a per-stem "split" to undo a wrong join. Proposed: explicit, with automatic
+   as a toggle.

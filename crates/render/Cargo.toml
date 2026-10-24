@@ -13,3 +13,5 @@ wgpu = "30"
 png = "0.18.1"
 pollster = "1.0.1"
 tapestry-mock = { path = "../mock" }
+tapestry-grow = { path = "../grow" }
+serde_json = "1.0.151"

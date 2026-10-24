@@ -362,3 +362,32 @@ pub fn fit_strokes(actions: &[Action], opts: &FitOptions) -> Result<(Description
     let description = Description { seeds, knots, attractors, rules: opts.rules.clone(), fanout: Some(64) };
     Ok((description, fit))
 }
+
+/// Spike 018's synthetic pen sessions as action lists, for demos: `sapling`
+/// (a trunk, two limbs, a ground line, mass above and a rust knot, all on
+/// one plane) and `lantern` (stems on two planes inside a ring).
+pub fn demo_session(name: &str) -> Option<Vec<Action>> {
+    let text = match name {
+        "sapling" => include_str!("../demo/sapling.json"),
+        "lantern" => include_str!("../demo/lantern.json"),
+        _ => return None,
+    };
+    Some(serde_json::from_str(text).expect("demo sessions parse"))
+}
+
+/// data-drawing's four brush presets (`sim/include/ddsim/presets.hpp`), with
+/// the identity pressure curve: ink 1, rust 2, clay 3, lead 4.
+pub fn preset_brushes() -> Vec<Action> {
+    let curve: Vec<i64> = (0..17).map(|i| if i == 16 { 65535 } else { i * 4096 }).collect();
+    [(1, "ink", 4294967296, 3221225472, 2147483648), (2, "rust", 17179869184, 3865470566, 1932735283), (3, "clay", 68719476736, 4724464025, 1717986918), (4, "lead", 274877906944, 5583457485, 1503238553)]
+        .into_iter()
+        .map(|(id, description, mass_raw, radius_raw, spacing_raw)| Action::DefineBrush {
+            brush_version_id: id,
+            description: description.into(),
+            mass_raw,
+            radius_raw,
+            spacing_raw,
+            curve: curve.clone(),
+        })
+        .collect()
+}

@@ -136,3 +136,14 @@ fn an_unfinished_stroke_is_not_fitted() {
     open.remove(last);
     assert_eq!(read_actions(&open).unwrap().len() + 1, read_actions(&actions).unwrap().len());
 }
+
+#[test]
+fn demo_sessions_and_preset_brushes_are_the_spikes() {
+    let g = golden();
+    for name in ["sapling", "lantern"] {
+        let demo = tapestry_grow::strokes::demo_session(name).unwrap();
+        same(&serde_json::to_value(&demo).unwrap(), &g["sessions"][name]["actions"], name);
+        let brushes: Vec<Action> = demo.iter().filter(|a| matches!(a, Action::DefineBrush { .. })).cloned().collect();
+        assert_eq!(brushes, tapestry_grow::strokes::preset_brushes(), "{name}");
+    }
+}

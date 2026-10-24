@@ -1,4 +1,5 @@
-//! Splat renderer, level L0 for now: one ellipsoid per point (log 0004).
+//! Splat renderer, level L0 for now: one ellipsoid per point (log 0004),
+//! and plain lit meshes for grown surfaces (`MeshRenderer`).
 //!
 //! Appearance only. It draws what it is given into its own offscreen texture
 //! and knows nothing about where the world came from or what UI shows it.
@@ -7,9 +8,12 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
 use tapestry_view::{Frame, resolve};
 
+mod mesh;
+pub use mesh::{MeshInput, MeshRenderer};
+
 /// Format of the texture [`BlobRenderer::render`] draws into.
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// One ellipsoid to draw, in world space.
 #[derive(Clone, Copy, Debug)]
@@ -38,10 +42,10 @@ impl Camera {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Globals {
-    view_proj: [[f32; 4]; 4],
-    eye: [f32; 4],
-    light_dir: [f32; 4],
+pub(crate) struct Globals {
+    pub(crate) view_proj: [[f32; 4]; 4],
+    pub(crate) eye: [f32; 4],
+    pub(crate) light_dir: [f32; 4],
 }
 
 #[repr(C)]
@@ -82,11 +86,94 @@ impl From<&Instance> for InstanceRaw {
     }
 }
 
-struct Target {
-    size: [u32; 2],
-    texture: wgpu::Texture,
-    color: wgpu::TextureView,
-    depth: wgpu::TextureView,
+/// An offscreen colour and depth pair that a host shows as a texture.
+pub(crate) struct Target {
+    pub(crate) size: [u32; 2],
+    pub(crate) texture: wgpu::Texture,
+    pub(crate) color: wgpu::TextureView,
+    pub(crate) depth: wgpu::TextureView,
+}
+
+impl Target {
+    pub(crate) fn new(device: &wgpu::Device, size: [u32; 2], label: &str) -> Self {
+        let make = |what: &str, format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(&format!("{label} {what}")),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let texture = make(
+            "color",
+            COLOR_FORMAT,
+            usage | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        );
+        Target {
+            size,
+            color: texture.create_view(&Default::default()),
+            texture,
+            depth: make("depth", DEPTH_FORMAT, usage).create_view(&Default::default()),
+        }
+    }
+
+    /// Reads the last rendered image back as tightly packed sRGB RGBA8 rows.
+    /// Blocks until the GPU is done. Meant for snapshots and tests, not per frame.
+    pub(crate) fn read_pixels(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<([u32; 2], Vec<u8>)> {
+        let target = self;
+        let [w, h] = target.size;
+        let row = w * 4;
+        let padded =
+            row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (padded * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.expect("readback mapping failed"));
+        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        let data = buffer.slice(..).get_mapped_range().ok()?;
+        let pixels = data
+            .chunks(padded as usize)
+            .flat_map(|r| &r[..row as usize])
+            .copied()
+            .collect();
+        Some(([w, h], pixels))
+    }
 }
 
 pub struct BlobRenderer {
@@ -208,34 +295,7 @@ impl BlobRenderer {
         if self.target.as_ref().is_some_and(|t| t.size == size) {
             return false;
         }
-        let make = |label, format, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: size[0],
-                    height: size[1],
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let texture = make(
-            "blob color",
-            COLOR_FORMAT,
-            usage | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-        );
-        self.target = Some(Target {
-            size,
-            color: texture.create_view(&Default::default()),
-            texture,
-            depth: make("blob depth", DEPTH_FORMAT, usage).create_view(&Default::default()),
-        });
+        self.target = Some(Target::new(device, size, "blob"));
         true
     }
 
@@ -318,45 +378,6 @@ impl BlobRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Option<([u32; 2], Vec<u8>)> {
-        let target = self.target.as_ref()?;
-        let [w, h] = target.size;
-        let row = w * 4;
-        let padded =
-            row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("blob readback"),
-            size: (padded * h) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            target.texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: Some(h),
-                },
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit([encoder.finish()]);
-        buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, |r| r.expect("readback mapping failed"));
-        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
-        let data = buffer.slice(..).get_mapped_range().ok()?;
-        let pixels = data
-            .chunks(padded as usize)
-            .flat_map(|r| &r[..row as usize])
-            .copied()
-            .collect();
-        Some(([w, h], pixels))
+        self.target.as_ref()?.read_pixels(device, queue)
     }
 }

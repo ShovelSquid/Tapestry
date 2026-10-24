@@ -22,6 +22,7 @@ mod term;
 mod trail;
 mod translate;
 mod vault_host;
+mod world;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -164,6 +165,7 @@ enum Tab {
     Files,
     Terminals,
     Notes,
+    World,
     File(PathBuf),
 }
 
@@ -235,6 +237,8 @@ struct App {
     goto: Option<String>,
     /// The notes pane: writing that isn't rules.
     notebook: notes::Notes,
+    /// Strokes on planes, grown into 3D objects.
+    world_pane: world::World,
     highlights: highlight::Highlights,
     /// Brush marks drawn over any pane.
     marks: marks::Marks,
@@ -361,6 +365,7 @@ impl App {
             research,
             goto: std::env::var("TAPESTRY_GOTO").ok(),
             notebook: notes::Notes::new(&world),
+            world_pane: world::World::new(cc.wgpu_render_state.clone(), fresh_start()),
             highlights: highlight::Highlights::new(&cc.egui_ctx),
             marks: marks::Marks::new(),
             tabnote: tabnote::TabNote::default(),
@@ -1833,7 +1838,8 @@ impl App {
             | shell::PaletteAction::OpenRules
             | shell::PaletteAction::OpenFiles
             | shell::PaletteAction::OpenTerminals
-            | shell::PaletteAction::OpenNotes => {}
+            | shell::PaletteAction::OpenNotes
+            | shell::PaletteAction::OpenWorld => {}
         }
         self.destination = next;
     }
@@ -1936,6 +1942,7 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(12, 0))
                     .show(ui, |ui| self.notebook.ui(ui));
             }
+            Tab::World => self.world_pane.ui(ui),
             Tab::File(path) => {
                 let path = path.clone();
                 self.ide.editor_ui(ui, &path);
