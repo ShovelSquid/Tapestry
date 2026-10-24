@@ -7,6 +7,7 @@ The Rust workspace for the narrative engine. The design lives on the `ws/writing
 world/rules     The canvas's rule notes, one .tree file each (log 0009). Edit them live.
 crates/canvas   Paint with particles (ink, water, trees, fire) that keep living; rule notes (log 0009).
 apps/canvas     The canvas app: palette, rule notes, and a timeline of keyframes.
+crates/grow     Objects stored as the rules that grow them: seeds, knots, rules (GROW.md).
 crates/core     The engine: keys, rules, a pure simulate(), history, and the gap report.
 crates/dungeon  First demo (log 0008): a rule pack, a world written as keys, perception, a game loop.
 apps/dungeon    Play the dungeon in a terminal.

@@ -1,0 +1,64 @@
+# ws/grow: objects that grow while you paint them
+
+Branched from `ws/core` at 299de66 on 2026-10-24. This is the home of Tapestry's 3D world
+generation and the prototype loop that joins notes, drawing, rules, time and agents.
+
+## The loop
+
+> Write a note → paint a thing from one or more angles → it grows into a 3D object in a
+> world → rule notes make it sway, burn or bloom → scrub time → Claude can do all of it
+> from a terminal card.
+
+## An object is a note plus its growth
+
+Every object in a world is two things that travel together:
+
+- **The note**: plain Markdown in the vault, like every other note. Its prose says what the
+  object is ("an old oak leaning toward the river"). Its frontmatter places it in the world
+  and holds rule overrides (`spread`, `tropism` and so on, the `Rules` in `crates/grow`). Its
+  `[[links]]` are relationships, and a described link to another object can become a knot.
+- **The growth**: the inputs that physically make the object. These are pen strokes
+  (data-drawing's action list: a plane frame per stroke, samples with pressure, a brush per
+  stroke) plus any hand-placed seeds. Everything else is regrown from them and never stored:
+  seeds, vectors, the surface, the mesh (spec principle: store inputs, not outputs).
+
+The brush decides what a stroke means (spike 018):
+
+| Brush | Becomes | Does |
+|---|---|---|
+| ink | stem | grows branches |
+| lead | anchor | takes part in forces, never grows (ground, wall, skeleton) |
+| clay | mass | attractors the growth reaches for |
+| rust | knot | a drawn relationship between two stems |
+
+Painting *is* growing: each stroke is a key at a moment, so the object's growth replays on
+the timeline, and growth level can follow time ("it grew over a season").
+
+## Build order
+
+1. **`crates/grow`, headless.** Port spikes 015 (grower), 018 (strokes to seeds), 019c/020
+   (multi-view stems), 016a/017 (SDF surface and narrow-band meshing). Every port is checked
+   against hashes the JS spike wrote.
+   - [x] 015 grower: `crates/grow/src/vectors.rs`. It matches the spike at levels 0-6 on all
+     three presets, regional growth included (`tests/golden.rs`).
+   - [ ] 018 strokes to seeds
+   - [ ] 016a/017 surface
+   - [ ] 019c/020 multi-view
+2. **A world pane** in `apps/canvas`: wgpu mesh rendering through `WorldView`. Draw on a
+   plane, orbit, draw again, watch it grow.
+3. **Grown objects become points in `tapestry_core`**, so `.tree` rule notes and the
+   timeline act on them.
+4. **A world is a vault folder.** Each object's note card sits on the canvas; click it to fly
+   to the object, and edit the note to change its rules.
+5. **World verbs for agents** in `vault-mcp`: `grow`, `place`, `look`.
+
+## Open questions for Kaelen
+
+1. **Where the strokes live.** A sidecar next to the note (`Oak.md` + `Oak.grow`, binary or
+   JSON action list) keeps the note readable in Obsidian. The other option is a fenced block
+   inside the note, which keeps one file per object. Proposed: the sidecar.
+2. **Which links become knots.** All described links between two objects, or only ones whose
+   description reads as a relationship ("leans toward", "grows away from")? Proposed: none
+   automatically at first; a rust stroke makes a knot, and a link only shows it.
+3. **Is growth tied to time?** Should the default be fully grown at once, or grow over the
+   timeline as strokes land?

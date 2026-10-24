@@ -1,0 +1,401 @@
+{
+ "presets": {
+  "tree": {
+   "seeds": [
+    {
+     "id": "trunk",
+     "start": [
+      0,
+      0,
+      0
+     ],
+     "dir": [
+      0,
+      1,
+      0
+     ],
+     "len": 3.2,
+     "radius": 0.28
+    },
+    {
+     "id": "limbL",
+     "start": [
+      0,
+      1.9,
+      0
+     ],
+     "dir": [
+      -0.8,
+      0.9,
+      0.2
+     ],
+     "len": 2,
+     "radius": 0.16
+    },
+    {
+     "id": "limbR",
+     "start": [
+      0,
+      2.3,
+      0
+     ],
+     "dir": [
+      0.7,
+      0.9,
+      -0.3
+     ],
+     "len": 1.8,
+     "radius": 0.15
+    }
+   ],
+   "knots": [
+    {
+     "from": "limbL",
+     "to": "limbR",
+     "type": "repel",
+     "w": 0.6
+    },
+    {
+     "from": "limbR",
+     "to": "limbL",
+     "type": "repel",
+     "w": 0.6
+    }
+   ],
+   "attractors": [
+    {
+     "p": [
+      0,
+      9,
+      0
+     ],
+     "w": 0.3
+    }
+   ],
+   "rules": {
+    "branching": [
+     3,
+     3,
+     3,
+     3,
+     2,
+     2
+    ],
+    "spread": 0.95,
+    "tropism": [
+     0,
+     0.1,
+     0
+    ]
+   }
+  },
+  "coral": {
+   "seeds": [
+    {
+     "id": "stalk0",
+     "start": [
+      -0.3,
+      0,
+      0
+     ],
+     "dir": [
+      -0.7,
+      1,
+      -0.1
+     ],
+     "len": 1.6,
+     "radius": 0.1
+    },
+    {
+     "id": "stalk1",
+     "start": [
+      -0.15,
+      0,
+      0
+     ],
+     "dir": [
+      -0.35,
+      1,
+      -0.05
+     ],
+     "len": 1.6,
+     "radius": 0.1
+    },
+    {
+     "id": "stalk2",
+     "start": [
+      0,
+      0,
+      0
+     ],
+     "dir": [
+      0,
+      1,
+      0
+     ],
+     "len": 1.6,
+     "radius": 0.1
+    },
+    {
+     "id": "stalk3",
+     "start": [
+      0.15,
+      0,
+      0
+     ],
+     "dir": [
+      0.35,
+      1,
+      0.05
+     ],
+     "len": 1.6,
+     "radius": 0.1
+    },
+    {
+     "id": "stalk4",
+     "start": [
+      0.3,
+      0,
+      0
+     ],
+     "dir": [
+      0.7,
+      1,
+      0.1
+     ],
+     "len": 1.6,
+     "radius": 0.1
+    }
+   ],
+   "knots": [],
+   "rules": {
+    "branching": [
+     2,
+     3,
+     3,
+     3,
+     2,
+     2
+    ],
+    "spread": 0.7,
+    "repel": 1.6,
+    "align": 0.05,
+    "tropism": [
+     0,
+     0.18,
+     0
+    ],
+    "lenRatio": 0.72,
+    "curvature": 0.5
+   }
+  },
+  "bridge": {
+   "seeds": [
+    {
+     "id": "west",
+     "start": [
+      -3,
+      0,
+      0
+     ],
+     "dir": [
+      0.15,
+      1,
+      0
+     ],
+     "len": 2.2,
+     "radius": 0.18
+    },
+    {
+     "id": "east",
+     "start": [
+      3,
+      0,
+      0
+     ],
+     "dir": [
+      -0.15,
+      1,
+      0
+     ],
+     "len": 2.2,
+     "radius": 0.18
+    },
+    {
+     "id": "base",
+     "start": [
+      -3,
+      0,
+      0
+     ],
+     "dir": [
+      1,
+      0,
+      0
+     ],
+     "len": 6,
+     "radius": 0.06,
+     "grow": false
+    }
+   ],
+   "knots": [
+    {
+     "from": "west",
+     "to": "east",
+     "type": "attract",
+     "w": 1.6
+    },
+    {
+     "from": "east",
+     "to": "west",
+     "type": "attract",
+     "w": 1.6
+    }
+   ],
+   "rules": {
+    "branching": [
+     3,
+     3,
+     3,
+     2,
+     2,
+     2
+    ],
+    "spread": 0.6,
+    "tropism": [
+     0,
+     0.05,
+     0
+    ],
+    "lenRatio": 0.68
+   }
+  }
+ },
+ "expand": {
+  "tree": {
+   "0": {
+    "vectors": 3,
+    "sha256": "4377cfb04dd1d627ea8afa8c716f2f740e239dd0cef09bf9b229ee4414b33868"
+   },
+   "1": {
+    "vectors": 12,
+    "sha256": "1e5a45e32f05fb4352b844b5d0b0bfc6b014d5240e8ea51f82cd89f26131be60"
+   },
+   "2": {
+    "vectors": 39,
+    "sha256": "30099347269231684fe78f786fadf2d966685b37f7adb7ab714070cb6831eb51"
+   },
+   "3": {
+    "vectors": 120,
+    "sha256": "8b883951ca40f5dea18b19b351791102fe85f55b631b9d3a47175cc337202c56"
+   },
+   "4": {
+    "vectors": 363,
+    "sha256": "a7a302f39bdb95f4a648c2593d91cbae60fdc82ec090cdfc491a4f2affe3a28d"
+   },
+   "5": {
+    "vectors": 849,
+    "sha256": "d8146d5207b156da2fecd377dfa6ec8c5676c2c5f92958845ad14e9e434452ea"
+   },
+   "6": {
+    "vectors": 1821,
+    "sha256": "2c5aa1ad28273b9376caed9bfea68eca80c4b846f23254237f537097c7f247ce"
+   }
+  },
+  "coral": {
+   "0": {
+    "vectors": 5,
+    "sha256": "15ce1221853a200bb7e03baaf2377be9d68df69a59d747c2bec81b6e3a059bf7"
+   },
+   "1": {
+    "vectors": 15,
+    "sha256": "4b0ce00a4c5cead3813189bc9a6c3591dc5ce1a4cd0eaa1098eb3aea2f0e94a3"
+   },
+   "2": {
+    "vectors": 45,
+    "sha256": "59b0c11adfb4d2cf613953a5c2bbea11cf81177337605de0c62da845e544855d"
+   },
+   "3": {
+    "vectors": 135,
+    "sha256": "8138014064fe4ae535827b5ee5ba5da4daed9ad0a1fe74c6c3ebddc1f5a82315"
+   },
+   "4": {
+    "vectors": 405,
+    "sha256": "dd4006e3440825f06c63b94d7550b1d862f92d39e41db8f4f2641882d6f17cc9"
+   },
+   "5": {
+    "vectors": 945,
+    "sha256": "28c6b6f1d9ff103f37623a48e66a28cf222af0d6f5d55d072c42d09d894948ee"
+   },
+   "6": {
+    "vectors": 2025,
+    "sha256": "8a6bc60333604e2953d097db8be77ba678db5f41c51e177abe84b280db583ffe"
+   }
+  },
+  "bridge": {
+   "0": {
+    "vectors": 3,
+    "sha256": "81c1df5517bebe124427db5e0f2ec90320729e7a868fc023f0f771cba4d7db2a"
+   },
+   "1": {
+    "vectors": 9,
+    "sha256": "72d7e2615e684ba44c11c83d5ff3b513497099f7f1cd1d50554b85742c395896"
+   },
+   "2": {
+    "vectors": 27,
+    "sha256": "c13a4166824bdc97275f724435642df0aafa0d062317909c37329a3a3f504d56"
+   },
+   "3": {
+    "vectors": 81,
+    "sha256": "eb748459d9460e645fad8928150b6e49d01d1e0c3fc94812afd825788d2b779d"
+   },
+   "4": {
+    "vectors": 189,
+    "sha256": "90b2e081c18b77fcabae93db9fc601d410d3f6759c99a563db504777d96ca3b5"
+   },
+   "5": {
+    "vectors": 405,
+    "sha256": "4a8238ae4b3c7e6722fd7d37154547f92f34da22321096e5d3e1104031ff5937"
+   },
+   "6": {
+    "vectors": 837,
+    "sha256": "6bb505155b17bfdd290da77255b6b1e15d698baba706b0a446402da71425359e"
+   }
+  }
+ },
+ "region": {
+  "tree": {
+   "level": 5,
+   "center": [
+    -0.8362332510256542,
+    3.9261832456978145,
+    -0.08154984184054165
+   ],
+   "radius": 0.5614154846904014,
+   "vectors": 479,
+   "sha256": "2fd511d3b8a77f8e45d154a1897095dcfe1bc99cadd2b48c322e9c76d3f529d3"
+  },
+  "coral": {
+   "level": 5,
+   "center": [
+    -1.0407275787895114,
+    2.6711667793871765,
+    -0.9625184477713603
+   ],
+   "radius": 0.7450348742259485,
+   "vectors": 635,
+   "sha256": "738c21f567145e9b730c00221de6dd4060b34bea329fc8fe10b2ea1aadff39d4"
+  },
+  "bridge": {
+   "level": 5,
+   "center": [
+    -0.9256870169886557,
+    3.0713214453267637,
+    -0.31703904259483245
+   ],
+   "radius": 0.802414693374464,
+   "vectors": 401,
+   "sha256": "d0f2fcee126e5c0ecf5653f64a1d990b25b6ac156ccfd44103ff4ac40bb8b436"
+  }
+ }
+}
