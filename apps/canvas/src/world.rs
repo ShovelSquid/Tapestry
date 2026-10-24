@@ -8,12 +8,15 @@
 //! for, and rust ties two stems together. Strokes of one stem drawn on
 //! different planes fuse into one 3D stem when "join views" is on.
 //!
-//! Growing runs on a thread after each pen-up; the pane keeps drawing the
-//! last surface until the new one lands.
+//! Growing runs on a thread after each pen-up and is shown as it happens:
+//! each level extends from its parents over a few frames. Only what a new
+//! stroke adds grows; what was already whole stays.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::mpsc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke as Line, pos2, vec2};
 use eframe::{egui_wgpu, wgpu};
@@ -21,7 +24,7 @@ use glam::{Mat4, Vec3, Vec4Swizzles};
 use tapestry_grow::strokes::{Action, FitOptions, Sample, demo_session, fit_strokes, preset_brushes};
 use tapestry_grow::surface::{SurfaceOptions, mesh};
 use tapestry_grow::views::fit_session;
-use tapestry_grow::{Description, expand};
+use tapestry_grow::{Description, Vector, expand, stage};
 use tapestry_render::{Camera, MeshInput, MeshRenderer};
 
 use crate::{FAINT, INK, MUTED};
@@ -159,12 +162,17 @@ struct Live {
     started: Instant,
 }
 
-/// What a growth job sends back.
-type Job = Result<Grown, String>;
+/// What a growth job sends: a frame, or why it can't grow the drawing.
+type Frame = Result<Grown, String>;
 
-/// What a growth job made.
+/// One frame of a growth job: the surface as it stands, and on the last
+/// frame, which seeds and level are now whole.
 struct Grown {
     generation: u64,
+    /// The last frame; `seeds` and `level` say what is now fully grown.
+    done: Option<(HashSet<String>, u32)>,
+    /// The level growing in this frame.
+    growing_level: u32,
     positions: Vec<f32>,
     normals: Vec<f32>,
     indices: Vec<u32>,
@@ -188,9 +196,14 @@ pub struct World {
     gpu: Option<egui_wgpu::RenderState>,
     renderer: Option<MeshRenderer>,
     texture: Option<egui::TextureId>,
-    jobs: (mpsc::Sender<Job>, mpsc::Receiver<Job>),
+    jobs: (mpsc::Sender<Frame>, mpsc::Receiver<Frame>),
     generation: u64,
-    growing: bool,
+    /// The newest job's generation, so overtaken jobs stop meshing.
+    latest: Arc<AtomicU64>,
+    growing: Option<u32>,
+    /// Seeds already fully grown, and to which level: they don't grow again
+    /// when a stroke is added, only what's new does.
+    grown: (HashSet<String>, u32),
     status: String,
     /// Where the drawing is kept between runs; `None` on a fresh or
     /// screenshot run, which must never write over the user's.
@@ -220,7 +233,9 @@ impl World {
             texture: None,
             jobs: mpsc::channel(),
             generation: 0,
-            growing: false,
+            latest: Arc::new(AtomicU64::new(0)),
+            growing: None,
+            grown: (HashSet::new(), 0),
             status: String::new(),
             save_to,
         };
@@ -276,46 +291,62 @@ impl World {
 
     fn regrow(&mut self, ctx: &egui::Context) {
         self.generation += 1;
-        self.growing = true;
-        let generation = self.generation;
-        let actions = self.actions.clone();
-        let (level, join) = (self.level, self.join_views);
+        self.latest.store(self.generation, Ordering::SeqCst);
+        self.growing = Some(0);
+        let job = Job {
+            generation: self.generation,
+            actions: self.actions.clone(),
+            level: self.level,
+            join_views: self.join_views,
+            grown: self.grown.clone(),
+            latest: self.latest.clone(),
+        };
         let tx = self.jobs.0.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(grow(generation, &actions, level, join));
-            ctx.request_repaint();
+            job.run(|frame| {
+                let _ = tx.send(frame);
+                ctx.request_repaint();
+            })
         });
     }
 
-    /// Takes in finished growth; a job overtaken by a newer drawing is dropped.
+    /// Takes in growth frames, keeping the newest; frames from a job that a
+    /// newer drawing overtook are dropped.
     fn poll(&mut self) {
+        let mut newest = None;
         while let Ok(result) = self.jobs.1.try_recv() {
             match result {
-                Ok(g) if g.generation == self.generation => {
-                    self.growing = false;
-                    self.status = if g.indices.is_empty() {
-                        String::new()
-                    } else {
-                        let stems = if g.stems > 0 { format!(" · {} joined stems", g.stems) } else { String::new() };
-                        format!(
-                            "{} seeds · {} vectors · {}k triangles{stems} · grown in {} ms",
-                            g.seeds,
-                            g.vectors,
-                            g.indices.len() / 3 / 1000,
-                            g.millis
-                        )
-                    };
-                    if let (Some(gpu), Some(r)) = (&self.gpu, &mut self.renderer) {
-                        let m = MeshInput { positions: &g.positions, normals: &g.normals, indices: &g.indices, color: WOOD };
-                        r.set_meshes(&gpu.device, &gpu.queue, &[m]);
-                    }
-                }
+                Ok(g) if g.generation == self.generation => newest = Some(g),
                 Ok(_) => {}
                 Err(e) => {
-                    self.growing = false;
+                    self.growing = None;
                     self.status = format!("can't grow this: {e}");
                 }
+            }
+        }
+        let Some(g) = newest else { return };
+        if let (Some(gpu), Some(r)) = (&self.gpu, &mut self.renderer) {
+            let m = MeshInput { positions: &g.positions, normals: &g.normals, indices: &g.indices, color: WOOD };
+            r.set_meshes(&gpu.device, &gpu.queue, &[m]);
+        }
+        match g.done {
+            None => self.growing = Some(g.growing_level),
+            Some(grown) => {
+                self.growing = None;
+                self.grown = grown;
+                self.status = if g.indices.is_empty() {
+                    String::new()
+                } else {
+                    let stems = if g.stems > 0 { format!(" · {} joined stems", g.stems) } else { String::new() };
+                    format!(
+                        "{} seeds · {} vectors · {}k triangles{stems} · grew in {:.1} s",
+                        g.seeds,
+                        g.vectors,
+                        g.indices.len() / 3 / 1000,
+                        g.millis as f64 / 1000.0
+                    )
+                };
             }
         }
     }
@@ -341,8 +372,8 @@ impl World {
         }
         let hint = if self.strokes() == 0 && self.live.is_none() {
             "Draw on the grid. Right-drag to turn, scroll to zoom. 1-4 brushes, F/S/T planes, [ ] move the plane."
-        } else if self.growing {
-            "growing…"
+        } else if let Some(level) = self.growing {
+            &format!("growing · level {level}")
         } else {
             &self.status
         };
@@ -651,31 +682,103 @@ fn project(view_proj: Mat4, rect: Rect, p: Vec3) -> Option<Pos2> {
     Some(pos2(rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(), rect.top() + (0.5 - ndc.y * 0.5) * rect.height()))
 }
 
-/// Fit, grow and surface a drawing (the pen-up path).
-fn grow(generation: u64, actions: &[Action], level: u32, join_views: bool) -> Result<Grown, String> {
-    let started = Instant::now();
-    let opts = FitOptions::default();
-    let (description, stems): (Description, usize) = if join_views {
-        let fit = fit_session(actions, &opts, 0.1)?;
-        (fit.description, fit.stems.len())
-    } else {
-        (fit_strokes(actions, &opts)?.0, 0)
-    };
-    if description.seeds.is_empty() {
-        return Ok(Grown { generation, positions: Vec::new(), normals: Vec::new(), indices: Vec::new(), seeds: 0, vectors: 0, stems, millis: 0 });
+/// A drawing to grow, and what had already grown before it changed.
+struct Job {
+    generation: u64,
+    actions: Vec<Action>,
+    level: u32,
+    join_views: bool,
+    grown: (HashSet<String>, u32),
+    latest: Arc<AtomicU64>,
+}
+
+/// Each step of growth is shown at least this long, so it reads as growing.
+const STEP: Duration = Duration::from_millis(70);
+/// Steps per level: how smoothly a level extends from its parents.
+const STEPS_PER_LEVEL: u32 = 4;
+
+impl Job {
+    /// Fits and grows the drawing, then meshes it growing into its form, one
+    /// frame per step, sending each. Seeds that were already whole stay whole
+    /// (up to the level they reached), so adding a stroke grows only what it
+    /// adds. Stops early once a newer job has started.
+    fn run(self, send: impl Fn(Frame)) {
+        let started = Instant::now();
+        let fail = |e: String| send(Err(e));
+        let opts = FitOptions::default();
+        let fitted = if self.join_views {
+            fit_session(&self.actions, &opts, 0.1).map(|f| (f.description, f.stems.len()))
+        } else {
+            fit_strokes(&self.actions, &opts).map(|f| (f.0, 0))
+        };
+        let (description, stems): (Description, usize) = match fitted {
+            Ok(d) => d,
+            Err(e) => return fail(e),
+        };
+        let seeds: HashSet<String> = description.seeds.iter().map(|s| s.id.clone()).collect();
+        let empty = |done| Grown {
+            generation: self.generation,
+            done,
+            growing_level: 0,
+            positions: Vec::new(),
+            normals: Vec::new(),
+            indices: Vec::new(),
+            seeds: 0,
+            vectors: 0,
+            stems,
+            millis: 0,
+        };
+        if description.seeds.is_empty() {
+            return send(Ok(empty(Some((seeds, self.level)))));
+        }
+        let growth = match expand(&description, self.level) {
+            Ok(g) => g,
+            Err(e) => return fail(e),
+        };
+        let (old_seeds, old_level) = &self.grown;
+        let settled = |v: &Vector| old_seeds.contains(&v.seed) && v.level <= *old_level;
+        let first = growth.all().filter(|v| !settled(v)).map(|v| v.level).min();
+        let mut steps: Vec<(u32, f64)> = match first {
+            Some(lo) => (lo..=self.level)
+                .flat_map(|k| (1..=STEPS_PER_LEVEL).map(move |i| (k, i as f64 / STEPS_PER_LEVEL as f64)))
+                .collect(),
+            None => Vec::new(),
+        };
+        // Nothing new (a level lowered, an undo): just the form as it stands.
+        if steps.is_empty() {
+            steps.push((self.level, 1.0));
+        }
+        let last = steps.len() - 1;
+        for (i, (k, f)) in steps.into_iter().enumerate() {
+            if self.latest.load(Ordering::SeqCst) != self.generation {
+                return;
+            }
+            let shown = Instant::now();
+            let vectors = stage(&growth, settled, k, ease(f));
+            let m = mesh(&vectors, &SurfaceOptions { cell: CELL, normals: true, ..Default::default() });
+            let done = (i == last).then(|| (seeds.clone(), self.level));
+            send(Ok(Grown {
+                generation: self.generation,
+                done,
+                growing_level: k,
+                positions: m.positions.iter().map(|&x| x as f32).collect(),
+                normals: m.normals.unwrap_or_default(),
+                indices: m.indices,
+                seeds: description.seeds.len(),
+                vectors: growth.all().count(),
+                stems,
+                millis: started.elapsed().as_millis(),
+            }));
+            if i != last {
+                std::thread::sleep(STEP.saturating_sub(shown.elapsed()));
+            }
+        }
     }
-    let growth = expand(&description, level)?;
-    let m = mesh(growth.all(), &SurfaceOptions { cell: CELL, normals: true, ..Default::default() });
-    Ok(Grown {
-        generation,
-        positions: m.positions.iter().map(|&x| x as f32).collect(),
-        normals: m.normals.unwrap_or_default(),
-        indices: m.indices,
-        seeds: description.seeds.len(),
-        vectors: growth.all().count(),
-        stems,
-        millis: started.elapsed().as_millis(),
-    })
+}
+
+/// Fast at first, settling at the end, like a shoot.
+fn ease(f: f64) -> f64 {
+    1.0 - (1.0 - f) * (1.0 - f)
 }
 
 #[cfg(test)]

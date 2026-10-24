@@ -670,3 +670,31 @@ pub fn canonical(growth: &Growth) -> (Vec<String>, Vec<u8>) {
     }
     (all.into_iter().map(|v| v.id.clone()).collect(), buf)
 }
+
+/// One moment of an object growing into its form: every vector `settled`
+/// says is already there at full size, every other vector below `level` at
+/// full size, the ones at `level` extended by `fraction` (0 to 1) from where
+/// they start on their parent, and nothing above it.
+///
+/// Growth is additive, so this only ever extends vectors from points that
+/// already exist: a child starts on its parent, and its parent is whole by
+/// the time the child begins. Radius swells with the square root of the
+/// fraction, so a new twig doesn't pop in as a ball.
+pub fn stage(growth: &Growth, settled: impl Fn(&Vector) -> bool, level: u32, fraction: f64) -> Vec<Vector> {
+    let f = fraction.clamp(0.0, 1.0);
+    growth
+        .all()
+        .filter_map(|v| {
+            if settled(v) || v.level < level {
+                Some(v.clone())
+            } else if v.level == level && f > 0.0 {
+                let mut g = v.clone();
+                g.len = v.len * f;
+                g.radius = v.radius * f.sqrt();
+                Some(g)
+            } else {
+                None
+            }
+        })
+        .collect()
+}

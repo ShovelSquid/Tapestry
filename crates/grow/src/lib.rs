@@ -28,5 +28,5 @@ pub mod views;
 
 pub use vectors::{
     Attractor, Description, Growth, Knot, KnotKind, Options, RuleOverrides, Rules, SeedSpec, Vector,
-    canonical, expand, expand_region, expand_where, max_len_at,
+    canonical, expand, expand_region, expand_where, max_len_at, stage,
 };

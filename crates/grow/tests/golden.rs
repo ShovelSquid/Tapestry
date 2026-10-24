@@ -129,3 +129,31 @@ fn a_description_survives_json() {
         assert_eq!(sha(&expand(&back, 4).unwrap()), sha(&expand(&desc, 4).unwrap()), "{name}");
     }
 }
+
+#[test]
+fn growing_into_the_form_ends_at_the_form() {
+    use tapestry_grow::stage;
+    for (name, desc) in presets() {
+        let g = expand(&desc, 4).unwrap();
+        // The last stage is the whole object.
+        let last = stage(&g, |_| false, 4, 1.0);
+        assert_eq!(last.len(), g.all().count(), "{name}");
+        assert!(last.iter().zip(g.all()).all(|(a, b)| bits_equal(a, b)), "{name}");
+        // Midway, a level's vectors start where they will and are shorter.
+        let mid = stage(&g, |_| false, 2, 0.5);
+        let whole = by_id(&g);
+        for v in &mid {
+            let w = whole[v.id.as_str()];
+            assert_eq!(v.start, w.start, "{name}: {} moved", v.id);
+            if v.level == 2 {
+                assert!((v.len - w.len * 0.5).abs() < 1e-12, "{name}: {}", v.id);
+            } else {
+                assert!(v.level < 2 && bits_equal(v, w), "{name}: {}", v.id);
+            }
+        }
+        // Settled vectors are whole from the start.
+        let early = stage(&g, |v| v.seed == desc.seeds[0].id, 0, 0.0);
+        assert!(early.iter().all(|v| v.seed == desc.seeds[0].id), "{name}");
+        assert_eq!(early.len(), g.all().filter(|v| v.seed == desc.seeds[0].id).count(), "{name}");
+    }
+}

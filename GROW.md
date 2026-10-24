@@ -69,6 +69,19 @@ the timeline, and growth level can follow time ("it grew over a season").
    to the object, and edit the note to change its rules.
 5. **World verbs for agents** in `vault-mcp`: `grow`, `place`, `look`.
 
+## Editing the surface (proposed, 2026-10-24)
+
+Kaelen wants to edit the grown shape itself (cut sections away, shape the surface) without
+erasing stroke data. Both fit "store inputs" as a third kind of input after strokes:
+
+- **Prune**: click a branch to cut it and everything grown from it. Stored as the branch's
+  structural id (`s1.0.2.1`). Ids never change when strokes are added, so a cut survives
+  regrowth, and it can be undone or restored. The grower skips the pruned subtree, so growth
+  nearby fills the space naturally.
+- **Carve and add**: brushes that press into or build onto the surface. Stored as smooth
+  subtract or union shapes in the distance field, each anchored to the nearest branch's id and a
+  position along it (log 0006), so an edit moves with its branch when the strokes change.
+
 ## Open questions for Kaelen
 
 1. **Where the strokes live.** A sidecar next to the note (`Oak.md` + `Oak.grow`, binary or
@@ -77,8 +90,10 @@ the timeline, and growth level can follow time ("it grew over a season").
 2. **Which links become knots.** All described links between two objects, or only ones whose
    description reads as a relationship ("leans toward", "grows away from")? Proposed: none
    automatically at first; a rust stroke makes a knot, and a link only shows it.
-3. **Is growth tied to time?** Should the default be fully grown at once, or grow over the
-   timeline as strokes land?
+3. ~~**Is growth tied to time?**~~ Kaelen (2026-10-24): it should grow into the form, not
+   appear formed. The World pane now shows each level extending from its parents
+   (`tapestry_grow::stage`), and a new stroke grows only what it adds. Tying that to the
+   timeline is step 3.
 4. **Is a stroke on a new plane a new stem or another view?** Spike 018's lantern draws four
    stems on two planes; spike 020's automatic grouping reads a front and a side stroke as two
    views of one stem and grows two. Both are reasonable readings of the same strokes. Options:
