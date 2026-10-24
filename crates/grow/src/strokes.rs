@@ -218,6 +218,54 @@ pub fn simplify(pts: &[V3], tolerance: f64) -> Vec<usize> {
     (0..pts.len()).filter(|&i| keep[i]).collect()
 }
 
+/// Keeps the points of a polyline that hold every point within `tolerance`
+/// of the kept chain, reading it front to back: a segment is extended while
+/// every sample since its start stays within tolerance of it, and closed at
+/// the last sample that did. Unlike Ramer-Douglas-Peucker, what it keeps of
+/// a prefix never changes as more points arrive, so a stroke's early seeds
+/// stay fixed while it's still being drawn.
+pub fn simplify_streaming(pts: &[V3], tolerance: f64) -> Vec<usize> {
+    if pts.len() < 3 {
+        return (0..pts.len()).collect();
+    }
+    let mut keep = vec![0];
+    let mut anchor = 0;
+    let mut j = 2;
+    while j < pts.len() {
+        let holds = (anchor + 1..j).all(|i| dist_to_segment(pts[i], pts[anchor], pts[j]) <= tolerance);
+        if holds {
+            j += 1;
+        } else {
+            anchor = j - 1;
+            keep.push(anchor);
+            j = anchor + 2;
+        }
+    }
+    keep.push(pts.len() - 1);
+    keep
+}
+
+/// How a stroke's samples are thinned into a chain of seeds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Simplify {
+    /// Ramer-Douglas-Peucker, as spike 018 fits: the fewest seeds, but each
+    /// new sample can move every earlier one.
+    #[default]
+    Rdp,
+    /// `simplify_streaming`: a few more seeds, and a stroke's early seeds
+    /// never move as it continues. For growing while drawing.
+    Streaming,
+}
+
+impl Simplify {
+    pub fn run(self, pts: &[V3], tolerance: f64) -> Vec<usize> {
+        match self {
+            Simplify::Rdp => simplify(pts, tolerance),
+            Simplify::Streaming => simplify_streaming(pts, tolerance),
+        }
+    }
+}
+
 /// How strokes are fitted.
 #[derive(Clone, Debug)]
 pub struct FitOptions {
@@ -234,6 +282,10 @@ pub struct FitOptions {
     pub mass_every: usize,
     pub mass_weight: f64,
     pub rules: RuleOverrides,
+    pub simplify: Simplify,
+    /// The description's fanout: more seeds than this can't grow. 64 is
+    /// spike 018's; a drawing that keeps going wants far more.
+    pub fanout: u64,
 }
 
 impl Default for FitOptions {
@@ -252,6 +304,8 @@ impl Default for FitOptions {
                 repel: Some(1.0),
                 ..Default::default()
             },
+            simplify: Simplify::Rdp,
+            fanout: 64,
         }
     }
 }
@@ -299,7 +353,7 @@ pub fn fit_strokes(actions: &[Action], opts: &FitOptions) -> Result<(Description
             }
             Role::Stem | Role::Anchor => {
                 let positions: Vec<V3> = pts.iter().map(|q| q.0).collect();
-                let kept = simplify(&positions, opts.tolerance);
+                let kept = opts.simplify.run(&positions, opts.tolerance);
                 for k in 0..kept.len().saturating_sub(1) {
                     let (ia, ib) = (kept[k], kept[k + 1]);
                     let (a, b) = (pts[ia].0, pts[ib].0);
@@ -359,7 +413,7 @@ pub fn fit_strokes(actions: &[Action], opts: &FitOptions) -> Result<(Description
     fit.seeds = seeds.len();
     fit.knots = knots.len();
     fit.attractors = attractors.len();
-    let description = Description { seeds, knots, attractors, rules: opts.rules.clone(), fanout: Some(64) };
+    let description = Description { seeds, knots, attractors, rules: opts.rules.clone(), fanout: Some(opts.fanout) };
     Ok((description, fit))
 }
 

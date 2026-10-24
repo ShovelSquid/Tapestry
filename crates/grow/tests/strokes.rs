@@ -147,3 +147,64 @@ fn demo_sessions_and_preset_brushes_are_the_spikes() {
         assert_eq!(brushes, tapestry_grow::strokes::preset_brushes(), "{name}");
     }
 }
+
+#[test]
+fn streaming_fit_keeps_every_sample_close_and_never_moves_a_prefix() {
+    use tapestry_grow::strokes::{Simplify, simplify_streaming};
+    for (name, actions, _) in sessions() {
+        let opts = FitOptions { simplify: Simplify::Streaming, ..Default::default() };
+        let (desc, _) = fit_strokes(&actions, &opts).unwrap();
+        for s in read_actions(&actions).unwrap() {
+            if !matches!(s.role(), Role::Stem | Role::Anchor) {
+                continue;
+            }
+            let pts: Vec<[f64; 3]> = s.points().iter().map(|q| q.0).collect();
+            // Every sample stays within tolerance of its chain.
+            let chain: Vec<_> = desc.seeds.iter().filter(|x| x.stroke == Some(s.id)).collect();
+            for p in &pts {
+                let best = chain
+                    .iter()
+                    .map(|x| dist_to_segment(*p, x.start, [0, 1, 2].map(|i| x.start[i] + x.dir[i] * x.len)))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(best <= opts.tolerance, "{name}: stroke {} sample is {best} away", s.id);
+            }
+            // What a prefix keeps, the whole stroke keeps too, except the
+            // prefix's open end.
+            let whole = simplify_streaming(&pts, opts.tolerance);
+            for n in (3..pts.len()).step_by(7) {
+                let part = simplify_streaming(&pts[..n], opts.tolerance);
+                let closed = &part[..part.len() - 1];
+                assert_eq!(&whole[..closed.len()], closed, "{name}: stroke {} prefix {n}", s.id);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fanout_beyond_64_grows_more_seeds() {
+    use tapestry_grow::expand;
+    let (_, actions, _) = sessions().remove(0);
+    let mut many = actions.clone();
+    // The sapling's trunk drawn again 40 times, side by side: hundreds of seeds.
+    let trunk: Vec<Action> = actions.iter().filter(|a| matches!(a, Action::StrokeBegin { stroke_id: 1, .. } | Action::StrokeSamples { stroke_id: 1, .. } | Action::StrokeEnd { stroke_id: 1, .. })).cloned().collect();
+    for k in 0..40u32 {
+        for a in &trunk {
+            let mut a = a.clone();
+            match &mut a {
+                Action::StrokeBegin { stroke_id, plane, .. } => {
+                    *stroke_id = 100 + k;
+                    plane[0] += (k as i64 + 1) * 3 * 65536;
+                }
+                Action::StrokeSamples { stroke_id, .. } | Action::StrokeEnd { stroke_id, .. } => *stroke_id = 100 + k,
+                Action::DefineBrush { .. } => {}
+            }
+            many.push(a);
+        }
+    }
+    let (narrow, _) = fit_strokes(&many, &FitOptions::default()).unwrap();
+    assert!(narrow.seeds.len() > 64);
+    assert!(expand(&narrow, 2).is_err(), "fanout 64 refuses {} seeds", narrow.seeds.len());
+    let (wide, _) = fit_strokes(&many, &FitOptions { fanout: 1 << 16, ..Default::default() }).unwrap();
+    let g = expand(&wide, 4).unwrap();
+    assert!(g.all().count() > 1000);
+}

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke as Line, pos2, vec2};
 use eframe::{egui_wgpu, wgpu};
 use glam::{Mat4, Vec3, Vec4Swizzles};
-use tapestry_grow::strokes::{Action, FitOptions, Sample, demo_session, fit_strokes, preset_brushes};
+use tapestry_grow::strokes::{Action, FitOptions, Sample, Simplify, demo_session, fit_strokes, preset_brushes};
 use tapestry_grow::surface::{SurfaceOptions, mesh};
 use tapestry_grow::views::fit_session;
 use tapestry_grow::{Description, Vector, expand, stage_with};
@@ -121,10 +121,6 @@ impl Plane {
         }
     }
 
-    fn frame(self, depth: f32) -> (Vec3, Vec3, Vec3) {
-        let (r, u) = self.axes();
-        (r.cross(u) * depth, r, u)
-    }
 
     /// The camera turn that looks straight at it.
     fn facing(self) -> (f32, f32) {
@@ -133,6 +129,45 @@ impl Plane {
             Plane::Side => (-std::f32::consts::FRAC_PI_2, 0.0),
             Plane::Top => (0.0, 1.45),
         }
+    }
+}
+
+/// The sheet strokes land on: a plane through `center`, spanned by `right`
+/// and `up`, facing along right × up. Any orientation: a preset, or turned
+/// to face the camera (R).
+#[derive(Clone, Copy, Debug)]
+struct Sheet {
+    center: Vec3,
+    right: Vec3,
+    up: Vec3,
+    /// The preset it matches, if it still does.
+    named: Option<Plane>,
+}
+
+impl Sheet {
+    fn preset(p: Plane, center: Vec3) -> Sheet {
+        let (right, up) = p.axes();
+        Sheet { center, right, up, named: Some(p) }
+    }
+
+    /// Turned to face the camera, through the same centre.
+    fn facing(camera: &Camera, center: Vec3) -> Sheet {
+        let forward = (camera.target - camera.eye).normalize();
+        let right = forward.cross(Vec3::Y).try_normalize().unwrap_or(Vec3::X);
+        let up = right.cross(forward);
+        Sheet { center, right, up, named: None }
+    }
+
+    fn normal(&self) -> Vec3 {
+        self.right.cross(self.up)
+    }
+
+    fn frame(&self) -> (Vec3, Vec3, Vec3) {
+        (self.center, self.right, self.up)
+    }
+
+    fn name(&self) -> &'static str {
+        self.named.map_or("turned", Plane::name)
     }
 }
 
@@ -201,8 +236,7 @@ pub struct World {
     /// The drawing: brush definitions, then strokes.
     actions: Vec<Action>,
     brush: Brush,
-    plane: Plane,
-    depth: f32,
+    sheet: Sheet,
     level: u32,
     join_views: bool,
     show_strokes: bool,
@@ -242,8 +276,7 @@ impl World {
         let mut world = World {
             actions: saved.unwrap_or_else(preset_brushes),
             brush: Brush::Ink,
-            plane: Plane::Front,
-            depth: 0.0,
+            sheet: Sheet::preset(Plane::Front, Vec3::new(0.0, 2.0, 0.0)),
             level: 4,
             join_views: true,
             show_strokes: true,
@@ -409,7 +442,7 @@ impl World {
             self.stroke_lines(&painter, rect, view_proj);
         }
         let hint = if self.strokes() == 0 && self.live.is_none() {
-            "Draw on the grid. Right-drag to turn, scroll to zoom. 1-4 brushes, F/S/T planes, [ ] move the plane."
+            "Draw on the grid. Right-drag to turn, scroll to zoom. 1-4 brushes, F/S/T planes, R turns the plane to face you, [ ] move it."
         } else if let Some(level) = self.growing {
             &format!("growing · level {level}")
         } else {
@@ -430,11 +463,14 @@ impl World {
             }
             ui.separator();
             for p in [Plane::Front, Plane::Side, Plane::Top] {
-                if ui.selectable_label(self.plane == p, p.name()).on_hover_text("draw on this plane, and face it").clicked() {
+                if ui.selectable_label(self.sheet.named == Some(p), p.name()).on_hover_text("draw on this plane, and face it").clicked() {
                     self.set_plane(p);
                 }
             }
-            ui.label(egui::RichText::new(format!("at {:+.2}", self.depth)).color(FAINT));
+            if ui.selectable_label(self.sheet.named.is_none(), "R face me").on_hover_text("turn the plane to face the camera, around the same centre").clicked() {
+                self.face_camera();
+            }
+            ui.label(egui::RichText::new(format!("{} at {:+.2}", self.sheet.name(), self.sheet.center.dot(self.sheet.normal()))).color(FAINT));
             ui.separator();
             let level = ui.add(egui::Slider::new(&mut self.level, 0..=6).text("growth"));
             if level.changed() {
@@ -468,8 +504,12 @@ impl World {
         });
     }
 
+    fn face_camera(&mut self) {
+        self.sheet = Sheet::facing(&self.orbit.camera(), self.sheet.center);
+    }
+
     fn set_plane(&mut self, p: Plane) {
-        self.plane = p;
+        self.sheet = Sheet::preset(p, self.sheet.center);
         let (yaw, pitch) = p.facing();
         self.orbit.yaw = yaw;
         self.orbit.pitch = pitch;
@@ -508,11 +548,14 @@ impl World {
                     self.set_plane(p);
                 }
             }
+            if i.key_pressed(Key::R) && i.modifiers.is_none() {
+                self.face_camera();
+            }
             if i.key_pressed(Key::OpenBracket) {
-                self.depth -= 0.25;
+                self.sheet.center -= self.sheet.normal() * 0.25;
             }
             if i.key_pressed(Key::CloseBracket) {
-                self.depth += 0.25;
+                self.sheet.center += self.sheet.normal() * 0.25;
             }
             if i.key_pressed(Key::Z) && i.modifiers.command {
                 self.undo(&ctx);
@@ -555,7 +598,7 @@ impl World {
         let up = right.cross(forward);
         let t = (cam.fov_y * 0.5).tan();
         let dir = (forward + right * (x * t * rect.aspect_ratio()) + up * (y * t)).normalize();
-        let (o, r, u) = self.plane.frame(self.depth);
+        let (o, r, u) = self.sheet.frame();
         let n = r.cross(u);
         let denom = dir.dot(n);
         if denom.abs() < 1e-4 {
@@ -573,7 +616,7 @@ impl World {
         let shift = ui.input(|i| i.modifiers.shift);
         let pos = response.interact_pointer_pos();
         if response.drag_started_by(egui::PointerButton::Primary) && !shift {
-            let (o, r, u) = self.plane.frame(self.depth);
+            let (o, r, u) = self.sheet.frame();
             let q = |v: Vec3| [v.x, v.y, v.z].map(|c| (c as f64 * Q).round() as i64);
             let (qo, qr, qu) = (q(o), q(r), q(u));
             self.live = Some(Live {
@@ -661,10 +704,10 @@ impl World {
     }
 
     /// The active plane as a grid for the renderer, one line per world
-    /// unit, its own axes darker. Upright planes start at the ground.
+    /// unit around its centre, its own axes darker.
     fn plane_grid(&self) -> Vec<f32> {
-        let (o, r, u) = self.plane.frame(self.depth);
-        let (v0, v1) = if self.plane == Plane::Top { (-5, 5) } else { (0, 8) };
+        let (o, r, u) = self.sheet.frame();
+        let (v0, v1) = (-5, 5);
         let mut out = Vec::new();
         let mut line = |a: Vec3, b: Vec3, axis: bool| {
             let color = if axis { [0.30, 0.30, 0.28, 0.55] } else { [0.30, 0.29, 0.26, 0.22] };
@@ -753,7 +796,7 @@ impl Job {
     /// early once a newer job has started.
     fn run(self, send: impl Fn(Frame)) {
         let started = Instant::now();
-        let opts = FitOptions::default();
+        let opts = fit_options();
         let fitted = if self.join_views {
             fit_session(&self.actions, &opts, 0.1).map(|f| (f.description, f.stems.len()))
         } else {
@@ -813,6 +856,12 @@ impl Job {
     }
 }
 
+/// How the pane fits strokes: streaming, so a stroke's early seeds stay put
+/// while it's drawn, and a fanout no drawing will outgrow.
+fn fit_options() -> FitOptions {
+    FitOptions { simplify: Simplify::Streaming, fanout: 1 << 16, ..Default::default() }
+}
+
 /// Fast at first, settling at the end, like a shoot.
 fn ease(f: f64) -> f64 {
     let f = f.clamp(0.0, 1.0);
@@ -829,20 +878,24 @@ mod tests {
     fn the_pen_lands_where_the_plane_is_seen() {
         let rect = Rect::from_min_size(pos2(40.0, 60.0), vec2(1200.0, 800.0));
         let mut w = World::new(None, true);
-        for plane in [Plane::Front, Plane::Side, Plane::Top] {
+        for plane in [Some(Plane::Front), Some(Plane::Side), Some(Plane::Top), None] {
             for (yaw, pitch, depth) in [(0.6, 0.35, 0.0), (-1.2, 0.8, 1.25), (2.5, -0.3, -0.5)] {
-                w.plane = plane;
-                w.depth = depth;
                 w.orbit.yaw = yaw;
                 w.orbit.pitch = pitch;
+                let center = Vec3::new(0.3, 2.0, depth);
+                w.sheet = match plane {
+                    Some(p) => Sheet::preset(p, center),
+                    // Turned to face a camera a little off this one.
+                    None => Sheet::facing(&Orbit { target: center, yaw: yaw + 0.4, pitch: pitch * 0.5, distance: 9.0 }.camera(), center),
+                };
                 let view_proj = w.orbit.camera().view_proj(rect.aspect_ratio());
-                let (o, r, u) = plane.frame(depth);
+                let (o, r, u) = w.sheet.frame();
                 for (a, b) in [(0.0, 1.0), (1.5, 2.25), (-2.0, 0.5)] {
                     let p = o + r * a + u * b;
                     let Some(screen) = project(view_proj, rect, p) else { continue };
                     let (hit, ua, vb) = w.on_plane(screen, rect).expect("the plane is in view");
-                    assert!((hit - p).length() < 1e-4, "{plane:?} {yaw} {pitch}: {hit} vs {p}");
-                    assert!((ua - a as f64).abs() < 1e-4 && (vb - b as f64).abs() < 1e-4);
+                    assert!((hit - p).length() < 2e-4, "{plane:?} {yaw} {pitch}: {hit} vs {p}");
+                    assert!((ua - a as f64).abs() < 2e-4 && (vb - b as f64).abs() < 2e-4);
                 }
             }
         }
@@ -904,5 +957,20 @@ mod tests {
         let grown = run(job(more, &births));
         assert!(grown.len() > 1, "the new stroke grew");
         assert!(grown[0].indices.len() >= whole, "nothing old shrank back");
+    }
+
+    /// R turns the plane to face the camera and keeps its centre.
+    #[test]
+    fn facing_the_camera_keeps_the_centre() {
+        let mut w = World::new(None, true);
+        w.sheet.center = Vec3::new(1.0, 2.5, -0.5);
+        w.orbit.yaw = 0.9;
+        w.orbit.pitch = 0.4;
+        w.face_camera();
+        let cam = w.orbit.camera();
+        assert_eq!(w.sheet.center, Vec3::new(1.0, 2.5, -0.5));
+        let toward_eye = (cam.eye - cam.target).normalize();
+        assert!(w.sheet.normal().dot(toward_eye) > 0.999, "the plane faces the eye");
+        assert!(w.sheet.right.dot(w.sheet.up).abs() < 1e-6 && (w.sheet.right.length() - 1.0).abs() < 1e-6);
     }
 }

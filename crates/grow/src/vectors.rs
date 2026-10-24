@@ -254,8 +254,9 @@ pub struct Vector {
     pub len: f64,
     pub radius: f64,
     /// A global key, the same in whole and regional expansions: the path read
-    /// in bijective base `fanout`. Force sums run in this order.
-    pub order: u64,
+    /// in bijective base `fanout`. Force sums run in this order. 128 bits,
+    /// so a drawing's fanout can be large enough for any number of seeds.
+    pub order: u128,
     pub grows: bool,
 }
 
@@ -382,6 +383,9 @@ fn prepare(desc: &Description) -> Result<Prepared<'_>, String> {
     if desc.seeds.len() as u64 > fanout {
         return Err(format!("at most {fanout} seeds"));
     }
+    if rules.branching.iter().any(|&b| b as u64 >= fanout) {
+        return Err(format!("a vector can have at most {} children", fanout - 1));
+    }
     let mut seeds = Vec::with_capacity(desc.seeds.len());
     for (i, s) in desc.seeds.iter().enumerate() {
         if desc.seeds[..i].iter().any(|o| o.id == s.id) {
@@ -397,7 +401,7 @@ fn prepare(desc: &Description) -> Result<Prepared<'_>, String> {
             dir: unit(s.dir),
             len: s.len,
             radius: s.radius.unwrap_or(0.12),
-            order: i as u64,
+            order: i as u128,
             grows: s.grow != Some(false),
         });
     }
@@ -429,7 +433,7 @@ fn grow(
     arena: &[Vector],
     frozen: &Frozen,
     p: &Prepared,
-    order: u64,
+    order: u128,
 ) -> Vec<Vector> {
     let rules = &p.rules;
     let n = if v.grows { rules.child_count(v.level) } else { 0 };
@@ -455,7 +459,7 @@ fn grow(
             dir,
             len,
             radius: v.radius * rules.radius_ratio,
-            order: order + i as u64,
+            order: order + i as u128,
             grows: true,
         });
     }
@@ -585,7 +589,9 @@ pub fn expand_where(
                 continue;
             }
             let parent = v.parent.as_ref().map(|id| &arena[by_id[id]]);
-            let order = (v.order + 1) * p.fanout;
+            let order = (v.order + 1)
+                .checked_mul(p.fanout as u128)
+                .ok_or_else(|| format!("level {} is too deep for fanout {}", level + 1, p.fanout))?;
             next.extend(grow(v, parent, &arena, &frozen, &p, order));
         }
         // Freeze the whole level only after it is built, so siblings in other

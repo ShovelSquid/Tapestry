@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::strokes::{Action, FitOptions, FitReport, Role, Stroke, fit_strokes, read_actions, simplify};
+use crate::strokes::{Action, FitOptions, FitReport, Role, Stroke, fit_strokes, read_actions};
 use crate::vectors::{Description, SeedSpec, V3, add, dot, length, mul, sub};
 
 fn cross(a: V3, b: V3) -> V3 {
@@ -580,7 +580,7 @@ pub fn fit_session(actions: &[Action], opts: &FitOptions, drawing_tolerance: f64
         debug_assert!(members.iter().all(|s| s.role() == Role::Stem));
         let f = fuse_views(&members, drawing_tolerance).ok_or_else(|| format!("stem {g:?} has no two non-parallel views"))?;
         let positions: Vec<V3> = f.points.iter().map(|q| q.0).collect();
-        let kept = simplify(&positions, opts.tolerance);
+        let kept = opts.simplify.run(&positions, opts.tolerance);
         let name = format!("s{}", g.iter().map(|id| id.to_string()).collect::<Vec<_>>().join("+"));
         for k in 0..kept.len().saturating_sub(1) {
             let (ia, ib) = (kept[k], kept[k + 1]);
