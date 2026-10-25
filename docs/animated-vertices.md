@@ -157,3 +157,23 @@ OpenEXR holds any number of channels for a full layer stack).
 
 First experiment: one photo, depth estimated locally, shown in the World pane as a relief seen
 from its own camera; strokes painted on it land in 3D.
+
+## Regions as objects (idea, 2026-10-24)
+
+Beyond depth: select a general region of any image (photo, sketch, abstract piece) and say
+what it is. The selection becomes an **object with a note**, the same loop as everything
+else:
+
+- **Select**: lasso or brush a region by hand (no model needed); later, click and let a
+  segmenter (Segment Anything) propose the outline, then correct it.
+- **Define**: the region's note says *what* it is (name, description, material, mood), *where*
+  it is (in front of, behind, on, inside other regions; a depth order; or nothing, for
+  abstract work), and *how* it behaves (rule lines).
+- **Relate**: described links between region notes are relations: `[[gate]]` "leans on"
+  `[[wall]]`, `[[sun]]` "behind" `[[hills]]`. Relations about position can order and place
+  regions in 3D without any depth model; others are just meaning.
+- **Use**: the semantic renderer reads each region's description as its prompt; the world
+  reads positions and relations; the simulation reads the rule lines.
+
+Stored as inputs: the image untouched, each region's mask (a PNG beside the note) and its
+note. A segmenter's proposal is a cache until you accept it.
