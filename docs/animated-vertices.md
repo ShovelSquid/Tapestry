@@ -121,3 +121,39 @@ Recommended split: local single-step model for live preview while editing, a str
    depth, normal and ID passes plus region prompts; render a still through a local model.
 4. **Semantic paint, live**: the preview loop on a single-step model, masked regeneration on
    edits.
+
+## Photos as views (idea, 2026-10-24)
+
+Kaelen: take real photos, paint on them, and keep the data with the image so future renderers
+can render that exact point and angle; read the pixels to guess depth, materials and objects.
+
+A photo is a **view**: a camera with a pose, like a drawing plane but a frustum. That makes it
+fit what's built:
+
+- **Painting on a photo lifts into 3D.** With a depth map, every pen sample on the photo has a
+  depth, so a stroke drawn on the image becomes a 3D stroke where the thing really is. Without
+  depth, a stroke constrains a ray; several photos of one scene are then multi-view fusion
+  (spike 020) with rays instead of planes.
+- **Semantic paint on a photo** labels regions ("rusted gate", "wet stone"); projected through
+  depth it lands on the 3D surface, ready for the semantic renderer.
+- **Reading the photo** (models that run locally, as of mid-2026 knowledge): metric depth and
+  focal length from one image (Apple Depth Pro, Depth Anything V2); object masks (Segment
+  Anything 2); normals and material maps (Marigold, intrinsic decomposition such as RGB↔X);
+  region descriptions from a vision-language model; whole scenes from several photos as
+  Gaussian splats (Brush, written in Rust on wgpu, runs on a Mac); single objects to 3D meshes
+  (TRELLIS, Stable Fast 3D).
+
+What's stored, following "store inputs":
+
+| Kind | Example | Stored |
+|---|---|---|
+| Input | the photo, untouched; your strokes and semantic paint; your corrections | yes |
+| Derived | estimated depth, normals, masks, materials, camera pose | as a cache, with the model and version that made it, regenerable |
+
+Where: a note per photo (Obsidian-readable) pointing at the photo and its layers (16-bit depth
+PNG, ID mask, normals), and, for portability, the same written into exported images as XMP
+metadata (iPhone portrait photos and Google's dynamic-depth JPEGs already carry depth this way;
+OpenEXR holds any number of channels for a full layer stack).
+
+First experiment: one photo, depth estimated locally, shown in the World pane as a relief seen
+from its own camera; strokes painted on it land in 3D.
