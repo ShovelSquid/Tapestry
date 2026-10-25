@@ -54,6 +54,7 @@ pub enum PaletteAction {
     OpenTerminals,
     OpenNotes,
     OpenWorld,
+    OpenRegions,
     OpenEditor(PathBuf),
     Navigate(NavigationTarget),
     OpenVault,
@@ -85,6 +86,8 @@ pub enum Destination {
     Notes,
     /// Strokes on planes in 3D, grown into objects (GROW.md).
     World,
+    /// An image with areas outlined and described as notes.
+    Regions,
     File(PathBuf),
 }
 
@@ -113,6 +116,7 @@ impl Destination {
             Self::Terminals => vec![(Region::Center, Tab::Terminals)],
             Self::Notes => vec![(Region::Center, Tab::Notes)],
             Self::World => vec![(Region::Center, Tab::World)],
+            Self::Regions => vec![(Region::Center, Tab::Regions)],
             Self::File(path) => vec![(Region::Center, Tab::File(path.clone()))],
         }
     }
@@ -127,6 +131,7 @@ impl Destination {
             Tab::Terminals => Self::Terminals,
             Tab::Notes => Self::Notes,
             Tab::World => Self::World,
+            Tab::Regions => Self::Regions,
             Tab::File(path) => Self::File(path.clone()),
         }
     }
@@ -151,6 +156,7 @@ pub fn fill_destination(name: &str) -> Option<Destination> {
         Tab::Terminals,
         Tab::Notes,
         Tab::World,
+        Tab::Regions,
     ]
     .into_iter()
     .find(|tab| format!("{tab:?}").eq_ignore_ascii_case(name.trim()))
@@ -177,6 +183,7 @@ pub fn route_palette_action(_current: &Destination, action: &PaletteAction) -> D
         PaletteAction::OpenTerminals => Destination::Terminals,
         PaletteAction::OpenNotes => Destination::Notes,
         PaletteAction::OpenWorld => Destination::World,
+        PaletteAction::OpenRegions => Destination::Regions,
         PaletteAction::OpenEditor(path) => Destination::File(path.clone()),
         PaletteAction::Navigate(_)
         | PaletteAction::OpenVault
@@ -435,6 +442,7 @@ pub fn palette_entries(view: &VaultView, editor_tabs: &[PathBuf]) -> Vec<Palette
         ),
         palette_entry("Notes", PaletteGroup::Tools, PaletteAction::OpenNotes),
         palette_entry("World", PaletteGroup::Tools, PaletteAction::OpenWorld),
+        palette_entry("Regions", PaletteGroup::Tools, PaletteAction::OpenRegions),
         palette_entry(
             "Open vault…",
             PaletteGroup::Commands,
@@ -1499,6 +1507,7 @@ mod tests {
             PaletteAction::OpenTerminals,
             PaletteAction::OpenNotes,
             PaletteAction::OpenWorld,
+            PaletteAction::OpenRegions,
             PaletteAction::OpenEditor(PathBuf::from("/vault/drafts/open.md")),
             PaletteAction::Navigate(NavigationTarget::new(
                 NavigationKind::Note,
@@ -1613,6 +1622,7 @@ mod tests {
             (PaletteAction::OpenTerminals, Destination::Terminals),
             (PaletteAction::OpenNotes, Destination::Notes),
             (PaletteAction::OpenWorld, Destination::World),
+            (PaletteAction::OpenRegions, Destination::Regions),
             (
                 PaletteAction::OpenEditor(file.clone()),
                 Destination::File(file),
@@ -1684,6 +1694,7 @@ mod tests {
             (Destination::Terminals, Tab::Terminals),
             (Destination::Notes, Tab::Notes),
             (Destination::World, Tab::World),
+            (Destination::Regions, Tab::Regions),
             (
                 Destination::File("/vault/a.md".into()),
                 Tab::File("/vault/a.md".into()),
@@ -1726,6 +1737,7 @@ mod tests {
             (Tab::Terminals, "Terminals", Destination::Terminals),
             (Tab::Notes, "Notes", Destination::Notes),
             (Tab::World, "World", Destination::World),
+            (Tab::Regions, "Regions", Destination::Regions),
         ];
         for (tab, name, dest) in names {
             assert_eq!(format!("{tab:?}"), name);

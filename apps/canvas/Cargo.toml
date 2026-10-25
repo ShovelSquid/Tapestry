@@ -19,6 +19,8 @@ tapestry-source-meta = { version = "0.1.0", path = "../../crates/source-meta" }
 tapestry-grow = { version = "0.1.0", path = "../../crates/grow" }
 tapestry-render = { version = "0.1.0", path = "../../crates/render" }
 png = "0.18.1"
+# Opening photos and drawings in the regions pane.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 egui_extras = { version = "0.36.2", default-features = false }
 portable-pty = "0.9.0"
 vt100 = "0.16.2"

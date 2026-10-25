@@ -10,6 +10,7 @@ mod highlight;
 mod ide;
 mod marks;
 mod notes;
+mod regions;
 mod research_host;
 mod server;
 mod shell;
@@ -166,6 +167,7 @@ enum Tab {
     Terminals,
     Notes,
     World,
+    Regions,
     File(PathBuf),
 }
 
@@ -239,6 +241,8 @@ struct App {
     notebook: notes::Notes,
     /// Strokes on planes, grown into 3D objects.
     world_pane: world::World,
+    /// Areas of images outlined and described as notes.
+    regions: regions::Regions,
     highlights: highlight::Highlights,
     /// Brush marks drawn over any pane.
     marks: marks::Marks,
@@ -366,6 +370,7 @@ impl App {
             goto: std::env::var("TAPESTRY_GOTO").ok(),
             notebook: notes::Notes::new(&world),
             world_pane: world::World::new(cc.wgpu_render_state.clone(), fresh_start()),
+            regions: regions::Regions::new(),
             highlights: highlight::Highlights::new(&cc.egui_ctx),
             marks: marks::Marks::new(),
             tabnote: tabnote::TabNote::default(),
@@ -526,6 +531,7 @@ impl App {
                     keyframe_picked: self.selected.is_some(),
                     rule_editing: self.editing.is_some(),
                     note_editing: self.notebook.is_editing(),
+                    region_drawing: self.regions.claims_escape(),
                 },
             ),
         }
@@ -1839,7 +1845,8 @@ impl App {
             | shell::PaletteAction::OpenFiles
             | shell::PaletteAction::OpenTerminals
             | shell::PaletteAction::OpenNotes
-            | shell::PaletteAction::OpenWorld => {}
+            | shell::PaletteAction::OpenWorld
+            | shell::PaletteAction::OpenRegions => {}
         }
         self.destination = next;
     }
@@ -1943,6 +1950,10 @@ impl App {
                     .show(ui, |ui| self.notebook.ui(ui));
             }
             Tab::World => self.world_pane.ui(ui),
+            Tab::Regions => {
+                let vault = self.vault_host.view().snapshot.map(|s| s.root);
+                self.regions.ui(ui, vault.as_deref());
+            }
             Tab::File(path) => {
                 let path = path.clone();
                 self.ide.editor_ui(ui, &path);

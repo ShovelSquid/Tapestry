@@ -175,5 +175,12 @@ else:
 - **Use**: the semantic renderer reads each region's description as its prompt; the world
   reads positions and relations; the simulation reads the rule lines.
 
-Stored as inputs: the image untouched, each region's mask (a PNG beside the note) and its
-note. A segmenter's proposal is a cache until you accept it.
+Stored as inputs: the image untouched, and each region's note, its outline in the
+frontmatter (`outline: "x y, x y, ..."` in image pixels, a plain string Obsidian won't read as
+links). A segmenter's mask would sit beside the note as a PNG, a cache until you accept it.
+
+Built (2026-10-24): **Regions** in the Cmd-K palette (`apps/canvas/src/regions.rs`). Open an
+image by path or drop it on the window; it's copied to `<vault>/Regions/<name>/` with a note of
+its own. Left-drag lassos, Enter names the region and writes its note, click selects, and the
+side panel edits the note and adds relations (`- leans on [[Wall]]`), drawn as labelled arrows.
+"Move to trash" uses the vault's `.trash`. Edits made elsewhere show within a second.

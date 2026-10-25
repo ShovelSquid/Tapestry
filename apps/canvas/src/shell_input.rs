@@ -137,6 +137,8 @@ pub struct ToolEscape {
     pub rule_editing: bool,
     /// A note card open for writing.
     pub note_editing: bool,
+    /// A region being outlined or named.
+    pub region_drawing: bool,
 }
 
 /// Whether the showing tool has its own use for Esc: Esc puts a picked
@@ -147,6 +149,7 @@ pub fn tool_claims_escape(destination: &Destination, open: ToolEscape) -> bool {
         Destination::Simulation => open.keyframe_picked,
         Destination::Rules => open.rule_editing,
         Destination::Notes => open.note_editing,
+        Destination::Regions => open.region_drawing,
         _ => false,
     }
 }
