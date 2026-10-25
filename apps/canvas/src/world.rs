@@ -28,6 +28,7 @@ use tapestry_grow::views::fit_session;
 use tapestry_grow::{Description, Vector, expand, stage_with};
 use tapestry_render::{Camera, MeshInput, MeshRenderer};
 
+use crate::diorama;
 use crate::{FAINT, INK, MUTED};
 
 const Q: f64 = 65536.0;
@@ -187,6 +188,19 @@ impl Orbit {
     }
 }
 
+/// An image and its regions, sent from the regions pane.
+pub struct DioramaSource {
+    pub image: PathBuf,
+    pub shapes: Vec<diorama::Shape>,
+}
+
+struct Diorama {
+    source: DioramaSource,
+    size: [f32; 2],
+    pieces: Vec<diorama::Piece>,
+    opts: diorama::Options,
+}
+
 /// A point on a drawn stroke, under the pointer.
 #[derive(Clone, Copy, Debug)]
 struct Hover {
@@ -258,6 +272,10 @@ pub struct World {
     aim: Option<Vec3>,
     gpu: Option<egui_wgpu::RenderState>,
     renderer: Option<MeshRenderer>,
+    /// The grown surface last received: positions, normals, indices.
+    surface: (Vec<f32>, Vec<f32>, Vec<u32>),
+    /// An image's regions stood up in the world.
+    diorama: Option<Diorama>,
     texture: Option<egui::TextureId>,
     jobs: (mpsc::Sender<Frame>, mpsc::Receiver<Frame>),
     generation: u64,
@@ -286,7 +304,7 @@ impl World {
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|t| serde_json::from_str(&t).ok());
-        let renderer = gpu.as_ref().map(|g| MeshRenderer::new(&g.device));
+        let renderer = gpu.as_ref().map(|g| MeshRenderer::new(&g.device, &g.queue));
         let mut world = World {
             actions: saved.unwrap_or_else(preset_brushes),
             brush: Brush::Ink,
@@ -300,6 +318,8 @@ impl World {
             aim: None,
             gpu,
             renderer,
+            surface: Default::default(),
+            diorama: None,
             texture: None,
             jobs: mpsc::channel(),
             generation: 0,
@@ -414,10 +434,6 @@ impl World {
         }
         let Some(g) = newest else { return };
         self.waiting = false;
-        if let (Some(gpu), Some(r)) = (&self.gpu, &mut self.renderer) {
-            let m = MeshInput { positions: &g.positions, normals: &g.normals, indices: &g.indices, color: WOOD };
-            r.set_meshes(&gpu.device, &gpu.queue, &[m]);
-        }
         match g.done {
             false => self.growing = Some(g.growing_level),
             true => {
@@ -436,6 +452,54 @@ impl World {
                 };
             }
         }
+        self.surface = (g.positions, g.normals, g.indices);
+        self.upload();
+    }
+
+    /// Sends the grown surface and the diorama's pieces to the renderer.
+    fn upload(&mut self) {
+        let (Some(gpu), Some(r)) = (&self.gpu, &mut self.renderer) else { return };
+        let (positions, normals, indices) = &self.surface;
+        let mut meshes = vec![MeshInput { positions, normals, indices, color: WOOD, uvs: None }];
+        if let Some(d) = &self.diorama {
+            for p in &d.pieces {
+                meshes.push(MeshInput { positions: &p.positions, normals: &p.normals, indices: &p.indices, color: WOOD, uvs: Some(&p.uvs) });
+            }
+        }
+        r.set_meshes(&gpu.device, &gpu.queue, &meshes);
+    }
+
+    /// Stands an image's regions up as a diorama in front of the camera.
+    pub fn show_diorama(&mut self, source: DioramaSource) {
+        let picture = match image::open(&source.image) {
+            Ok(i) => i.to_rgba8(),
+            Err(e) => {
+                self.status = format!("can't read {}: {e}", source.image.display());
+                return;
+            }
+        };
+        let size = [picture.width() as f32, picture.height() as f32];
+        if let (Some(gpu), Some(r)) = (&self.gpu, &mut self.renderer) {
+            r.set_picture(&gpu.device, &gpu.queue, picture.as_raw(), picture.width(), picture.height());
+        }
+        let opts = self.diorama.as_ref().map_or_else(diorama::Options::default, |d| d.opts);
+        let pieces = diorama::build(size, &source.shapes, opts);
+        let back = pieces.iter().map(|p| p.layer).fold(0.0f32, f32::max) * opts.spacing;
+        self.orbit.target = Vec3::new(0.0, opts.center_y, back * 0.5);
+        self.orbit.yaw = 0.55;
+        self.orbit.pitch = 0.12;
+        self.orbit.distance = opts.width * 1.5;
+        self.sheet.center = Vec3::new(0.0, opts.center_y, back + 0.5);
+        self.diorama = Some(Diorama { source, size, pieces, opts });
+        self.upload();
+    }
+
+    /// Rebuilds the diorama after its options change.
+    fn rebuild_diorama(&mut self) {
+        if let Some(d) = &mut self.diorama {
+            d.pieces = diorama::build(d.size, &d.source.shapes, d.opts);
+        }
+        self.upload();
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
@@ -461,6 +525,7 @@ impl World {
             self.stroke_lines(&painter, rect, view_proj);
         }
         self.cursors(&painter, rect, view_proj, pointer);
+        self.diorama_labels(&painter, rect, view_proj);
         let hint = if self.strokes() == 0 && self.live.is_none() {
             "Draw on the grid. Right-drag to turn, scroll to zoom. 1-4 brushes, F/S/T planes, R turns the plane to face you, [ ] move it, C centres it under the pointer."
         } else if self.hover.is_some() {
@@ -524,6 +589,24 @@ impl World {
                 }
             });
         });
+        let mut rebuild = false;
+        let mut remove = false;
+        if let Some(d) = &mut self.diorama {
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                let name = d.source.image.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                ui.label(egui::RichText::new(format!("diorama of {name}: {} regions", d.source.shapes.len())).color(MUTED));
+                rebuild |= ui.add(egui::Slider::new(&mut d.opts.puff, 0.0..=1.0).text("puff")).changed();
+                rebuild |= ui.add(egui::Slider::new(&mut d.opts.spacing, 0.1..=3.0).text("depth")).changed();
+                remove = ui.button("put away").clicked();
+            });
+        }
+        if remove {
+            self.diorama = None;
+            self.upload();
+        } else if rebuild {
+            self.rebuild_diorama();
+        }
     }
 
     fn face_camera(&mut self) {
@@ -758,6 +841,19 @@ impl World {
             line(o + u * k - r * 5.0, o + u * k + r * 5.0, k == 0.0);
         }
         out
+    }
+
+    /// Each diorama piece's name, floating in front of it.
+    fn diorama_labels(&self, painter: &egui::Painter, rect: Rect, view_proj: Mat4) {
+        let Some(d) = &self.diorama else { return };
+        for p in d.pieces.iter().filter(|p| !p.name.is_empty()) {
+            if let Some(at) = project(view_proj, rect, Vec3::from(p.label_at)) {
+                let galley = painter.layout_no_wrap(p.name.clone(), egui::FontId::proportional(12.0), Color32::WHITE);
+                let label = Rect::from_center_size(at, galley.size() + vec2(8.0, 3.0));
+                painter.rect_filled(label, 3.0, INK.gamma_multiply(0.7));
+                painter.galley(label.min + vec2(4.0, 1.5), galley, Color32::WHITE);
+            }
+        }
     }
 
     /// Every finished stroke as world points, with its brush.

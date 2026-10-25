@@ -4,6 +4,7 @@
 //! back and the canvas replays to that moment; paint there and the future
 //! replays around what you added.
 
+mod diorama;
 mod edit;
 mod embed;
 mod highlight;
@@ -1953,6 +1954,10 @@ impl App {
             Tab::Regions => {
                 let vault = self.vault_host.view().snapshot.map(|s| s.root);
                 self.regions.ui(ui, vault.as_deref());
+                if let Some(diorama) = self.regions.take_diorama() {
+                    self.world_pane.show_diorama(diorama);
+                    self.destination = shell::Destination::World;
+                }
             }
             Tab::File(path) => {
                 let path = path.clone();

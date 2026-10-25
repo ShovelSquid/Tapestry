@@ -8,12 +8,14 @@ use glam::Vec3;
 use crate::{COLOR_FORMAT, Camera, DEPTH_FORMAT, Globals, Target};
 
 /// One mesh to draw: xyz positions and unit normals per vertex, triangles
-/// as vertex indices, and one linear RGBA colour.
+/// as vertex indices, and one linear RGBA colour, or texture coordinates
+/// (u, v per vertex) into the picture from [`MeshRenderer::set_picture`].
 pub struct MeshInput<'a> {
     pub positions: &'a [f32],
     pub normals: &'a [f32],
     pub indices: &'a [u32],
     pub color: [f32; 4],
+    pub uvs: Option<&'a [f32]>,
 }
 
 struct GpuMesh {
@@ -25,6 +27,8 @@ struct GpuMesh {
 
 pub struct MeshRenderer {
     pipeline: wgpu::RenderPipeline,
+    picture_layout: wgpu::BindGroupLayout,
+    picture: wgpu::BindGroup,
     line_pipeline: wgpu::RenderPipeline,
     lines: Option<(wgpu::Buffer, u32)>,
     globals: wgpu::Buffer,
@@ -35,7 +39,7 @@ pub struct MeshRenderer {
 }
 
 impl MeshRenderer {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("mesh.wgsl"));
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mesh globals"),
@@ -64,9 +68,35 @@ impl MeshRenderer {
                 resource: globals.as_entire_binding(),
             }],
         });
+        let picture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mesh picture"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("guide lines"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("meshes"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&layout), Some(&picture_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -78,14 +108,14 @@ impl MeshRenderer {
                 compilation_options: Default::default(),
                 buffers: &[
                     Some(wgpu::VertexBufferLayout {
-                        array_stride: 24,
+                        array_stride: 32,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 3 => Float32x2],
                     }),
                     Some(wgpu::VertexBufferLayout {
-                        array_stride: 16,
+                        array_stride: 32,
                         step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![2 => Float32x4],
+                        attributes: &wgpu::vertex_attr_array![2 => Float32x4, 4 => Float32x4],
                     }),
                 ],
             },
@@ -117,7 +147,7 @@ impl MeshRenderer {
         });
         let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("guide lines"),
-            layout: Some(&pipeline_layout),
+            layout: Some(&line_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_line"),
@@ -150,8 +180,11 @@ impl MeshRenderer {
             multiview_mask: None,
             cache: None,
         });
+        let picture = Self::picture_group(device, queue, &picture_layout, &[255; 4], 1, 1);
         Self {
             pipeline,
+            picture_layout,
+            picture,
             line_pipeline,
             lines: None,
             globals,
@@ -162,6 +195,58 @@ impl MeshRenderer {
         }
     }
 
+    fn picture_group(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> wgpu::BindGroup {
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("mesh picture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            texture.as_image_copy(),
+            rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * width), rows_per_image: Some(height) },
+            size,
+        );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("mesh picture"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mesh picture"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        })
+    }
+
+    /// Replaces the picture textured meshes take their colours from: tightly
+    /// packed sRGB RGBA8 rows.
+    pub fn set_picture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rgba: &[u8], width: u32, height: u32) {
+        if width == 0 || height == 0 || rgba.len() != (width * height * 4) as usize {
+            return;
+        }
+        self.picture = Self::picture_group(device, queue, &self.picture_layout, rgba, width, height);
+    }
+
     /// Replaces the meshes drawn from now on.
     pub fn set_meshes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, meshes: &[MeshInput]) {
         self.meshes.clear();
@@ -170,11 +255,14 @@ impl MeshRenderer {
             if n == 0 || m.indices.is_empty() || m.normals.len() != m.positions.len() {
                 continue;
             }
-            let mut interleaved = Vec::with_capacity(n * 6);
+            let uvs = m.uvs.filter(|uv| uv.len() == 2 * n);
+            let mut interleaved = Vec::with_capacity(n * 8);
             for i in 0..n {
                 interleaved.extend_from_slice(&m.positions[3 * i..3 * i + 3]);
                 interleaved.extend_from_slice(&m.normals[3 * i..3 * i + 3]);
+                interleaved.extend_from_slice(uvs.map_or(&[0.0, 0.0][..], |uv| &uv[2 * i..2 * i + 2]));
             }
+            let per_mesh: [f32; 8] = [m.color[0], m.color[1], m.color[2], m.color[3], if uvs.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
             let buffer = |label, usage: wgpu::BufferUsages, bytes: &[u8]| {
                 let b = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
@@ -188,7 +276,7 @@ impl MeshRenderer {
             self.meshes.push(GpuMesh {
                 vertices: buffer("mesh vertices", wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(&interleaved)),
                 indices: buffer("mesh indices", wgpu::BufferUsages::INDEX, bytemuck::cast_slice(m.indices)),
-                color: buffer("mesh color", wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(&m.color)),
+                color: buffer("mesh color", wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(&per_mesh)),
                 count: m.indices.len() as u32,
             });
         }
@@ -267,6 +355,7 @@ impl MeshRenderer {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(1, &self.picture, &[]);
             for m in &self.meshes {
                 pass.set_vertex_buffer(0, m.vertices.slice(..));
                 pass.set_vertex_buffer(1, m.color.slice(..));

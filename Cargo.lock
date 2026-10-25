@@ -3901,6 +3901,7 @@ dependencies = [
  "image",
  "model2vec-rs",
  "png",
+ "pollster",
  "portable-pty",
  "serde",
  "serde_json",

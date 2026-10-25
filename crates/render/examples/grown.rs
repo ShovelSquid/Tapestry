@@ -17,7 +17,7 @@ fn main() {
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
 
     let golden: serde_json::Value = serde_json::from_str(include_str!("../../grow/tests/strokes.json")).unwrap();
-    let mut renderer = MeshRenderer::new(&device);
+    let mut renderer = MeshRenderer::new(&device, &queue);
     for (name, session) in golden["sessions"].as_object().unwrap() {
         let actions: Vec<Action> = serde_json::from_value(session["actions"].clone()).unwrap();
         let fit = fit_session(&actions, &FitOptions::default(), 0.1).unwrap();
@@ -27,7 +27,7 @@ fn main() {
         renderer.set_meshes(
             &device,
             &queue,
-            &[MeshInput { positions: &positions, normals: m.normals.as_ref().unwrap(), indices: &m.indices, color: [0.32, 0.24, 0.16, 1.0] }],
+            &[MeshInput { positions: &positions, normals: m.normals.as_ref().unwrap(), indices: &m.indices, color: [0.32, 0.24, 0.16, 1.0], uvs: None }],
         );
         let camera = Camera { eye: Vec3::new(5.5, 4.5, 8.0), target: Vec3::new(0.0, 2.6, 0.0), fov_y: 45f32.to_radians() };
         renderer.render(&device, &queue, [960, 720], &camera);

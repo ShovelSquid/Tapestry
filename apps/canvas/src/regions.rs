@@ -238,6 +238,8 @@ pub struct Regions {
     vault: Option<PathBuf>,
     /// `TAPESTRY_IMAGE`, opened once a vault is known.
     first: Option<PathBuf>,
+    /// A diorama asked for, waiting for the world to take it.
+    send: Option<crate::world::DioramaSource>,
 }
 
 impl Regions {
@@ -258,7 +260,28 @@ impl Regions {
             status: String::new(),
             vault: None,
             first: std::env::var_os("TAPESTRY_IMAGE").map(PathBuf::from),
+            send: None,
         }
+    }
+
+    /// The open image's regions as a diorama, once asked for.
+    pub fn take_diorama(&mut self) -> Option<crate::world::DioramaSource> {
+        self.send.take()
+    }
+
+    fn diorama(&self) -> Option<crate::world::DioramaSource> {
+        let open = self.open.as_ref()?;
+        let shapes = self
+            .regions
+            .iter()
+            .map(|r| crate::diorama::Shape {
+                name: r.name.clone(),
+                outline: r.outline.clone(),
+                relations: r.relations(),
+                depth: field(&r.head, "depth").and_then(|d| d.parse().ok()),
+            })
+            .collect();
+        Some(crate::world::DioramaSource { image: open.path.clone(), shapes })
     }
 
     /// Whether Esc belongs to the pane: a lasso or an unnamed region is open.
@@ -454,6 +477,11 @@ impl Regions {
                     }
                     None => self.status = "open a vault first".into(),
                 }
+            }
+            let can = self.open.is_some();
+            if ui.add_enabled(can, egui::Button::new("diorama")).on_hover_text("stand the regions up in the world, ordered by their relations").clicked() {
+                self.save();
+                self.send = self.diorama();
             }
             ui.label(egui::RichText::new(&self.status).color(FAINT));
         });

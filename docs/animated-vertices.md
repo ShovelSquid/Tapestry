@@ -184,3 +184,12 @@ image by path or drop it on the window; it's copied to `<vault>/Regions/<name>/`
 its own. Left-drag lassos, Enter names the region and writes its note, click selects, and the
 side panel edits the note and adds relations (`- leans on [[Wall]]`), drawn as labelled arrows.
 "Move to trash" uses the vault's `.trash`. Edits made elsewhere show within a second.
+
+Built (2026-10-24): **diorama**. The Regions pane's "diorama" button stands the image's
+regions up in World (`apps/canvas/src/diorama.rs`): each region cut from the picture and puffed
+from its outline (sketch inflation, as in Teddy and Monster Mash), in front of the whole
+picture as a backdrop. Depth: `depth:` in a note's frontmatter places it outright; otherwise
+"behind", "in front of" and "on"/"against" relations order the layers; regions nothing relates
+stand by size, bigger further back. Puff and layer spacing are sliders in World. The backdrop
+still shows what a region covered, so it repeats behind a piece that moved forward: filling
+that hole is a natural first job for the neural renderer (inpainting).
