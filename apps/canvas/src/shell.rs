@@ -60,6 +60,8 @@ pub enum PaletteAction {
     OpenVault,
     OpenExplorer,
     NewNote,
+    /// A new drawing note, with the pen down.
+    NewDrawing,
     /// Pause research (`pause: true`) or resume it.
     ToggleResearch { pause: bool },
     /// Opens the research popover.
@@ -189,6 +191,7 @@ pub fn route_palette_action(_current: &Destination, action: &PaletteAction) -> D
         | PaletteAction::OpenVault
         | PaletteAction::OpenExplorer
         | PaletteAction::NewNote
+        | PaletteAction::NewDrawing
         | PaletteAction::ToggleResearch { .. }
         | PaletteAction::ResearchSettings
         | PaletteAction::KeepSource
@@ -454,6 +457,7 @@ pub fn palette_entries(view: &VaultView, editor_tabs: &[PathBuf]) -> Vec<Palette
             PaletteAction::OpenExplorer,
         ),
         palette_entry("New note", PaletteGroup::Commands, PaletteAction::NewNote),
+        palette_entry("New drawing", PaletteGroup::Commands, PaletteAction::NewDrawing),
     ];
     entries.extend(editor_tabs.iter().map(|path| {
         PaletteEntry {

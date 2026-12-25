@@ -207,7 +207,7 @@ pub fn body_job(
 /// The one job builder behind the painted body and the in-card editor:
 /// `text[range]` at size `q`, line height 1.5 × q, the stable wrap width
 /// and the link tints.
-fn layout_job(
+pub(super) fn layout_job(
     text: &str,
     range: Range<usize>,
     links: &[(Range<usize>, LinkTint)],

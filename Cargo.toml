@@ -16,3 +16,7 @@ opt-level = 3
 # Meshing evaluates the distance field millions of times per object.
 [profile.dev.package.tapestry-grow]
 opt-level = 3
+
+# The app draws ink tiles in software; unoptimized a page takes seconds.
+[profile.dev.package.tapestry-canvas-app]
+opt-level = 1

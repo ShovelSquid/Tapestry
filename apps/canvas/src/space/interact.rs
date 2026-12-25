@@ -43,6 +43,8 @@ pub enum Op {
     KeepSource,
     /// A suggested source card sent to the trash for good (CR-2).
     DismissSource,
+    /// A note moved into the vault trash.
+    DeleteNote,
 }
 
 impl Op {
@@ -57,6 +59,7 @@ impl Op {
             Op::MoveFolder => "move folder",
             Op::KeepSource => "keep source",
             Op::DismissSource => "dismiss source",
+            Op::DeleteNote => "delete note",
         }
     }
 }
@@ -999,12 +1002,36 @@ pub fn unique_untitled(index: &VaultIndex, folder: &str) -> String {
 /// One CreateNote whose body already holds x/y for a default-size card
 /// centred on `center` (folder-local): one write, one watcher echo.
 pub fn create_note_request(index: &VaultIndex, folder: &str, center: DVec2) -> WriteRequest {
+    create_note_request_from(index, folder, center, "")
+}
+
+/// A page note from the + ball: its card at `min` (folder-local), `size`
+/// wide and high, so it has the window's shape.
+pub fn create_page_request(index: &VaultIndex, folder: &str, min: DVec2, size: (f64, f64)) -> WriteRequest {
+    let patch = LayoutPatch {
+        x: Some(min.x),
+        y: Some(min.y),
+        w: Some(size.0),
+        h: Some(size.1),
+        ..Default::default()
+    };
+    let body = splice_layout("", &patch).ok().flatten().unwrap_or_default();
+    WriteRequest {
+        kind: WriteKind::Edit(Op::CreateNote),
+        cmds: vec![VaultCmd::CreateNote {
+            rel: unique_untitled(index, folder),
+            body,
+        }],
+    }
+}
+
+fn create_note_request_from(index: &VaultIndex, folder: &str, center: DVec2, start: &str) -> WriteRequest {
     let patch = LayoutPatch {
         x: Some(center.x - CARD_W / 2.0),
         y: Some(center.y - CARD_H / 2.0),
         ..Default::default()
     };
-    let body = splice_layout("", &patch).ok().flatten().unwrap_or_default();
+    let body = splice_layout(start, &patch).ok().flatten().unwrap_or_else(|| start.to_owned());
     WriteRequest {
         kind: WriteKind::Edit(Op::CreateNote),
         cmds: vec![VaultCmd::CreateNote {

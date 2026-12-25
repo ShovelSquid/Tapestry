@@ -31,6 +31,16 @@ tungstenite = "0.29.0"
 # Static embeddings for notes (Model2Vec): no network at run time, pure Rust
 # tokenizer, fast enough for a phone.
 model2vec-rs = { version = "0.3.0", default-features = false, features = ["fancy-regex", "local-only"] }
+# Wacom's multi-touch library, loaded at run time when it is installed.
+libloading = "0.8.9"
 
 [dev-dependencies]
 pollster = "1.0.1"
+
+# Reading the pen's pressure, tilt and rotation straight from AppKit (egui
+# sees a pen as a mouse). Already in the build through winit and wgpu.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSEvent", "NSTouch", "NSView", "NSResponder", "block2"] }
+raw-window-handle = "0.6.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSGeometry", "NSSet", "NSEnumerator"] }
+block2 = "0.6.2"

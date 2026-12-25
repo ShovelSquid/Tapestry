@@ -12,11 +12,18 @@ pub mod describe;
 pub mod edges;
 pub mod edit;
 pub mod folders;
+pub mod board;
 pub mod frames;
+pub mod full;
+pub mod ink;
 pub mod interact;
 pub mod notice;
 pub mod pick;
+pub mod select;
 pub mod sources;
+pub mod raster;
+pub mod tiles;
+pub mod tools;
 #[cfg(test)]
 pub mod test_support;
 pub mod undo;
@@ -51,6 +58,10 @@ use sources::{CardLook, SourceCache, SourceFooter};
 use tapestry_vault::{KeptAnchor, Outcome, VaultCmd};
 use undo::{UndoEntry, UndoStack};
 
+/// The research chip and the breadcrumb over the board (off: the board is
+/// a blank green page).
+const SHOW_CHROME: bool = cfg!(test);
+
 /// Connection elements only (UI-SPEC accent).
 pub const LINK: Color32 = Color32::from_rgb(0x4a, 0x7f, 0xc1);
 /// Odd-depth folder frame fill and the conflict strip.
@@ -70,9 +81,6 @@ pub const FOLDER_FIT: f64 = 0.9;
 const COPY_LOADING: &str = "Loading vault…";
 const COPY_OPEN_FAILED: &str =
     "Couldn’t open this folder. Check that it exists and is readable, then choose another folder.";
-const COPY_EMPTY_HEADING: &str = "This vault is empty";
-const COPY_EMPTY_BODY: &str =
-    "Double-click anywhere to add your first note, or press Cmd-K and choose New note.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selection {
@@ -265,6 +273,35 @@ pub struct Space {
     pause_sent: Option<bool>,
     /// Pause and cap requests for the app to forward, in order.
     intents: Vec<ResearchIntent>,
+    /// The pen and every note's drawing layer.
+    ink: ink::Ink,
+    /// The note open to the whole window, if any.
+    full: Option<full::Full>,
+    /// The ball in the top left: + on the board, back in a note.
+    ball: board::Ball,
+    /// Untouched + notes to remove once a snapshot holds them.
+    drop_if_empty: Vec<String>,
+    /// A page zooming between its card and the window.
+    zoom: Option<board::Zoom>,
+    /// The page that opens when the zoom lands.
+    full_next: Option<full::Full>,
+    /// The notes the delete ball asked about ("Delete?"), until answered.
+    confirm_delete: Option<Vec<String>>,
+    /// The board's selection, in the order notes were picked.
+    picked: Vec<String>,
+    /// The open page's lasso and eraser.
+    page_tools: full::PageTools,
+    /// Ink drawn through cached tiles.
+    pub(crate) tiles: tiles::Tiles,
+    /// A press on a note's card, until it is let go (tap, hold, drag).
+    hold: Option<select::Hold>,
+    /// The card drawn in front while it is dragged.
+    raise: Option<String>,
+    /// A press on empty board, and where: released in place, it clears
+    /// the selection.
+    empty_tap: Option<egui::Pos2>,
+    /// The delete ball, top right, while an own note is selected.
+    delete_ball: board::Ball,
 }
 
 impl Default for Space {
@@ -320,6 +357,20 @@ impl Default for Space {
             cap_sent: None,
             pause_sent: None,
             intents: Vec::new(),
+            ink: ink::Ink::default(),
+            full: None,
+            ball: board::Ball::default(),
+            drop_if_empty: Vec::new(),
+            zoom: None,
+            full_next: None,
+            confirm_delete: None,
+            picked: Vec::new(),
+            page_tools: full::PageTools::default(),
+            tiles: if cfg!(test) { tiles::Tiles::inline() } else { tiles::Tiles::default() },
+            hold: None,
+            raise: None,
+            empty_tap: None,
+            delete_ball: board::Ball::default(),
         }
     }
 }
@@ -580,10 +631,9 @@ impl Space {
             self.camera.update_focus(&self.frames, canvas);
         }
         // The dragged card, else the selected one, is drawn last in its folder.
-        let raised = self.interaction.dragged().or(match &self.selection {
-            Some(Selection::Card(rel)) => Some(rel.as_str()),
-            _ => None,
-        });
+        // Only a card being dragged comes to the front: selecting one
+        // leaves the stack as it was.
+        let raised = self.interaction.dragged().or(self.raise.as_deref());
         let (overlay, memo) = (&self.interaction.overlay, &self.memo);
         let rect_of = |n: &NoteMeta| drawn_rect(overlay, memo, n);
         self.items = pick::visible(&index, &self.frames, &self.camera, canvas, &rect_of, raised);
@@ -650,6 +700,17 @@ impl Space {
     /// Esc on the graph: a live card move or resize snaps back with no
     /// write; otherwise the selection clears. The camera never moves.
     pub fn cancel(&mut self) {
+        // In a note open to the window, Esc goes back to the board.
+        if self.full.is_some() {
+            let now = self.now;
+            self.leave_full(now);
+            return;
+        }
+        // On the board Esc lets go of the selection.
+        if !self.picked.is_empty() {
+            self.clear_picked();
+            return;
+        }
         // Esc precedence (UI-SPEC): the `[[` popup or description field
         // (the typed text stays), a live move or resize, then edit mode
         // (the save is flushed), then the selection. The research popover
@@ -1521,6 +1582,12 @@ impl Space {
     /// Cmd-Z on the graph: restores the last create, move or resize from
     /// the bytes the Store reported. Nothing to undo does nothing.
     pub fn undo(&mut self) {
+        // On a page, or with the pen down, Cmd-Z takes back ink first
+        // (strokes, erasing, lasso moves).
+        if (self.ink.pen || self.full.is_some()) && self.ink.undo() {
+            self.page_tools.picked.clear();
+            return;
+        }
         if self.undo_after_anchor.is_some() {
             // Already waiting for an anchor; that undo runs when it lands.
             return;
@@ -1792,6 +1859,27 @@ impl Space {
         self.outbox.push(Sent::new(request));
     }
 
+    /// The board's New drawing: a drawing note at the canvas centre, with
+    /// the pen down to draw on it.
+    pub fn new_drawing(&mut self, view: &VaultView) {
+        let now = self.now;
+        self.create_and_open(view, now);
+    }
+
+
+
+    /// The selected own notes the delete ball would delete.
+    fn deletable(&self) -> Vec<String> {
+        let Some(index) = &self.index else {
+            return Vec::new();
+        };
+        self.picked
+            .iter()
+            .filter(|rel| !self.look_of(rel).is_source() && index.notes.contains_key(*rel))
+            .cloned()
+            .collect()
+    }
+
     #[cfg(test)]
     fn notice_text(&self) -> Option<&str> {
         self.notice.as_ref().map(|n| n.text.as_str())
@@ -1801,7 +1889,7 @@ impl Space {
     /// No keys are bound here; Cmd-plus, Cmd-minus and Cmd-0 stay egui's UI zoom.
     pub fn show(&mut self, ui: &mut egui::Ui, view: &VaultView) -> SpaceOutput {
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(crate::PAPER))
+            .frame(egui::Frame::NONE.fill(board::GROUND))
             .show(ui, |ui| self.show_inside(ui, view))
             .inner
     }
@@ -1811,6 +1899,37 @@ impl Space {
         let now = ui.input(|i| i.time);
         let response = ui.interact(canvas, ui.id().with("space"), egui::Sense::click_and_drag());
         self.canvas = canvas;
+        self.ink.set_root(view.snapshot.as_ref().map(|s| s.root.as_path()));
+        self.drop_empty_notes();
+        // A note open to the whole window is all there is.
+        self.now = now;
+        // The pen's events since the last frame (taken every frame, so none
+        // are left over for the next stroke).
+        let pen = crate::tablet::Frame::take(ui.ctx());
+        // A pinch's fingers moving together, as a pan (taken every frame so
+        // none is left over).
+        let pinch_pan = crate::tablet::take_pinch_pan(ui.ctx().content_rect().size());
+        // A Wacom tablet's two fingers: pan, zoom and turn together. While
+        // they're down, the driver's own gestures would move the view twice.
+        let wacom = crate::wacom::take();
+        let pinch_pan = if wacom.active { egui::Vec2::ZERO } else { pinch_pan };
+        if self.full.is_some() {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.leave_full(now);
+            } else {
+                self.prepare(view, canvas, now);
+                self.show_full(ui, canvas, now, pen, pinch_pan, wacom);
+                if self.full.is_some() {
+                    return SpaceOutput {
+                        canvas,
+                        select_in_explorer: self.explorer_sync.take(),
+                        open_url: self.open_url.take(),
+                    };
+                }
+            }
+        }
+        let ball_at = board::ball_center(canvas);
+        let delete_at = board::right_ball_center(canvas);
 
         // Any press or key stops a fly where it is.
         let (pressed, keyed) = ui.input(|i| {
@@ -1864,6 +1983,22 @@ impl Space {
                 self.act_on_source(&index, &rel, SourceAction::Dismiss);
             }
         }
+        // With the keyboard free, Delete or Backspace moves a selected own
+        // note to the trash (Cmd-Z brings it back).
+        if self.editor.is_none()
+            && self.interaction.describe.is_none()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && let Some(Selection::Card(rel)) = self.selection.clone()
+            && !self.look_of(&rel).is_source()
+        {
+            let pressed = [egui::Key::Delete, egui::Key::Backspace]
+                .into_iter()
+                .any(|k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k)));
+            if pressed {
+                let picked = self.deletable();
+                self.confirm_delete = Some(if picked.is_empty() { vec![rel] } else { picked });
+            }
+        }
         // Enter with the keyboard free edits the selected card.
         if self.editor.is_none()
             && self.interaction.describe.is_none()
@@ -1892,6 +2027,59 @@ impl Space {
         };
         let (events, any_down) = ui.input(|i| (i.events.clone(), i.pointer.any_down()));
         for event in events {
+            // The + ball makes a note on the press; the delete ball asks
+            // before it deletes the selected one.
+            match &event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
+                    if ours(*pos) && self.zoom.is_none() =>
+                {
+                    if self.ball.contains(ball_at, *pos) {
+                        self.ball.press();
+                        // With a selection the ball is ✓: done selecting.
+                        if self.picked.is_empty() {
+                            self.create_and_open(view, now);
+                            break;
+                        }
+                        self.clear_picked();
+                        continue;
+                    }
+                    let deletable = self.deletable();
+                    if !deletable.is_empty() && self.delete_ball.contains(delete_at, *pos) {
+                        self.delete_ball.press();
+                        self.confirm_delete = Some(deletable);
+                        continue;
+                    }
+                    // A note's title or body: tap opens, hold selects.
+                    match self.pick(*pos) {
+                        Hit::Card { rel, part: CardPart::Title | CardPart::Body { .. } } => {
+                            self.card_press(rel, *pos, now);
+                            continue;
+                        }
+                        // Empty board: a drag pans as before; a tap (see the
+                        // release) lets go of the selection.
+                        Hit::Empty { .. } => self.empty_tap = Some(*pos),
+                        _ => self.empty_tap = None,
+                    }
+                }
+                egui::Event::PointerMoved(pos) if self.hold.is_some() => {
+                    self.hold_move(*pos);
+                    continue;
+                }
+                egui::Event::PointerButton { pos, pressed: false, .. } => {
+                    self.ball.release();
+                    self.delete_ball.release();
+                    if self.hold.is_some() {
+                        self.hold_release(now);
+                        continue;
+                    }
+                    if let Some(at) = self.empty_tap.take()
+                        && (*pos - at).length() <= select::SLOP
+                    {
+                        self.clear_picked();
+                    }
+                }
+                _ => {}
+            }
             let gesture = match event {
                 egui::Event::PointerButton {
                     pos,
@@ -1926,24 +2114,45 @@ impl Space {
         {
             self.apply_gesture(view, Gesture::Release { pos, time: now }, now);
         }
+        // A hold that has lasted long enough selects, even with the
+        // pointer still.
+        self.hold_tick(now);
+        // On the board a double-click only edits a connection's label (a
+        // tap opens a note; the + ball makes one).
         if response.double_clicked()
             && let Some(pos) = response.interact_pointer_pos()
+            && matches!(self.pick(pos), Hit::EdgeLabel { .. })
         {
             self.apply_gesture(view, Gesture::DoubleClick { pos }, now);
         }
 
-        // Zoom at the pointer: pinch or Cmd+wheel, else the vertical wheel.
-        // Horizontal scroll does nothing. Over the edited card the wheel
-        // scrolls its text instead.
+        // Fingers move the view: two-finger scroll pans, a pinch zooms about
+        // the pointer, and a mouse wheel zooms too. Over the edited card
+        // they scroll its text instead.
         let over_editor = |pos: egui::Pos2| self.edited_rect().is_some_and(|r| r.contains(pos));
         if let Some(pos) = response.hover_pos()
             && !over_editor(pos)
         {
-            let (scroll_y, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-            if zoom != 1.0 {
-                self.apply_view_input(ViewInput::PinchAt { pos, factor: zoom });
-            } else if scroll_y != 0.0 {
-                self.apply_view_input(ViewInput::WheelAt { pos, scroll_y });
+            // While a Wacom tablet's two fingers are down, its driver's own
+            // zoom and scroll would double them: the fingers lead.
+            let mut g = if wacom.active { board::Gestures::NONE } else { board::Gestures::read(ui.ctx()) };
+            g.pan += pinch_pan;
+            if wacom.active {
+                let size = canvas.size();
+                let at = canvas.min + egui::vec2(wacom.center[0] * size.x, wacom.center[1] * size.y);
+                g.pan += egui::vec2(wacom.pan[0] * size.x, wacom.pan[1] * size.y);
+                if wacom.zoom != 1.0 {
+                    self.apply_view_input(ViewInput::PinchAt { pos: at, factor: wacom.zoom });
+                }
+            }
+            if g.pinch != 1.0 {
+                self.apply_view_input(ViewInput::PinchAt { pos, factor: g.pinch });
+            }
+            if g.pan != egui::Vec2::ZERO {
+                self.apply_view_input(ViewInput::PanBy(g.pan));
+            }
+            if g.wheel != 0.0 {
+                self.apply_view_input(ViewInput::WheelAt { pos, scroll_y: g.wheel });
             }
         }
 
@@ -1969,7 +2178,12 @@ impl Space {
             .hover_pos()
             .filter(|p| self.edited_rect().is_none_or(|r| !r.contains(*p)))
             .map(|p| self.pick(p));
-        let cursor = if self.interaction.is_resizing() {
+        let over_ball = response.hover_pos().is_some_and(|p| self.ball.contains(ball_at, p));
+        let over_delete =
+            !self.deletable().is_empty() && response.hover_pos().is_some_and(|p| self.delete_ball.contains(delete_at, p));
+        let cursor = if over_ball || over_delete {
+            Some(egui::CursorIcon::PointingHand)
+        } else if self.interaction.is_resizing() {
             Some(egui::CursorIcon::ResizeNwSe)
         } else if self.interaction.link_drag().is_some() {
             Some(egui::CursorIcon::Crosshair)
@@ -2017,6 +2231,7 @@ impl Space {
         // labels, the editor. The edges' slot is filled once the cards have
         // recorded this frame's rows.
         let painter = ui.painter_at(canvas);
+        board::paint_ground(&painter, canvas);
         if view.snapshot.is_some() {
             self.paint_frames(&painter, hover.as_ref());
         }
@@ -2032,6 +2247,12 @@ impl Space {
                 Some(Hit::Card { rel, .. }) => Some(rel.as_str()),
                 _ => None,
             };
+            // Every visible card's ink, loaded once (then kept).
+            for d in &self.items {
+                if let Item::Card { rel } = &d.item {
+                    self.ink.layer(rel);
+                }
+            }
             for d in &self.items {
                 let Item::Card { rel } = &d.item else {
                     continue;
@@ -2039,7 +2260,8 @@ impl Space {
                 let Some(note) = index.notes.get(rel) else {
                     continue;
                 };
-                let state = if self.selection.as_ref() == Some(&Selection::Card(rel.clone())) {
+                let picked = self.is_picked(rel);
+                let state = if picked || self.selection.as_ref() == Some(&Selection::Card(rel.clone())) {
                     cards::CardState::Selected
                 } else if hovered == Some(rel.as_str()) {
                     cards::CardState::Hover
@@ -2048,6 +2270,12 @@ impl Space {
                 };
                 let edited = editing.as_deref() == Some(rel.as_str());
                 let look = self.look_of(rel);
+                // A card is its page in small: shadow, sheet, text, and the
+                // page's ink over them.
+                if d.lod != pick::Lod::Block {
+                    let radius = (12.0 * d.px_per_local).clamp(2.0, 14.0);
+                    painter.add(board::card_shadow(1.0).as_shape(d.rect, radius));
+                }
                 if let Some(body) = cards::paint_card(&painter, d, note, index, state, edited, look) {
                     if let Some(area) = cards::body_area_with(d, look.footer_local()) {
                         let area = area.intersect(canvas);
@@ -2055,6 +2283,25 @@ impl Space {
                         self.rows.insert(rel.clone(), rows);
                     }
                     self.bodies.insert(rel.clone(), body);
+                }
+                if d.lod != pick::Lod::Block
+                    && let Some(layer) = self.ink.get(rel)
+                {
+                    let place = full::page_place(d.rect, d.rect.width() as f64 / d.px_per_local as f64);
+                    let generation = self.ink.generation(rel);
+                    let root = self.ink.root();
+                    let ctx = painter.ctx().clone();
+                    self.tiles.paint(&ctx, &painter, rel, layer, generation, root, place, d.rect, ink::Look::FULL, self.now);
+                }
+                // Selected: a blue line just outside the black border.
+                if picked {
+                    let radius = (12.0 * d.px_per_local).clamp(2.0, 14.0);
+                    painter.rect_stroke(
+                        d.rect.expand(4.0),
+                        radius + 4.0,
+                        egui::Stroke::new(2.5, board::SELECT_BLUE),
+                        egui::StrokeKind::Middle,
+                    );
                 }
                 let lit = match &hover {
                     Some(Hit::Card {
@@ -2114,6 +2361,35 @@ impl Space {
         }
         self.show_edge_menu(ui, &response);
         self.show_card_menu(ui, &response);
+        // The ball, over everything on the board.
+        let hover_pos = response.hover_pos();
+        let over = hover_pos.is_some_and(|p| self.ball.contains(ball_at, p));
+        self.ball.hover(over, hover_pos.map_or(0.0, |p| (p - ball_at).angle()));
+        self.ball.step(now);
+        let glyph = if self.picked.is_empty() { board::Glyph::Plus } else { board::Glyph::Check };
+        self.ball.paint(&painter, ball_at, glyph, board::NEW_BALL);
+        // The delete ball, and how many are selected, while own notes are.
+        let deletable = self.deletable();
+        if !deletable.is_empty() {
+            let n = deletable.len();
+            let label = if n == 1 { "1 note selected".to_owned() } else { format!("{n} notes selected") };
+            painter.text(
+                delete_at - egui::vec2(board::BALL_RADIUS * 1.35 + 14.0, 0.0),
+                egui::Align2::RIGHT_CENTER,
+                label,
+                egui::FontId::proportional(20.0),
+                crate::INK,
+            );
+            let over = hover_pos.is_some_and(|p| self.delete_ball.contains(delete_at, p));
+            self.delete_ball.hover(over, hover_pos.map_or(0.0, |p| (p - delete_at).angle()));
+            self.delete_ball.step(now);
+            self.delete_ball.paint(&painter, delete_at, board::Glyph::Cross, board::DELETE_BALL);
+        } else {
+            self.delete_ball = board::Ball::default();
+        }
+        self.show_zoom(ui, canvas, now);
+        self.show_confirm_delete(ui);
+        ui.ctx().request_repaint();
 
         // The Phase 2 status lines.
         match &view.status {
@@ -2151,13 +2427,14 @@ impl Space {
             && let Some(index) = &self.index
             && index.notes.keys().all(|rel| frames::is_folder_note(rel))
         {
-            paint_empty_state(&painter, canvas);
+            // The board is a blank green page until the first note.
         }
 
         // The research chip, once the vault has a snapshot and the worker
         // has reported (never while loading, with no vault, or research off).
+        // The board shows no chrome: no research chip, no breadcrumb.
         let chip = match (&view.snapshot, &self.research_ui.status) {
-            (Some(_), Some(status)) => {
+            (Some(_), Some(status)) if SHOW_CHROME => {
                 let face = chip::chip_face(status, self.found, now);
                 let counter = chip::counter(self.research_ui.today, self.research_ui.cap);
                 let width = chip::chip_width(&painter, &face.1, &counter);
@@ -2176,7 +2453,7 @@ impl Space {
         // The breadcrumb takes the Phase 2 title slot, below the
         // partial-error line when that shows; a click flies to its folder.
         // While the chip shows it stops 16 short of it.
-        if let Some(snapshot) = &view.snapshot {
+        if SHOW_CHROME && let Some(snapshot) = &view.snapshot {
             let partial = matches!(view.status, VaultStatus::Error(_));
             if let (_, Some(slot)) = workspace_overlay_rects(canvas, partial, true) {
                 let room = chip.as_ref().map_or(0.0, |(_, _, w)| w + chip::CRUMB_CLEARANCE);
@@ -2726,25 +3003,6 @@ fn caret_line(after: &str, sent: &str, caret: usize) -> Option<usize> {
         at -= 1;
     }
     Some(front.matches('\n').count() + sent[..at].matches('\n').count())
-}
-
-/// The empty-vault heading and hint, centred on the canvas.
-fn paint_empty_state(painter: &egui::Painter, canvas: egui::Rect) {
-    let c = canvas.center();
-    painter.text(
-        c - egui::vec2(0.0, 4.0),
-        egui::Align2::CENTER_BOTTOM,
-        COPY_EMPTY_HEADING,
-        crate::title(20.0),
-        crate::INK,
-    );
-    painter.text(
-        c + egui::vec2(0.0, 4.0),
-        egui::Align2::CENTER_TOP,
-        COPY_EMPTY_BODY,
-        egui::FontId::proportional(14.0),
-        crate::MUTED,
-    );
 }
 
 /// The space's view of the canvas for the gesture state machine.
@@ -4597,61 +4855,409 @@ mod tests {
     }
 
     #[test]
-    fn clicking_a_card_selects_it_and_syncs_the_explorer_without_navigating() {
+    fn on_a_page_the_lasso_moves_and_deletes_strokes_and_the_eraser_cuts_them() {
+        let (_root, _host, view) = research_host("page-tools");
+        let mut space = Space::default();
+        let mut h = Headless::new();
+        h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        space.full = Some(full::Full {
+            rel: OWN.into(),
+            tool: full::Tool::Brush,
+            view: full::PageView::default(),
+            drag: None,
+            fresh: false,
+        });
+        let btn = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let key = |k: egui::Key| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let strokes = |space: &Space| space.ink.get(OWN).map_or(0, |d| d.strokes.len());
+        // A stroke with the brush, 300..500 along y = 400.
+        let (a, b) = (egui::pos2(300.0, 400.0), egui::pos2(500.0, 400.0));
+        h.frame(&mut space, &view, canvas(), 0.1, vec![egui::Event::PointerMoved(a), btn(a, true)]);
+        h.frame(&mut space, &view, canvas(), 0.2, vec![egui::Event::PointerMoved(b), btn(b, false)]);
+        assert_eq!(strokes(&space), 1);
+        let first_x = |space: &Space| {
+            let d = space.ink.get(OWN).unwrap();
+            d.strokes[0].samples(d.pressure_max())[0].pos.x
+        };
+        let x0 = first_x(&space);
+
+        // L for the lasso; a loop round the stroke picks it.
+        h.frame(&mut space, &view, canvas(), 0.3, vec![key(egui::Key::L)]);
+        assert_eq!(space.full.as_ref().unwrap().tool, full::Tool::Lasso);
+        let ring = [(280.0, 380.0), (520.0, 380.0), (520.0, 420.0), (280.0, 420.0), (281.0, 381.0)];
+        let mut loop_events = vec![egui::Event::PointerMoved(egui::pos2(280.0, 380.0)), btn(egui::pos2(280.0, 380.0), true)];
+        loop_events.extend(ring.iter().map(|(x, y)| egui::Event::PointerMoved(egui::pos2(*x, *y))));
+        loop_events.push(btn(egui::pos2(281.0, 381.0), false));
+        h.frame(&mut space, &view, canvas(), 0.4, loop_events);
+        assert_eq!(space.page_tools.picked, [0]);
+        // A drag from the picked stroke moves it, as one undoable change.
+        let grab = egui::pos2(400.0, 400.0);
+        let to = grab + egui::vec2(100.0, 0.0);
+        h.frame(
+            &mut space,
+            &view,
+            canvas(),
+            0.5,
+            vec![egui::Event::PointerMoved(grab), btn(grab, true), egui::Event::PointerMoved(grab + egui::vec2(40.0, 0.0)), egui::Event::PointerMoved(to), btn(to, false)],
+        );
+        assert!(first_x(&space) > x0 + 1.0, "{} vs {x0}", first_x(&space));
+        assert_eq!(space.page_tools.picked, [0], "still picked after the move");
+        // Delete takes it out; Cmd-Z brings it back, then puts it back where it was.
+        h.frame(&mut space, &view, canvas(), 0.6, vec![key(egui::Key::Delete)]);
+        assert_eq!(strokes(&space), 0);
+        space.undo();
+        assert_eq!(strokes(&space), 1);
+        space.undo();
+        assert!((first_x(&space) - x0).abs() < 1e-3);
+
+        // E for the eraser, set to cut: a drag across the middle cuts the
+        // stroke in two.
+        h.frame(&mut space, &view, canvas(), 0.7, vec![key(egui::Key::E)]);
+        space.ink.prefs.eraser.mode = ink::EraseMode::Partial;
+        let (top, bottom) = (egui::pos2(400.0, 370.0), egui::pos2(400.0, 430.0));
+        h.frame(
+            &mut space,
+            &view,
+            canvas(),
+            0.8,
+            vec![egui::Event::PointerMoved(top), btn(top, true), egui::Event::PointerMoved(bottom), btn(bottom, false)],
+        );
+        assert_eq!(strokes(&space), 2);
+        space.undo();
+        assert_eq!(strokes(&space), 1, "one undo for the whole sweep");
+
+        // Set to mask: the stroke stays as it was, and the sweep is one
+        // eraser stroke on top of it, however many moves it took.
+        space.ink.prefs.eraser.mode = ink::EraseMode::Mask;
+        let before = space.ink.get(OWN).unwrap().strokes[0].clone();
+        let mid = egui::pos2(400.0, 400.0);
+        h.frame(
+            &mut space,
+            &view,
+            canvas(),
+            0.9,
+            vec![
+                egui::Event::PointerMoved(top),
+                btn(top, true),
+                egui::Event::PointerMoved(mid),
+                egui::Event::PointerMoved(bottom),
+                btn(bottom, false),
+            ],
+        );
+        let d = space.ink.get(OWN).unwrap();
+        assert_eq!(d.strokes.len(), 2);
+        assert_eq!(d.strokes[0], before, "the stroke itself is untouched");
+        assert!(d.brush(d.strokes[1].brush).is_eraser());
+        assert_eq!(d.strokes[1].samples(d.pressure_max()).len(), 3, "its pieces became one stroke");
+        assert_eq!(d.erased_by(1), [0]);
+        space.undo();
+        assert_eq!(strokes(&space), 1, "one undo for the mask too");
+    }
+
+    #[test]
+    fn a_pinch_zooms_a_page_with_either_tool() {
+        let (_root, _host, view) = research_host("pinch-page");
+        let mut space = Space::default();
+        let mut h = Headless::new();
+        h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        for (i, tool) in [full::Tool::Text, full::Tool::Brush].into_iter().enumerate() {
+            space.full = Some(full::Full {
+                rel: OWN.into(),
+                tool,
+                view: full::PageView::default(),
+                drag: None,
+                fresh: false,
+            });
+            let at = egui::pos2(400.0, 300.0);
+            let t = 1.0 + i as f64;
+            h.frame(&mut space, &view, canvas(), t, vec![egui::Event::PointerMoved(at)]);
+            h.frame(&mut space, &view, canvas(), t + 0.1, vec![egui::Event::Zoom(1.5)]);
+            h.frame(&mut space, &view, canvas(), t + 0.2, vec![egui::Event::Zoom(1.2)]);
+            let zoom = space.full.as_ref().unwrap().view.zoom;
+            assert!((zoom - 1.8).abs() < 1e-3, "{tool:?}: {zoom}");
+        }
+    }
+
+    #[test]
+    fn two_fingers_turn_a_page_with_either_tool_and_a_tap_on_text_sets_it_upright() {
+        let (_root, _host, view) = research_host("turn-page");
+        let mut space = Space::default();
+        let mut h = Headless::new();
+        h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        let btn = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (i, tool) in [full::Tool::Brush, full::Tool::Text].into_iter().enumerate() {
+            space.full = Some(full::Full {
+                rel: OWN.into(),
+                tool,
+                view: full::PageView::default(),
+                drag: None,
+                fresh: false,
+            });
+            let at = egui::pos2(400.0, 300.0);
+            let t = 1.0 + i as f64;
+            h.frame(&mut space, &view, canvas(), t, vec![egui::Event::PointerMoved(at)]);
+            h.frame(&mut space, &view, canvas(), t + 0.1, vec![egui::Event::Rotate(0.3)]);
+            h.frame(&mut space, &view, canvas(), t + 0.2, Vec::new());
+            let angle = space.full.as_ref().unwrap().view.angle;
+            assert!((angle - 0.3).abs() < 1e-4, "{tool:?} keeps its turn: {angle}");
+        }
+        // With Text, a tap on the turned page's text turns it upright.
+        let text_at = space.full.as_ref().map(|f| {
+            let content = Space::page_content(canvas());
+            f.view.place(content, space.card_w(OWN)).to_screen(egui::vec2(60.0, 40.0))
+        });
+        let text_at = text_at.unwrap();
+        h.frame(&mut space, &view, canvas(), 3.0, vec![egui::Event::PointerMoved(text_at), btn(text_at, true)]);
+        h.frame(&mut space, &view, canvas(), 3.1, vec![btn(text_at, false)]);
+        assert_eq!(space.full.as_ref().unwrap().view.angle, 0.0);
+    }
+
+    #[test]
+    fn two_fingers_pan_a_page_mid_stroke_without_breaking_the_stroke() {
+        let (root, host, view) = research_host("pan-mid-stroke");
+        let mut space = Space::default();
+        let mut h = Headless::new();
+        h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        // Open a page and take the pen.
+        space.full = Some(full::Full {
+            rel: OWN.into(),
+            tool: full::Tool::Brush,
+            view: full::PageView::default(),
+            drag: None,
+            fresh: false,
+        });
+        let btn = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let scroll = |delta: egui::Vec2| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (a, b) = (egui::pos2(400.0, 300.0), egui::pos2(500.0, 300.0));
+        h.frame(&mut space, &view, canvas(), 0.1, vec![egui::Event::PointerMoved(a), btn(a, true)]);
+        assert!(space.ink.live.is_some(), "the pen is down");
+        // The fingers pan the page 100 right while the pen holds still on
+        // screen, then the pen moves 100 right on screen.
+        h.frame(&mut space, &view, canvas(), 0.2, vec![scroll(egui::vec2(100.0, 0.0)), egui::Event::PointerMoved(a)]);
+        h.frame(&mut space, &view, canvas(), 0.3, vec![egui::Event::PointerMoved(b)]);
+        let live = space.ink.live.clone().expect("the stroke goes on through the pan");
+        let xs: Vec<f32> = live.samples.iter().map(|s| s.pos.x).collect();
+        // On the page: the pan moved the pen 100 screen px left of where it
+        // started, then it came back to the start.
+        assert!(xs[1] < xs[0], "{xs:?}");
+        assert!((xs[2] - xs[0]).abs() < 0.2, "{xs:?}");
+        h.frame(&mut space, &view, canvas(), 0.4, vec![btn(b, false)]);
+        assert!(space.ink.live.is_none());
+        let _ = (host, std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn a_drag_on_a_pages_margin_or_with_space_held_pans_it() {
+        let (root, host, view) = research_host("page-drag-pan");
+        let mut space = Space::default();
+        let mut h = Headless::new();
+        h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        let open = |tool| full::Full {
+            rel: OWN.into(),
+            tool,
+            view: full::PageView::default(),
+            drag: None,
+            fresh: false,
+        };
+        let btn = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Text tool: the left margin, outside the text column.
+        space.full = Some(open(full::Tool::Text));
+        let a = egui::pos2(canvas().min.x + 10.0, 400.0);
+        h.frame(&mut space, &view, canvas(), 0.1, vec![egui::Event::PointerMoved(a), btn(a, true)]);
+        h.frame(&mut space, &view, canvas(), 0.2, vec![egui::Event::PointerMoved(a + egui::vec2(30.0, -20.0))]);
+        h.frame(&mut space, &view, canvas(), 0.3, vec![btn(a + egui::vec2(30.0, -20.0), false)]);
+        assert_eq!(space.full.as_ref().unwrap().view.offset, egui::vec2(30.0, -20.0));
+
+        // Pen tool with Space held: a pan, not a stroke.
+        space.full = Some(open(full::Tool::Brush));
+        let space_key = |pressed| egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let b = egui::pos2(400.0, 300.0);
+        h.frame(&mut space, &view, canvas(), 1.0, vec![space_key(true), egui::Event::PointerMoved(b), btn(b, true)]);
+        h.frame(&mut space, &view, canvas(), 1.1, vec![egui::Event::PointerMoved(b + egui::vec2(-50.0, 0.0))]);
+        h.frame(&mut space, &view, canvas(), 1.2, vec![btn(b + egui::vec2(-50.0, 0.0), false), space_key(false)]);
+        assert_eq!(space.full.as_ref().unwrap().view.offset, egui::vec2(-50.0, 0.0));
+        assert!(space.ink.get(OWN).is_none_or(|l| l.strokes.is_empty()), "nothing was drawn");
+        let _ = (host, std::fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn pressing_the_ball_makes_a_note_and_opens_it_blank() {
+        let view = nested_view();
+        let mut space = Space::default();
+        let mut h = Headless::new();
+        h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        let at = board::ball_center(canvas());
+        let press = egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.frame(&mut space, &view, canvas(), 0.1, vec![egui::Event::PointerMoved(at), press]);
+        // Made on the press, not the release.
+        let [VaultCmd::CreateNote { rel, .. }] = &space.outbox[0].request.cmds[..] else {
+            panic!("{:?}", space.outbox);
+        };
+        let rel = rel.clone();
+        assert!(space.ball.pressed);
+        // Its page zooms out of the ball for a fifth of a second, then opens.
+        assert!(space.zoom.as_ref().is_some_and(|z| z.opening && z.rel == rel));
+        assert!(space.full.is_none());
+        h.frame(&mut space, &view, canvas(), 0.35, Vec::new());
+        let full = space.full.clone().expect("opened");
+        assert_eq!((full.rel.as_str(), full.fresh), (rel.as_str(), true));
+        // Left untouched, it is removed again once it exists.
+        space.cancel();
+        assert!(space.full.is_none());
+        assert_eq!(space.drop_if_empty, vec![rel]);
+    }
+
+    #[test]
+    fn tap_opens_hold_selects_taps_add_and_a_held_drag_moves_them_all() {
         let view = nested_view();
         let mut space = Space::default();
         assert!(space.navigate_now(&view, NavigationTarget::new(NavigationKind::Folder, "A")));
         let mut h = Headless::new();
         h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
         h.frame(&mut space, &view, canvas(), 0.5, Vec::new());
-        // Select Alpha first, so Beta is not already last.
-        space.selection = Some(Selection::Card("A/Alpha.md".into()));
-        h.frame(&mut space, &view, canvas(), 0.6, Vec::new());
-        let camera = space.camera.clone();
-        let click = |pos: egui::Pos2| {
-            let button = |pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        let btn = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
         };
+        let tap = |pos: egui::Pos2| vec![egui::Event::PointerMoved(pos), btn(pos, true), btn(pos, false)];
+        let order = |space: &Space| -> Vec<String> {
+            space.items.iter().filter_map(|d| match &d.item { Item::Card { rel } => Some(rel.clone()), _ => None }).collect()
+        };
+        let alpha = space.card_screen_rect("A/Alpha.md").unwrap().center();
         let beta = space.card_screen_rect("A/Beta.md").unwrap().center();
-        let (_, out) = h.run(&mut space, &view, canvas(), 1.0, click(beta));
-        assert_eq!(out.select_in_explorer.as_deref(), Some("A/Beta.md"));
-        assert_eq!(space.selection(), Some(&Selection::Card("A/Beta.md".into())));
-        assert_eq!(space.camera, camera);
-        assert!(space.fly.is_none() && space.pending.is_none());
-        let index = index_of(&view);
-        let in_a: Vec<&str> = space
-            .items
+        let stack = order(&space);
+
+        // A tap opens.
+        h.frame(&mut space, &view, canvas(), 1.0, tap(beta));
+        assert!(space.zoom.as_ref().is_some_and(|z| z.opening && z.rel == "A/Beta.md"));
+        assert!(space.picked.is_empty());
+        space.zoom = None;
+        space.full_next = None;
+
+        // A hold selects, once a fifth of a second has passed.
+        h.frame(&mut space, &view, canvas(), 2.0, vec![egui::Event::PointerMoved(alpha), btn(alpha, true)]);
+        assert!(space.picked.is_empty(), "not yet");
+        h.frame(&mut space, &view, canvas(), 2.25, Vec::new());
+        assert_eq!(space.picked, ["A/Alpha.md"]);
+        h.frame(&mut space, &view, canvas(), 2.3, vec![btn(alpha, false)]);
+        assert!(space.zoom.is_none() && space.outbox.is_empty(), "a hold neither opens nor writes");
+
+        // With a selection, a tap adds (and takes out); nothing comes forward.
+        h.frame(&mut space, &view, canvas(), 3.0, tap(beta));
+        assert_eq!(space.picked, ["A/Alpha.md", "A/Beta.md"]);
+        assert!(space.zoom.is_none());
+        h.frame(&mut space, &view, canvas(), 3.1, Vec::new());
+        assert_eq!(order(&space), stack, "selection leaves the stack alone");
+
+        // A held drag moves every selected card, as one write.
+        h.frame(&mut space, &view, canvas(), 4.0, vec![egui::Event::PointerMoved(beta), btn(beta, true)]);
+        h.frame(&mut space, &view, canvas(), 4.25, Vec::new());
+        let to = beta + egui::vec2(60.0, 20.0);
+        h.frame(&mut space, &view, canvas(), 4.3, vec![egui::Event::PointerMoved(to)]);
+        h.frame(&mut space, &view, canvas(), 4.35, vec![btn(to, false)]);
+        let moves: Vec<_> = space.outbox.iter().filter(|s| s.request.kind == WriteKind::Edit(Op::MoveCard)).collect();
+        assert_eq!(moves.len(), 1);
+        let rels: Vec<&str> = moves[0]
+            .request
+            .cmds
             .iter()
-            .filter_map(|d| match &d.item {
-                Item::Card { rel } if index.notes[rel].folder == "A" => Some(rel.as_str()),
+            .filter_map(|c| match c {
+                VaultCmd::SetLayout { rel, .. } => Some(rel.as_str()),
                 _ => None,
             })
             .collect();
-        assert_eq!(in_a.last(), Some(&"A/Beta.md"), "{in_a:?}");
-        // The next frame reports nothing new.
-        let (_, out) = h.run(&mut space, &view, canvas(), 1.5, Vec::new());
-        assert_eq!(out.select_in_explorer, None);
+        assert_eq!(rels, ["A/Alpha.md", "A/Beta.md"]);
 
-        // A click on empty canvas clears the selection.
+        // From a selected note no hold is needed: the drag moves the group
+        // at once, and the board stays put.
+        space.outbox.clear();
+        let camera = space.camera.clone();
+        let alpha_now = space.card_screen_rect("A/Alpha.md").unwrap().center();
+        let to = alpha_now + egui::vec2(-50.0, 30.0);
+        let quick = vec![
+            egui::Event::PointerMoved(alpha_now),
+            btn(alpha_now, true),
+            egui::Event::PointerMoved(alpha_now + egui::vec2(-20.0, 10.0)),
+            egui::Event::PointerMoved(to),
+            btn(to, false),
+        ];
+        h.frame(&mut space, &view, canvas(), 4.6, quick);
+        let moves: Vec<_> = space.outbox.iter().filter(|s| s.request.kind == WriteKind::Edit(Op::MoveCard)).collect();
+        assert_eq!(moves.len(), 1, "a quick drag from a selected note moves the group");
+        assert_eq!(moves[0].request.cmds.len(), 2);
+        assert_eq!(space.camera, camera, "and doesn't pan");
+        assert_eq!(space.picked, ["A/Alpha.md", "A/Beta.md"], "nor change the selection");
+
+        // Tapping a selected note takes it out; a tap on empty board lets
+        // go of the rest, and a drag there only pans.
+        let alpha = space.card_screen_rect("A/Alpha.md").unwrap().center();
+        h.frame(&mut space, &view, canvas(), 5.0, tap(alpha));
+        assert_eq!(space.picked, ["A/Beta.md"]);
         let empty = empty_point_in(&space, "A");
-        let (_, out) = h.run(&mut space, &view, canvas(), 2.0, click(empty));
-        assert_eq!(space.selection(), None);
-        assert_eq!(out.select_in_explorer, None);
-        assert_eq!(space.camera, camera);
-
-        // The same through a Click gesture.
-        space.apply_gesture(&view, Gesture::Click { pos: beta }, 3.0);
-        assert_eq!(space.selection(), Some(&Selection::Card("A/Beta.md".into())));
-        let (_, out) = h.run(&mut space, &view, canvas(), 3.0, Vec::new());
-        assert_eq!(out.select_in_explorer.as_deref(), Some("A/Beta.md"));
-        space.apply_gesture(&view, Gesture::Click { pos: empty }, 3.1);
-        assert_eq!(space.selection(), None);
-        assert_eq!(space.camera, camera);
+        let drag = vec![
+            egui::Event::PointerMoved(empty),
+            btn(empty, true),
+            egui::Event::PointerMoved(empty + egui::vec2(40.0, 0.0)),
+            btn(empty + egui::vec2(40.0, 0.0), false),
+        ];
+        h.frame(&mut space, &view, canvas(), 5.2, drag);
+        assert_eq!(space.picked, ["A/Beta.md"], "a drag on empty board keeps the selection");
+        let empty = empty_point_in(&space, "A");
+        h.frame(&mut space, &view, canvas(), 5.4, tap(empty));
+        assert!(space.picked.is_empty() && space.selection().is_none());
+        // The ✓ ball clears too.
+        let beta = space.card_screen_rect("A/Beta.md").unwrap().center();
+        h.frame(&mut space, &view, canvas(), 5.5, vec![egui::Event::PointerMoved(beta), btn(beta, true)]);
+        h.frame(&mut space, &view, canvas(), 5.75, vec![btn(beta, false)]);
+        assert_eq!(space.picked, ["A/Beta.md"]);
+        let ball = board::ball_center(canvas());
+        h.frame(&mut space, &view, canvas(), 6.0, tap(ball));
+        assert!(space.picked.is_empty() && space.selection().is_none());
+        assert!(space.zoom.is_none(), "the ✓ makes no note");
     }
 
     #[test]
@@ -4731,44 +5337,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_vault_shows_the_empty_state_copy() {
+    fn an_empty_vault_is_a_blank_green_page() {
         let view = view_of(&[], Vec::new());
         let mut space = Space::default();
         let shapes = paint(&mut space, &view, canvas(), 0.0);
-        let texts = text_shapes(&shapes);
-        let find = |copy: &str| {
-            texts
-                .iter()
-                .find(|(t, _)| t.galley.text() == copy)
-                .unwrap_or_else(|| panic!("{copy:?} is not painted"))
-        };
-        let (heading, h) = find(COPY_EMPTY_HEADING);
-        let (body, b) = find(COPY_EMPTY_BODY);
-        assert_eq!(heading.galley.text(), "This vault is empty");
-        assert_eq!(
-            body.galley.text(),
-            "Double-click anywhere to add your first note, or press Cmd-K and choose New note."
-        );
-        let c = canvas().center();
-        assert!((h.center().x - c.x).abs() < 1.0 && (b.center().x - c.x).abs() < 1.0);
-        assert!(h.max.y <= c.y && b.min.y >= c.y, "{h:?} {b:?}");
-        let fmt = |t: &egui::epaint::TextShape| t.galley.job.sections[0].format.clone();
-        assert_eq!(fmt(heading).font_id, crate::title(20.0));
-        assert_eq!(fmt(heading).color, crate::INK);
-        assert_eq!(fmt(body).font_id, egui::FontId::proportional(14.0));
-        assert_eq!(fmt(body).color, crate::MUTED);
-
-        // A double-click there still creates a note at the root.
-        space.apply_gesture(&view, Gesture::DoubleClick { pos: c }, 0.1);
-        assert!(matches!(
-            &space.outbox[..],
-            [Sent { request: WriteRequest { cmds, .. }, .. }]
-                if matches!(&cmds[..], [tapestry_vault::VaultCmd::CreateNote { rel, .. }] if rel == "Untitled.md")
-        ));
-
-        // Any note hides the copy.
-        let shapes = paint(&mut Space::default(), &nested_view(), canvas(), 0.0);
-        assert!(text_shapes(&shapes).iter().all(|(t, _)| t.galley.text() != COPY_EMPTY_HEADING));
+        assert!(text_shapes(&shapes).is_empty(), "no copy on the board");
     }
 
     #[test]
@@ -4879,33 +5452,24 @@ mod tests {
         assert!((zoomed.width() - alpha.width() * k).abs() < 1e-2);
         assert_near(zoomed.min, pos + (alpha.min - pos) * k, 1e-2);
 
-        // A horizontal-only scroll through the real view changes nothing;
-        // the same amount vertically does zoom.
+        // Through the real view: a two-finger scroll (point deltas) pans
+        // both ways at once, and a mouse wheel (line deltas) zooms.
         let mut harness = test_support::Headless::new();
-        let wheel = |delta: egui::Vec2| {
+        let wheel = |unit: egui::MouseWheelUnit, delta: egui::Vec2| {
             vec![
                 egui::Event::PointerMoved(egui::pos2(400.0, 300.0)),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta,
-                    phase: egui::TouchPhase::Move,
-                    modifiers: egui::Modifiers::NONE,
-                },
+                egui::Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE },
             ]
         };
         harness.frame(&mut space, &view, canvas(), 1.0, Vec::new());
         let start = space.card_screen_rect("A/Alpha.md").unwrap();
-        harness.frame(&mut space, &view, canvas(), 1.02, wheel(egui::vec2(-80.0, 0.0)));
-        for step in 0..30 {
-            harness.frame(&mut space, &view, canvas(), 1.04 + step as f64 * 0.02, Vec::new());
-        }
-        assert_eq!(space.card_screen_rect("A/Alpha.md").unwrap(), start);
-        harness.frame(&mut space, &view, canvas(), 2.0, wheel(egui::vec2(0.0, 80.0)));
-        for step in 0..30 {
-            harness.frame(&mut space, &view, canvas(), 2.02 + step as f64 * 0.02, Vec::new());
-        }
+        harness.frame(&mut space, &view, canvas(), 1.02, wheel(egui::MouseWheelUnit::Point, egui::vec2(-80.0, 30.0)));
+        let panned = space.card_screen_rect("A/Alpha.md").unwrap();
+        assert_near(panned.min, start.min + egui::vec2(-80.0, 30.0), 1e-2);
+        assert!((panned.size() - start.size()).length() < 1e-2, "a pan never zooms");
+        harness.frame(&mut space, &view, canvas(), 2.0, wheel(egui::MouseWheelUnit::Line, egui::vec2(0.0, 2.0)));
         let after = space.card_screen_rect("A/Alpha.md").unwrap();
-        assert!(after.width() > start.width() * 1.05, "{start:?} -> {after:?}");
+        assert!(after.width() > panned.width() * 1.05, "{panned:?} -> {after:?}");
     }
 
     #[test]
@@ -5596,10 +6160,11 @@ mod tests {
         for i in 0..200 {
             let started = std::time::Instant::now();
             let now = i as f64 * 0.016;
+            // Press, hold a fifth of a second (14 frames), then drag.
             let events = match i {
                 50 => pointer(from, Some(true)),
-                51..=59 => pointer(from + by * ((i - 50) as f32 / 10.0), None),
-                60 => {
+                65..=73 => pointer(from + by * ((i - 64) as f32 / 10.0), None),
+                74 => {
                     let mut e = pointer(from + by, None);
                     e.extend(pointer(from + by, Some(false)));
                     e
@@ -6511,7 +7076,6 @@ mod tests {
             (DRAWING, egui::Key::Backspace, true),
             (FORCE, egui::Key::Delete, false),
             (FORCE, egui::Key::Backspace, false),
-            (OWN, egui::Key::Delete, false),
         ] {
             let mut space = sources_at(&view, 1.0);
             space.selection = Some(Selection::Card(rel.into()));
@@ -6529,6 +7093,16 @@ mod tests {
                 assert_eq!(space.selection(), Some(&Selection::Card(rel.into())));
             }
         }
+        // An own note asks first ("Delete?"); nothing is written until Yes.
+        let mut space = sources_at(&view, 1.0);
+        space.selection = Some(Selection::Card(OWN.into()));
+        Headless::new().frame(&mut space, &view, canvas(), 0.0, vec![key(egui::Key::Delete)]);
+        assert_eq!(space.confirm_delete, Some(vec![OWN.to_owned()]));
+        assert!(space.outbox.is_empty());
+        space.confirm_delete = None;
+        space.delete_notes(&[OWN.to_owned()]);
+        assert_eq!(space.outbox[0].request.kind, WriteKind::Edit(Op::DeleteNote));
+        assert_eq!(space.selection(), None);
     }
 
     #[test]

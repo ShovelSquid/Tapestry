@@ -21,6 +21,8 @@ mod swarm;
 mod sync;
 mod tabnote;
 mod term;
+mod tablet;
+mod wacom;
 mod trail;
 mod translate;
 mod vault_host;
@@ -320,6 +322,10 @@ fn clock_step(
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // The pen's pressure, tilt and rotation (egui sees a pen as a mouse).
+        tablet::install(cc);
+        // A Wacom tablet's fingers, through Wacom's own library.
+        wacom::install(&cc.egui_ctx);
         install_fonts(&cc.egui_ctx);
         let mut visuals = egui::Visuals::light();
         visuals.panel_fill = PAPER;
@@ -1616,6 +1622,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // A black line around the whole window, following it as it resizes.
+        space::board::paint_frame(ui.ctx());
         // Rule files edited anywhere (here, or in another editor) take
         // effect within half a second.
         let now = ui.input(|i| i.time);
@@ -1664,7 +1672,10 @@ impl eframe::App for App {
             let settled = self.vault_host.settled();
             let view = self.vault_host.view();
             self.explorer.settle_open(settled, &view);
-            if let Some(action) = shell::explorer(ui, &mut self.explorer, &view) {
+            // The board is the whole window: the explorer shows only while
+            // no vault is open, to choose one.
+            let explorer = if view.snapshot.is_none() { shell::explorer(ui, &mut self.explorer, &view) } else { None };
+            if let Some(action) = explorer {
                 match action {
                     shell::ExplorerAction::OpenVault(path) => match self.vault_host.select_root(path) {
                         Ok(ticket) => {
@@ -1800,6 +1811,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        wacom::quit();
         self.save_layout();
     }
 }
@@ -1827,6 +1839,8 @@ impl App {
             }
             shell::PaletteAction::OpenExplorer => self.explorer.reopen(),
             shell::PaletteAction::NewNote => self.space.new_note(&self.vault_host.view()),
+            shell::PaletteAction::NewDrawing => self.space.new_drawing(&self.vault_host.view()),
+
             shell::PaletteAction::ToggleResearch { pause } => self.research.pause(pause),
             shell::PaletteAction::ResearchSettings => self.space.open_research_popover(),
             shell::PaletteAction::KeepSource
@@ -2149,6 +2163,8 @@ fn install_fonts(ctx: &egui::Context) {
     fonts
         .families
         .insert(FontFamily::Name("title".into()), title);
+    // The faces a page's text can be set in.
+    space::tools::install_faces(&mut fonts);
     ctx.set_fonts(fonts);
 }
 
