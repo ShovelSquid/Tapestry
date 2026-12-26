@@ -20,8 +20,6 @@ use tapestry_vault::{RestoreFile, VaultCmd};
 
 use super::board::{self, Glyph, Zoom};
 use super::interact::{self, EditCursor, Op, WriteKind, WriteRequest};
-use std::path::Path;
-
 use super::{Sent, Space, cards, edit, ink, tools};
 use crate::vault_host::VaultView;
 
@@ -87,6 +85,279 @@ pub struct PageTools {
     pub mask: Option<(ink::Brush, Vec<ink::Sample>, usize)>,
     /// The tool settings changed and aren't saved yet.
     pub prefs_dirty: bool,
+    /// Playing: when it started, from which frame.
+    pub playing: Option<(f64, usize)>,
+    /// The text's row is the one picked in the layers panel.
+    pub text_row: bool,
+    /// A layer being renamed, and the name so far.
+    pub renaming: Option<(u32, String)>,
+    pub layers_closed: bool,
+}
+
+/// What the panels need of a document, each frame (no strokes copied).
+#[derive(Clone, Debug)]
+struct DocView {
+    /// Bottom first: id, name, visible, opacity, ink on the frame shown.
+    layers: Vec<(u32, String, bool, f32, bool)>,
+    text_z: usize,
+    text_visible: bool,
+    layer: u32,
+    frame: usize,
+    frames: usize,
+    fps: f32,
+    onion: bool,
+    /// Which frames hold any ink.
+    inked: Vec<bool>,
+}
+
+impl DocView {
+    fn of(d: &ink::Document) -> DocView {
+        let mut inked = vec![false; d.frames];
+        for c in &d.cels {
+            if !c.drawing.strokes.is_empty() && c.frame < d.frames {
+                inked[c.frame] = true;
+            }
+        }
+        DocView {
+            layers: d.layers.iter().map(|l| (l.id, l.name.clone(), l.visible, l.opacity, d.has_ink(l.id, d.frame))).collect(),
+            text_z: d.text_z,
+            text_visible: d.text_visible,
+            layer: d.layer,
+            frame: d.frame,
+            frames: d.frames,
+            fps: d.fps,
+            onion: d.onion,
+            inked,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum LayerAction {
+    Select(u32),
+    SelectText,
+    Toggle(u32),
+    ToggleText,
+    Add,
+    Delete,
+    Up,
+    Down,
+    Opacity(f32),
+    Rename(u32, String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TimeAction {
+    Play,
+    Pause,
+    Go(usize),
+    Add,
+    Duplicate,
+    Delete,
+    Fps(f32),
+    Onion(bool),
+}
+
+/// Where the layers panel sits: the page's bottom right corner.
+fn layers_rect(content: Rect, rows: usize, closed: bool) -> Rect {
+    let h = if closed { 40.0 } else { 44.0 + rows as f32 * ROW_H + 76.0 };
+    Rect::from_min_max(
+        egui::pos2(content.max.x - PANEL_W - 12.0, (content.max.y - h - 12.0).max(content.min.y)),
+        egui::pos2(content.max.x - 12.0, content.max.y - 12.0),
+    )
+}
+
+fn panel_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(crate::SHEET)
+        .stroke(egui::Stroke::new(1.0, Color32::from_black_alpha(40)))
+        .corner_radius(10.0)
+        .inner_margin(8.0)
+        .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(30) })
+}
+
+/// The layers panel: the stack top first, the text among the layers.
+fn layers_panel(ui: &mut egui::Ui, rect: Rect, v: &DocView, pt: &mut PageTools) -> Vec<LayerAction> {
+    let mut out = Vec::new();
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        panel_frame().show(ui, |ui| {
+            ui.set_width(rect.width() - 16.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Layers").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let arrow = if pt.layers_closed { "▸" } else { "▾" };
+                    if ui.add(egui::Button::new(arrow).frame(false)).clicked() {
+                        pt.layers_closed = !pt.layers_closed;
+                    }
+                });
+            });
+            if pt.layers_closed {
+                return;
+            }
+            ui.separator();
+            // Rows top first: each layer, and the text at its place.
+            enum Row {
+                Layer(usize),
+                Text,
+            }
+            let mut rows = Vec::new();
+            for i in 0..v.layers.len() {
+                if i == v.text_z {
+                    rows.push(Row::Text);
+                }
+                rows.push(Row::Layer(i));
+            }
+            if v.text_z >= v.layers.len() {
+                rows.push(Row::Text);
+            }
+            let w = ui.available_width();
+            for row in rows.iter().rev() {
+                ui.horizontal(|ui| {
+                    ui.set_height(ROW_H - 4.0);
+                    match row {
+                        Row::Text => {
+                            let eye = if v.text_visible { "●" } else { "○" };
+                            if ui.add(egui::Button::new(eye).frame(false)).on_hover_text("Show or hide the text").clicked() {
+                                out.push(LayerAction::ToggleText);
+                            }
+                            let label = egui::RichText::new("T   Text").italics();
+                            if ui.add_sized([w - 40.0, ROW_H - 6.0], egui::Button::selectable(pt.text_row, label)).clicked() {
+                                out.push(LayerAction::SelectText);
+                            }
+                        }
+                        Row::Layer(i) => {
+                            let (id, name, visible, _, inked) = &v.layers[*i];
+                            let eye = if *visible { "●" } else { "○" };
+                            if ui.add(egui::Button::new(eye).frame(false)).on_hover_text("Show or hide").clicked() {
+                                out.push(LayerAction::Toggle(*id));
+                            }
+                            let picked = !pt.text_row && v.layer == *id;
+                            match &mut pt.renaming {
+                                Some((rid, text)) if rid == id => {
+                                    let edit = ui.add_sized([w - 56.0, ROW_H - 6.0], egui::TextEdit::singleline(text));
+                                    edit.request_focus();
+                                    if edit.lost_focus() {
+                                        out.push(LayerAction::Rename(*id, text.clone()));
+                                    }
+                                }
+                                _ => {
+                                    let label = egui::Button::selectable(picked, name.as_str());
+                                    let resp = ui.add_sized([w - 56.0, ROW_H - 6.0], label).on_hover_text("Double-click to rename");
+                                    if resp.double_clicked() {
+                                        pt.renaming = Some((*id, name.clone()));
+                                    } else if resp.clicked() {
+                                        out.push(LayerAction::Select(*id));
+                                    }
+                                }
+                            }
+                            if *inked {
+                                ui.label(egui::RichText::new("•").color(crate::MUTED)).on_hover_text("Has ink on this frame");
+                            }
+                        }
+                    }
+                });
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("+").on_hover_text("New layer above").clicked() {
+                    out.push(LayerAction::Add);
+                }
+                if ui.button("↑").on_hover_text("Move up").clicked() {
+                    out.push(LayerAction::Up);
+                }
+                if ui.button("↓").on_hover_text("Move down").clicked() {
+                    out.push(LayerAction::Down);
+                }
+                let can_delete = !pt.text_row && v.layers.len() > 1;
+                if ui.add_enabled(can_delete, egui::Button::new("Delete")).on_hover_text("Delete the layer (Cmd-Z brings it back)").clicked() {
+                    out.push(LayerAction::Delete);
+                }
+            });
+            if !pt.text_row
+                && let Some((_, _, _, opacity, _)) = v.layers.iter().find(|l| l.0 == v.layer)
+            {
+                let mut o = *opacity;
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Opacity").color(crate::MUTED));
+                    if ui.add(egui::Slider::new(&mut o, 0.0..=1.0).show_value(false)).changed() {
+                        out.push(LayerAction::Opacity(o));
+                    }
+                });
+            }
+        });
+    });
+    out
+}
+
+/// The timeline: play, the frames, adding and removing them, the speed.
+fn timeline(ui: &mut egui::Ui, rect: Rect, v: &DocView, playing: bool) -> Vec<TimeAction> {
+    let mut out = Vec::new();
+    ui.painter().rect_filled(rect, 0.0, crate::SHEET);
+    ui.painter().line_segment([rect.left_top(), rect.right_top()], egui::Stroke::new(1.0, Color32::from_black_alpha(28)));
+    let inner = rect.shrink2(vec2(16.0, 8.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        // Play or pause, drawn.
+        let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), egui::Sense::click());
+        ui.painter().circle_filled(r.center(), 17.0, if resp.hovered() { board::SELECT_BLUE } else { board::SELECT_BLUE.gamma_multiply(0.85) });
+        let c = r.center();
+        if playing {
+            for dx in [-4.5, 4.5] {
+                ui.painter().rect_filled(Rect::from_center_size(c + vec2(dx, 0.0), vec2(4.0, 13.0)), 1.0, Color32::WHITE);
+            }
+        } else {
+            let tri = vec![c + vec2(-4.0, -7.0), c + vec2(7.0, 0.0), c + vec2(-4.0, 7.0)];
+            ui.painter().add(egui::Shape::convex_polygon(tri, Color32::WHITE, egui::Stroke::NONE));
+        }
+        if resp.on_hover_text(if playing { "Pause" } else { "Play" }).clicked() {
+            out.push(if playing { TimeAction::Pause } else { TimeAction::Play });
+        }
+        ui.label(egui::RichText::new(format!("{} / {}", v.frame + 1, v.frames)).color(crate::MUTED).monospace());
+        ui.separator();
+        // The frames: room for them all, scrolling when there are many.
+        let room = (ui.available_width() - 420.0).max(120.0);
+        egui::ScrollArea::horizontal().max_width(room).id_salt("timeline-frames").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for f in 0..v.frames {
+                    let (r, resp) = ui.allocate_exact_size(vec2(26.0, 32.0), egui::Sense::click());
+                    let on = f == v.frame;
+                    let fill = if on { board::SELECT_BLUE } else if resp.hovered() { Color32::from_black_alpha(26) } else { Color32::from_black_alpha(12) };
+                    ui.painter().rect_filled(r, 4.0, fill);
+                    let text = if on { Color32::WHITE } else { crate::MUTED };
+                    ui.painter().text(r.center() - vec2(0.0, 4.0), egui::Align2::CENTER_CENTER, format!("{}", f + 1), egui::FontId::monospace(10.0), text);
+                    if v.inked.get(f).copied().unwrap_or(false) {
+                        ui.painter().circle_filled(r.center() + vec2(0.0, 9.0), 2.5, text);
+                    }
+                    if on {
+                        resp.scroll_to_me(None);
+                    }
+                    if resp.clicked() {
+                        out.push(TimeAction::Go(f));
+                    }
+                }
+            });
+        });
+        if ui.button("+ Frame").on_hover_text("A new empty frame after this one").clicked() {
+            out.push(TimeAction::Add);
+        }
+        if ui.button("Duplicate").on_hover_text("A copy of this frame after it").clicked() {
+            out.push(TimeAction::Duplicate);
+        }
+        if ui.button("Delete").on_hover_text("Delete this frame (Cmd-Z brings it back)").clicked() {
+            out.push(TimeAction::Delete);
+        }
+        ui.separator();
+        let mut fps = v.fps;
+        if ui.add(egui::DragValue::new(&mut fps).range(1.0..=60.0).speed(0.2).max_decimals(0).suffix(" fps")).changed() {
+            out.push(TimeAction::Fps(fps));
+        }
+        let mut onion = v.onion;
+        if ui.checkbox(&mut onion, "Onion skin").on_hover_text("The frame before, faintly, under this one").changed() {
+            out.push(TimeAction::Onion(onion));
+        }
+    });
+    out
 }
 
 /// A page's own camera: its ink and text are an infinite plane, panned in
@@ -182,6 +453,11 @@ pub struct Full {
 
 /// The toolbar's height, and the page's text margin.
 pub const TOOLBAR_H: f32 = 108.0;
+/// The timeline's height along the bottom.
+pub const TIMELINE_H: f32 = 56.0;
+/// The layers panel's width, and a row's height in it.
+const PANEL_W: f32 = 250.0;
+const ROW_H: f32 = 28.0;
 const TEXT_MARGIN: f32 = 56.0;
 /// A new note's card width; its height follows the window's shape.
 const NEW_CARD_W: f64 = 320.0;
@@ -421,6 +697,29 @@ pub fn has_text(note: &NoteMeta) -> bool {
     note.text.get(note.body_start..).is_some_and(|b| !b.trim().is_empty())
 }
 
+/// Paints a note's cels (by id, with their opacity), bottom first, through
+/// the tiles.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_cels(
+    tiles: &mut super::tiles::Tiles,
+    ink: &ink::Ink,
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rel: &str,
+    cels: &[(u32, f32)],
+    place: ink::Place,
+    clip: Rect,
+    now: f64,
+) {
+    for &(id, opacity) in cels {
+        let Some(d) = ink.cel(rel, id) else { continue };
+        let generation = ink.cel_generation(rel, id);
+        let key = format!("{rel}#{id}");
+        let look = ink::Look { opacity, fade: None };
+        tiles.paint(ctx, painter, &key, d, generation, ink.root(), place, clip, look, now);
+    }
+}
+
 /// How a page's ink maps onto its content (under the toolbar): the note's
 /// card width spans the content's width.
 pub fn page_place(content: Rect, card_w: f64) -> ink::Place {
@@ -438,7 +737,7 @@ impl Space {
 
     /// The page under the toolbar.
     pub(super) fn page_content(canvas: Rect) -> Rect {
-        Rect::from_min_max(canvas.min + vec2(0.0, TOOLBAR_H), canvas.max)
+        Rect::from_min_max(canvas.min + vec2(0.0, TOOLBAR_H), canvas.max - vec2(0.0, TIMELINE_H))
     }
 
     /// Opens `rel`'s page, zooming out of its card.
@@ -592,13 +891,9 @@ impl Space {
         painter.rect_filled(rect, corner, crate::SHEET);
         let content = Rect::from_min_max(rect.min + vec2(0.0, TOOLBAR_H * k), rect.max);
         let place = page_place(content, self.card_w(rel));
-        let generation = self.ink.generation(rel);
-        let now = self.now;
         let ctx = painter.ctx().clone();
-        let root = self.ink.root().map(Path::to_path_buf);
-        if let Some(layer) = self.ink.layer(rel) {
-            self.tiles.paint(&ctx, painter, rel, layer, generation, root.as_deref(), place, content, ink::Look::FULL, now);
-        }
+        let cels = self.ink.doc(rel).map(|d| d.stack(d.frame).0).unwrap_or_default();
+        paint_cels(&mut self.tiles, &self.ink, &ctx, painter, rel, &cels, place, content, self.now);
     }
 
     /// The zoom between card and page, over the board. When an opening
@@ -687,6 +982,33 @@ impl Space {
                 }
             }
         }
+
+        // Playing: the frame shown follows the clock.
+        let (frames, fps) = self.ink.doc(&full.rel).map_or((1, 12.0), |d| (d.frames, d.fps));
+        if let Some((start, from)) = pt.playing {
+            if frames > 1 {
+                let f = (from + ((now - start) * fps as f64).floor().max(0.0) as usize) % frames;
+                self.ink.show_frame(&full.rel, f);
+                ui.ctx().request_repaint();
+            } else {
+                pt.playing = None;
+            }
+        }
+        // , and . step a frame back and on while nothing is being typed.
+        if !ui.ctx().egui_wants_keyboard_input() {
+            let step = ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Period) as i32
+                    - i.consume_key(egui::Modifiers::NONE, egui::Key::Comma) as i32
+            });
+            if step != 0 {
+                pt.playing = None;
+                pt.picked.clear();
+                self.ink.doc_set(&full.rel, |d| d.frame = (d.frame as i32 + step).rem_euclid(d.frames as i32) as usize);
+            }
+        }
+        // The layers panel, over the page's corner: presses there are its.
+        let rows = self.ink.doc(&full.rel).map_or(1, |d| d.layers.len()) + 1;
+        let panel = layers_rect(content, rows, pt.layers_closed);
 
         // Pointer and gesture events in the order they came: fingers move
         // the view while the pen keeps drawing, each sample placed with the
@@ -777,7 +1099,7 @@ impl Space {
                     }
                 }
                 egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
-                    if ours(*pos) =>
+                    if ours(*pos) && !panel.contains(*pos) =>
                 {
                     let on_page = content.contains(*pos);
                     let pans = on_page
@@ -796,6 +1118,10 @@ impl Space {
                     } else if pans {
                         drag = Some(*pos);
                     } else if on_page {
+                        if tool != Tool::Text && tool != Tool::Hand {
+                            // Drawing stops the playback, on the frame it's on.
+                            pt.playing = None;
+                        }
                         match tool {
                             Tool::Brush => {
                                 self.ink.pen = true;
@@ -908,6 +1234,21 @@ impl Space {
         {
             self.open_editor(note, EditCursor::End);
         }
+        // The layers in order: those under the text, the text, those over
+        // it; the frame before (onion skin) faintly beneath them all.
+        let (cels, text_at, onion, text_visible) = match self.ink.doc(&full.rel) {
+            Some(d) => {
+                let (cels, text_at) = d.stack(d.frame);
+                let onion = (d.onion && d.frame > 0).then(|| d.cel(d.layer, d.frame - 1).map(|c| c.id)).flatten();
+                (cels, text_at, onion, d.text_visible)
+            }
+            None => (Vec::new(), 0, None, true),
+        };
+        let ctx = ui.ctx().clone();
+        if let Some(id) = onion {
+            paint_cels(&mut self.tiles, &self.ink, &ctx, &painter, &full.rel, &[(id, 0.22)], place, content, now);
+        }
+        paint_cels(&mut self.tiles, &self.ink, &ctx, &painter, &full.rel, &cels[..text_at], place, content, now);
         // The page's text, laid out once in the page's units: its lines
         // break in the same places at any zoom and in any window.
         let page = page_text;
@@ -924,6 +1265,7 @@ impl Space {
             });
         } else if let (Some(note), Some(index)) = (&note, self.index.clone())
             && text_px >= TEXT_MIN_PX
+            && text_visible
         {
             let links = cards::buffer_spans(&note.text, &note.rel, &index);
             let body = note.body_start..note.text.len();
@@ -951,20 +1293,17 @@ impl Space {
         // Ink over the text (the lasso's strokes lit beneath), then the
         // stroke being drawn, the lasso and the eraser.
         let clip = painter.with_clip_rect(content);
-        let generation = self.ink.generation(&full.rel);
-        let root = self.ink.root().map(Path::to_path_buf);
-        if let Some(layer) = self.ink.layer(&full.rel) {
-            if !pt.picked.is_empty() {
-                ink::paint_picked(&clip, layer, &pt.picked, place, board::SELECT_BLUE);
-                if let Some(b) = layer.bounds(&pt.picked) {
-                    let b = b.expand(6.0 / place.px_per_local);
-                    let corners = [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom(), b.left_top()];
-                    let pts: Vec<Pos2> = corners.iter().map(|c| place.to_screen(c.to_vec2())).collect();
-                    tools::dashed(&clip, &pts, egui::Stroke::new(1.2, board::SELECT_BLUE), 6.0);
-                }
+        paint_cels(&mut self.tiles, &self.ink, &ctx, &painter, &full.rel, &cels[text_at..], place, content, now);
+        if !pt.picked.is_empty()
+            && let Some(layer) = self.ink.get(&full.rel)
+        {
+            ink::paint_picked(&clip, layer, &pt.picked, place, board::SELECT_BLUE);
+            if let Some(b) = layer.bounds(&pt.picked) {
+                let b = b.expand(6.0 / place.px_per_local);
+                let corners = [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom(), b.left_top()];
+                let pts: Vec<Pos2> = corners.iter().map(|c| place.to_screen(c.to_vec2())).collect();
+                tools::dashed(&clip, &pts, egui::Stroke::new(1.2, board::SELECT_BLUE), 6.0);
             }
-            let ctx = ui.ctx().clone();
-            self.tiles.paint(&ctx, &painter, &full.rel, layer, generation, root.as_deref(), place, content, ink::Look::FULL, now);
         }
         if let Some(live) = self.ink.live.as_ref().filter(|l| l.rel == full.rel) {
             let mesh = ink::stroke_mesh(&live.samples, &live.brush, place, ink::Look::FULL);
@@ -975,7 +1314,7 @@ impl Space {
             pts.push(pts[0]);
             tools::dashed(&clip, &pts, egui::Stroke::new(1.5, crate::INK), 5.0);
         }
-        let hover_page = ui.input(|i| i.pointer.hover_pos()).filter(|p| content.contains(*p));
+        let hover_page = ui.input(|i| i.pointer.hover_pos()).filter(|p| content.contains(*p) && !panel.contains(*p));
         if let Some(pos) = hover_page
             && drag.is_none()
         {
@@ -1056,6 +1395,89 @@ impl Space {
         if pt.prefs_dirty && !ui.input(|i| i.pointer.any_down()) {
             self.ink.save_prefs();
             pt.prefs_dirty = false;
+        }
+        // The layers panel and the timeline.
+        let view_doc = self.ink.doc(&full.rel).map(DocView::of).unwrap_or_else(|| DocView::of(&ink::Document::default()));
+        let layer_actions = layers_panel(ui, panel, &view_doc, &mut pt);
+        let bar = Rect::from_min_max(egui::pos2(canvas.min.x, content.max.y), canvas.max);
+        let time_actions = timeline(ui, bar, &view_doc, pt.playing.is_some());
+        let rel = full.rel.clone();
+        for a in layer_actions {
+            match a {
+                LayerAction::Select(id) => {
+                    pt.text_row = false;
+                    pt.picked.clear();
+                    self.ink.doc_set(&rel, |d| d.layer = id);
+                }
+                LayerAction::SelectText => pt.text_row = true,
+                LayerAction::Toggle(id) => self.ink.doc_set(&rel, |d| {
+                    if let Some(l) = d.layers.iter_mut().find(|l| l.id == id) {
+                        l.visible = !l.visible;
+                    }
+                }),
+                LayerAction::ToggleText => self.ink.doc_set(&rel, |d| d.text_visible = !d.text_visible),
+                LayerAction::Add => {
+                    pt.text_row = false;
+                    pt.picked.clear();
+                    self.ink.doc_edit(&rel, |d| {
+                        d.add_layer();
+                    });
+                }
+                LayerAction::Delete => {
+                    pt.picked.clear();
+                    self.ink.doc_edit(&rel, |d| d.delete_layer(d.layer));
+                }
+                LayerAction::Up | LayerAction::Down => {
+                    let up = a == LayerAction::Up;
+                    let text = pt.text_row;
+                    self.ink.doc_edit(&rel, |d| if text { d.move_text(up) } else { d.move_layer(d.layer, up) });
+                }
+                LayerAction::Opacity(o) => self.ink.doc_set(&rel, |d| {
+                    if let Some(l) = d.layers.iter_mut().find(|l| l.id == d.layer) {
+                        l.opacity = o;
+                    }
+                }),
+                LayerAction::Rename(id, name) => {
+                    pt.renaming = None;
+                    let name = name.trim().to_owned();
+                    if !name.is_empty() {
+                        self.ink.doc_edit(&rel, |d| {
+                            if let Some(l) = d.layers.iter_mut().find(|l| l.id == id) {
+                                l.name = name;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        for a in time_actions {
+            match a {
+                TimeAction::Play => pt.playing = Some((now, view_doc.frame)),
+                TimeAction::Pause => {
+                    pt.playing = None;
+                    // Keep the frame it stopped on.
+                    self.ink.mark(&rel);
+                }
+                TimeAction::Go(f) => {
+                    pt.playing = None;
+                    pt.picked.clear();
+                    self.ink.doc_set(&rel, |d| d.frame = f);
+                }
+                TimeAction::Add | TimeAction::Duplicate => {
+                    pt.picked.clear();
+                    let dup = a == TimeAction::Duplicate;
+                    self.ink.doc_edit(&rel, |d| d.add_frame(dup));
+                }
+                TimeAction::Delete => {
+                    pt.picked.clear();
+                    self.ink.doc_edit(&rel, |d| d.delete_frame());
+                }
+                TimeAction::Fps(f) => self.ink.doc_set(&rel, |d| d.fps = f),
+                TimeAction::Onion(on) => self.ink.doc_set(&rel, |d| d.onion = on),
+            }
+        }
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.ink.flush();
         }
         match lasso_action {
             Some(LassoAction::Delete) => self.delete_picked(&full.rel, &mut pt),

@@ -469,20 +469,276 @@ pub fn ink_path(root: &Path, rel: &str) -> PathBuf {
     root.join(tapestry_vault::journal::DIR).join("ink").join(format!("{rel}.json"))
 }
 
-pub fn load(root: &Path, rel: &str) -> Option<Drawing> {
+/// A note's ink file: the layers-and-frames document, or (a file from
+/// before layers) one drawing, read as the first layer's first frame.
+pub fn load(root: &Path, rel: &str) -> Option<Document> {
     let text = std::fs::read_to_string(ink_path(root, rel)).ok()?;
-    serde_json::from_str(&text).ok()
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let mut doc = if value.get("layers").is_some() {
+        serde_json::from_value(value).ok()?
+    } else {
+        Document::from_drawing(serde_json::from_value(value).ok()?)
+    };
+    doc.fix();
+    Some(doc)
 }
 
 /// Writes through a temporary file, so a crash never leaves half a drawing.
-pub fn save(root: &Path, rel: &str, drawing: &Drawing) -> std::io::Result<()> {
+pub fn save(root: &Path, rel: &str, doc: &Document) -> std::io::Result<()> {
     let path = ink_path(root, rel);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string(drawing).map_err(std::io::Error::other)?)?;
+    std::fs::write(&tmp, serde_json::to_string(doc).map_err(std::io::Error::other)?)?;
     std::fs::rename(tmp, path)
+}
+
+/// One layer of a note's ink.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LayerMeta {
+    pub id: u32,
+    pub name: String,
+    #[serde(default = "yes")]
+    pub visible: bool,
+    #[serde(default = "one")]
+    pub opacity: f32,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+/// One layer's strokes on one frame. Its id stays with it when frames
+/// around it come and go (its tiles are kept by id).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Cel {
+    pub id: u32,
+    pub layer: u32,
+    pub frame: usize,
+    pub drawing: Drawing,
+}
+
+/// The file format with layers and frames.
+pub const DOC_FORMAT: u32 = 3;
+
+/// A note's ink: layers (bottom first) with the note's text among them,
+/// frames played at `fps`, and each layer's drawing on each frame.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Document {
+    pub v: u32,
+    pub fps: f32,
+    pub frames: usize,
+    /// How many layers are under the note's text; the rest are over it.
+    pub text_z: usize,
+    pub text_visible: bool,
+    pub layers: Vec<LayerMeta>,
+    pub cels: Vec<Cel>,
+    /// The layer drawn on, and the frame shown.
+    pub layer: u32,
+    pub frame: usize,
+    /// The frame before shown faintly under this one.
+    pub onion: bool,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Document {
+            v: DOC_FORMAT,
+            fps: 12.0,
+            frames: 1,
+            text_z: 0,
+            text_visible: true,
+            layers: vec![LayerMeta { id: 1, name: "Layer 1".into(), visible: true, opacity: 1.0 }],
+            cels: Vec::new(),
+            layer: 1,
+            frame: 0,
+            onion: false,
+        }
+    }
+}
+
+impl Document {
+    /// A drawing from before layers, as the first layer's first frame.
+    pub fn from_drawing(d: Drawing) -> Document {
+        let mut doc = Document::default();
+        if !d.strokes.is_empty() || !d.brushes.is_empty() {
+            doc.cels.push(Cel { id: 1, layer: 1, frame: 0, drawing: d });
+        }
+        doc
+    }
+
+    /// Puts everything back in range: a layer, a frame, the active ones
+    /// real, the text among the layers.
+    pub fn fix(&mut self) {
+        if self.layers.is_empty() {
+            self.layers.push(LayerMeta { id: 1, name: "Layer 1".into(), visible: true, opacity: 1.0 });
+        }
+        self.frames = self.frames.max(1);
+        self.frame = self.frame.min(self.frames - 1);
+        if self.layer_index(self.layer).is_none() {
+            self.layer = self.layers[self.layers.len() - 1].id;
+        }
+        self.text_z = self.text_z.min(self.layers.len());
+        self.fps = self.fps.clamp(1.0, 60.0);
+        let frames = self.frames;
+        let layers: Vec<u32> = self.layers.iter().map(|l| l.id).collect();
+        self.cels.retain(|c| c.frame < frames && layers.contains(&c.layer));
+        self.v = DOC_FORMAT;
+    }
+
+    pub fn layer_index(&self, id: u32) -> Option<usize> {
+        self.layers.iter().position(|l| l.id == id)
+    }
+
+    pub fn cel(&self, layer: u32, frame: usize) -> Option<&Cel> {
+        self.cels.iter().find(|c| c.layer == layer && c.frame == frame)
+    }
+
+    /// The drawing on the active layer at the frame shown.
+    pub fn active_drawing(&self) -> Option<&Drawing> {
+        self.cel(self.layer, self.frame).map(|c| &c.drawing)
+    }
+
+    /// The active cel, made when there is none yet.
+    pub fn active_mut(&mut self) -> &mut Cel {
+        let (layer, frame) = (self.layer, self.frame);
+        let i = match self.cels.iter().position(|c| c.layer == layer && c.frame == frame) {
+            Some(i) => i,
+            None => {
+                let id = self.cels.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+                self.cels.push(Cel { id, layer, frame, drawing: Drawing::default() });
+                self.cels.len() - 1
+            }
+        };
+        &mut self.cels[i]
+    }
+
+    pub fn has_ink(&self, layer: u32, frame: usize) -> bool {
+        self.cel(layer, frame).is_some_and(|c| !c.drawing.strokes.is_empty())
+    }
+
+    /// A new layer just above the active one, made active.
+    pub fn add_layer(&mut self) -> u32 {
+        let id = self.layers.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+        let at = self.layer_index(self.layer).map_or(self.layers.len(), |i| i + 1);
+        let n = self.layers.len() + 1;
+        self.layers.insert(at, LayerMeta { id, name: format!("Layer {n}"), visible: true, opacity: 1.0 });
+        // A layer made under the text stays under it.
+        if at < self.text_z {
+            self.text_z += 1;
+        }
+        self.layer = id;
+        id
+    }
+
+    /// Takes a layer and its drawings out (never the last one).
+    pub fn delete_layer(&mut self, id: u32) {
+        if self.layers.len() <= 1 {
+            return;
+        }
+        let Some(i) = self.layer_index(id) else { return };
+        self.layers.remove(i);
+        self.cels.retain(|c| c.layer != id);
+        if i < self.text_z {
+            self.text_z -= 1;
+        }
+        if self.layer == id {
+            self.layer = self.layers[i.min(self.layers.len() - 1)].id;
+        }
+    }
+
+    /// Moves a layer one place up or down the stack, the text counting as
+    /// a place.
+    pub fn move_layer(&mut self, id: u32, up: bool) {
+        let Some(i) = self.layer_index(id) else { return };
+        if up {
+            if i + 1 == self.text_z {
+                self.text_z -= 1;
+            } else if i + 1 < self.layers.len() {
+                self.layers.swap(i, i + 1);
+            }
+        } else if i == self.text_z && self.text_z < self.layers.len() {
+            self.text_z += 1;
+        } else if i > 0 {
+            self.layers.swap(i, i - 1);
+        }
+    }
+
+    pub fn move_text(&mut self, up: bool) {
+        self.text_z = if up { (self.text_z + 1).min(self.layers.len()) } else { self.text_z.saturating_sub(1) };
+    }
+
+    /// A frame after the one shown, empty or a copy of it, and shown.
+    pub fn add_frame(&mut self, duplicate: bool) {
+        let at = self.frame + 1;
+        for c in &mut self.cels {
+            if c.frame >= at {
+                c.frame += 1;
+            }
+        }
+        if duplicate {
+            let mut next = self.cels.iter().map(|c| c.id).max().unwrap_or(0);
+            let copies: Vec<Cel> = self
+                .cels
+                .iter()
+                .filter(|c| c.frame == self.frame)
+                .map(|c| {
+                    next += 1;
+                    Cel { id: next, frame: at, ..c.clone() }
+                })
+                .collect();
+            self.cels.extend(copies);
+        }
+        self.frames += 1;
+        self.frame = at;
+    }
+
+    /// Takes the frame shown out (the last one left is only emptied).
+    pub fn delete_frame(&mut self) {
+        let f = self.frame;
+        self.cels.retain(|c| c.frame != f);
+        if self.frames > 1 {
+            for c in &mut self.cels {
+                if c.frame > f {
+                    c.frame -= 1;
+                }
+            }
+            self.frames -= 1;
+            self.frame = f.min(self.frames - 1);
+        }
+    }
+
+    /// The visible layers' cels at `frame` in stack order, bottom first,
+    /// with their opacity, and where the text goes among them.
+    pub fn stack(&self, frame: usize) -> (Vec<(u32, f32)>, usize) {
+        let mut out = Vec::new();
+        let mut text_at = 0;
+        for (i, l) in self.layers.iter().enumerate() {
+            if i == self.text_z {
+                text_at = out.len();
+            }
+            if l.visible
+                && let Some(c) = self.cel(l.id, frame)
+                && !c.drawing.strokes.is_empty()
+            {
+                out.push((c.id, l.opacity));
+            }
+        }
+        if self.text_z >= self.layers.len() {
+            text_at = out.len();
+        }
+        (out, text_at)
+    }
+
+    pub fn cel_by_id(&self, id: u32) -> Option<&Cel> {
+        self.cels.iter().find(|c| c.id == id)
+    }
 }
 
 /// How a layer is drawn this frame.
@@ -936,23 +1192,33 @@ fn inside(p: Vec2, poly: &[Vec2]) -> bool {
     odd
 }
 
-/// The pen and every loaded layer.
+/// One undo step: a cel's drawing as it was, or (a change to the layers or
+/// frames) the whole document.
+#[derive(Debug)]
+enum Step {
+    Cel { rel: String, cel: u32, before: Drawing },
+    Doc { rel: String, before: Option<Document> },
+}
+
+/// The pen and every loaded note's ink.
 #[derive(Default)]
 pub struct Ink {
     /// The pen is down: a primary drag on a card draws instead of moving it.
     pub pen: bool,
     pub prefs: ToolPrefs,
     root: Option<PathBuf>,
-    /// Loaded layers by rel (`None`: no ink file).
-    layers: HashMap<String, Option<Drawing>>,
+    /// Loaded documents by rel (`None`: no ink file).
+    docs: HashMap<String, Option<Document>>,
     pub live: Option<Live>,
-    /// Each change's layer as it was before, most recent last, for undo.
-    history: Vec<(String, Option<Drawing>)>,
-    /// Counts each layer's changes, for the tiles drawn from it.
-    gens: HashMap<String, u64>,
+    /// Each change as it was before, most recent last, for undo.
+    history: Vec<Step>,
+    /// Counts each cel's changes (by rel and cel id), for its tiles.
+    gens: HashMap<(String, u32), u64>,
     /// Counts vaults opened, so a note in another vault never passes for
     /// one already drawn.
     epoch: u64,
+    /// Documents changed but not saved (the frame shown, a slider moving).
+    dirty: std::collections::HashSet<String>,
     /// The last write that failed, for the toolbar.
     pub error: Option<String>,
     /// The pen's last reported force, when it reports one.
@@ -964,9 +1230,10 @@ impl Ink {
     pub fn set_root(&mut self, root: Option<&Path>) {
         if self.root.as_deref() != root {
             self.root = root.map(Path::to_path_buf);
-            self.layers.clear();
+            self.docs.clear();
             self.live = None;
             self.history.clear();
+            self.dirty.clear();
             self.epoch += 1;
             self.prefs = self.root.as_deref().map(ToolPrefs::load).unwrap_or_default();
         }
@@ -981,10 +1248,66 @@ impl Ink {
         }
     }
 
-    /// Notes `rel`'s layer as it is now, for undo, before a change.
+    /// `rel`'s document, loaded from its file the first time.
+    pub fn doc(&mut self, rel: &str) -> Option<&Document> {
+        let root = self.root.clone()?;
+        self.docs.entry(rel.to_owned()).or_insert_with(|| load(&root, rel)).as_ref()
+    }
+
+    /// A document already loaded by [`Ink::doc`].
+    pub fn doc_get(&self, rel: &str) -> Option<&Document> {
+        self.docs.get(rel).and_then(Option::as_ref)
+    }
+
+    fn doc_mut(&mut self, rel: &str) -> Option<&mut Document> {
+        let root = self.root.clone()?;
+        let slot = self.docs.entry(rel.to_owned()).or_insert_with(|| load(&root, rel));
+        Some(slot.get_or_insert_with(Document::default))
+    }
+
+    /// The active layer's drawing at the frame shown, loading the file.
+    pub fn layer(&mut self, rel: &str) -> Option<&Drawing> {
+        self.doc(rel)?.active_drawing()
+    }
+
+    /// [`Ink::layer`] for a document already loaded.
+    pub fn get(&self, rel: &str) -> Option<&Drawing> {
+        self.doc_get(rel)?.active_drawing()
+    }
+
+    /// A cel's drawing, by id.
+    pub fn cel(&self, rel: &str, id: u32) -> Option<&Drawing> {
+        self.doc_get(rel)?.cel_by_id(id).map(|c| &c.drawing)
+    }
+
+    /// How many times a cel has changed (or its vault been opened).
+    pub fn cel_generation(&self, rel: &str, id: u32) -> u64 {
+        (self.epoch << 40) | self.gens.get(&(rel.to_owned(), id)).copied().unwrap_or(0)
+    }
+
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    /// The active cel's drawing to change, made when there is none.
+    fn layer_mut(&mut self, rel: &str) -> Option<&mut Drawing> {
+        let root = self.root.clone()?;
+        let Ink { docs, gens, .. } = self;
+        let slot = docs.entry(rel.to_owned()).or_insert_with(|| load(&root, rel));
+        let cel = slot.get_or_insert_with(Document::default).active_mut();
+        *gens.entry((rel.to_owned(), cel.id)).or_insert(0) += 1;
+        Some(&mut cel.drawing)
+    }
+
+    /// Notes the active cel as it is now, for undo, before a change.
     pub fn checkpoint(&mut self, rel: &str) {
-        let before = self.layer(rel).cloned();
-        self.history.push((rel.to_owned(), before));
+        let Some(before) = self.layer_mut(rel).map(|d| d.clone()) else { return };
+        let Some(cel) = self.doc_get(rel).and_then(|d| d.cel(d.layer, d.frame)).map(|c| c.id) else { return };
+        self.push(Step::Cel { rel: rel.to_owned(), cel, before });
+    }
+
+    fn push(&mut self, step: Step) {
+        self.history.push(step);
         if self.history.len() > HISTORY {
             self.history.remove(0);
         }
@@ -993,8 +1316,8 @@ impl Ink {
     /// Saves a change made since the last checkpoint (one that changed
     /// nothing leaves no undo step).
     pub fn commit(&mut self, rel: &str) {
-        let now = self.get(rel).cloned();
-        if let Some((r, before)) = self.history.last()
+        let now = self.get(rel).cloned().unwrap_or_default();
+        if let Some(Step::Cel { rel: r, before, .. }) = self.history.last()
             && r == rel
             && *before == now
         {
@@ -1004,46 +1327,68 @@ impl Ink {
         self.store(rel);
     }
 
-    /// The layer as of the last checkpoint, for a change redone from it
-    /// each frame (a lasso move).
+    /// The active cel as of the last checkpoint, for a change redone from
+    /// it each frame (a lasso move).
     pub fn base(&self, rel: &str) -> Option<Drawing> {
+        let id = self.doc_get(rel).and_then(|d| d.cel(d.layer, d.frame)).map(|c| c.id)?;
         match self.history.last() {
-            Some((r, before)) if r == rel => Some(before.clone().unwrap_or_default()),
+            Some(Step::Cel { rel: r, cel, before }) if r == rel && *cel == id => Some(before.clone()),
             _ => None,
         }
     }
 
-    /// Changes `rel`'s layer in memory (saved by `commit`).
+    /// Changes the active cel in memory (saved by `commit`).
     pub fn edit(&mut self, rel: &str, f: impl FnOnce(&mut Drawing)) {
         if let Some(layer) = self.layer_mut(rel) {
             f(layer);
         }
     }
 
-    pub fn layer(&mut self, rel: &str) -> Option<&Drawing> {
-        let root = self.root.clone()?;
-        self.layers
-            .entry(rel.to_owned())
-            .or_insert_with(|| load(&root, rel))
-            .as_ref()
+    /// Changes the layers or frames as one undo step, and saves.
+    pub fn doc_edit(&mut self, rel: &str, f: impl FnOnce(&mut Document)) {
+        let before = self.doc(rel).cloned();
+        let Some(doc) = self.doc_mut(rel) else { return };
+        f(doc);
+        doc.fix();
+        let changed = before.as_ref() != Some(&*doc);
+        if changed {
+            self.push(Step::Doc { rel: rel.to_owned(), before });
+            self.store(rel);
+        }
     }
 
-    /// A layer already loaded by [`Ink::layer`].
-    pub fn get(&self, rel: &str) -> Option<&Drawing> {
-        self.layers.get(rel).and_then(Option::as_ref)
+    /// Changes what is shown (the frame, the active layer, visibility,
+    /// opacity, the speed): no undo step, saved by [`Ink::flush`].
+    pub fn doc_set(&mut self, rel: &str, f: impl FnOnce(&mut Document)) {
+        let Some(doc) = self.doc_mut(rel) else { return };
+        let before = doc.clone();
+        f(doc);
+        doc.fix();
+        if *doc != before {
+            self.dirty.insert(rel.to_owned());
+        }
     }
 
-    /// How many times `rel`'s layer has changed (or been loaded).
-    pub fn generation(&self, rel: &str) -> u64 {
-        (self.epoch << 40) | self.gens.get(rel).copied().unwrap_or(0)
+    /// Shows another frame without saving it (playback).
+    pub fn show_frame(&mut self, rel: &str, frame: usize) {
+        if let Some(Some(doc)) = self.docs.get_mut(rel) {
+            doc.frame = frame.min(doc.frames.saturating_sub(1));
+        }
     }
 
-    pub fn root(&self) -> Option<&Path> {
-        self.root.as_deref()
+    /// Marks a document to be saved by [`Ink::flush`] (the frame playback
+    /// stopped on).
+    pub fn mark(&mut self, rel: &str) {
+        if self.docs.get(rel).is_some_and(Option::is_some) {
+            self.dirty.insert(rel.to_owned());
+        }
     }
 
-    fn bump(&mut self, rel: &str) {
-        *self.gens.entry(rel.to_owned()).or_insert(0) += 1;
+    /// Saves what [`Ink::doc_set`] changed.
+    pub fn flush(&mut self) {
+        for rel in std::mem::take(&mut self.dirty) {
+            self.store(&rel);
+        }
     }
 
     /// A piece of a mask eraser being drawn: added on top, so the tiles
@@ -1066,18 +1411,12 @@ impl Ink {
         self.commit(rel);
     }
 
-    fn layer_mut(&mut self, rel: &str) -> Option<&mut Drawing> {
-        let root = self.root.clone()?;
-        self.bump(rel);
-        let slot = self.layers.entry(rel.to_owned()).or_insert_with(|| load(&root, rel));
-        Some(slot.get_or_insert_with(Drawing::default))
-    }
-
     fn store(&mut self, rel: &str) {
-        let (Some(root), Some(Some(drawing))) = (self.root.clone(), self.layers.get(rel)) else {
+        self.dirty.remove(rel);
+        let (Some(root), Some(Some(doc))) = (self.root.clone(), self.docs.get(rel)) else {
             return;
         };
-        self.error = save(&root, rel, drawing).err().map(|e| format!("Couldn’t save the drawing: {e}"));
+        self.error = save(&root, rel, doc).err().map(|e| format!("Couldn’t save the drawing: {e}"));
     }
 
     /// Starts a stroke on a page drawn at `px_per_local`.
@@ -1106,17 +1445,29 @@ impl Ink {
     }
 
     /// Takes back the last change this session (a stroke, an erase, a
-    /// lasso move, delete or recolour).
+    /// lasso move, delete or recolour, or a change to layers or frames).
     pub fn undo(&mut self) -> bool {
-        let Some((rel, before)) = self.history.pop() else {
+        let Some(step) = self.history.pop() else {
             return false;
         };
-        let Some(slot) = self.layers.get_mut(&rel) else {
-            return false;
-        };
-        *slot = Some(before.unwrap_or_default());
-        self.bump(&rel);
-        self.store(&rel);
+        match step {
+            Step::Cel { rel, cel, before } => {
+                let Some(Some(doc)) = self.docs.get_mut(&rel) else { return false };
+                if let Some(c) = doc.cels.iter_mut().find(|c| c.id == cel) {
+                    c.drawing = before;
+                }
+                *self.gens.entry((rel.clone(), cel)).or_insert(0) += 1;
+                self.store(&rel);
+            }
+            Step::Doc { rel, before } => {
+                let doc = before.unwrap_or_default();
+                for c in &doc.cels {
+                    *self.gens.entry((rel.clone(), c.id)).or_insert(0) += 1;
+                }
+                self.docs.insert(rel.clone(), Some(doc));
+                self.store(&rel);
+            }
+        }
         true
     }
 }
@@ -1125,6 +1476,11 @@ impl Ink {
 mod tests {
     use super::*;
     use egui::pos2;
+
+    /// The drawing on a saved note's active layer and frame.
+    fn drawn(root: &Path, rel: &str) -> Drawing {
+        load(root, rel).and_then(|d| d.active_drawing().cloned()).unwrap_or_default()
+    }
 
     fn s(x: f32, y: f32, p: f32) -> Sample {
         Sample::at(vec2(x, y), p)
@@ -1163,10 +1519,24 @@ mod tests {
         let mut d = Drawing::default();
         d.add(&Brush::pen(), &[s(0.0, 0.0, 1.0), s(5.0, 5.0, 1.0)]);
         d.z = -1;
-        save(&root, "Folder/Idea.md", &d).unwrap();
+        let doc = Document::from_drawing(d);
+        save(&root, "Folder/Idea.md", &doc).unwrap();
         assert!(root.join(".tapestry/ink/Folder/Idea.md.json").is_file());
-        assert_eq!(load(&root, "Folder/Idea.md"), Some(d));
+        assert_eq!(load(&root, "Folder/Idea.md"), Some(doc));
         assert_eq!(load(&root, "Missing.md"), None);
+    }
+
+    #[test]
+    fn a_file_from_before_layers_opens_as_the_first_layers_first_frame() {
+        let root = temp_root("old-file");
+        let mut d = Drawing::default();
+        d.add(&Brush::pen(), &[s(0.0, 0.0, 1.0), s(5.0, 5.0, 1.0)]);
+        let path = ink_path(&root, "Old.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_string(&d).unwrap()).unwrap();
+        let doc = load(&root, "Old.md").unwrap();
+        assert_eq!((doc.layers.len(), doc.frames, doc.text_z), (1, 1, 0), "one layer over the text");
+        assert_eq!(doc.active_drawing(), Some(&d));
     }
 
     #[test]
@@ -1219,7 +1589,7 @@ mod tests {
             });
         }
         ink.commit("A.md");
-        let d = load(&root, "A.md").unwrap();
+        let d = drawn(&root, "A.md");
         assert_eq!(d.strokes[0].samples(d.pressure_max())[0].pos, vec2(10.0, 0.0));
         assert_eq!(d.strokes[1].samples(d.pressure_max())[0].pos, vec2(0.0, 50.0), "the other stays");
         // Recolour, then delete.
@@ -1232,7 +1602,7 @@ mod tests {
         ink.checkpoint("A.md");
         ink.edit("A.md", |d| d.remove(&picked));
         ink.commit("A.md");
-        assert_eq!(load(&root, "A.md").unwrap().strokes.len(), 1);
+        assert_eq!(drawn(&root, "A.md").strokes.len(), 1);
         // Undo: back comes the stroke, then its colour, then its place.
         assert!(ink.undo());
         assert_eq!(ink.get("A.md").unwrap().strokes.len(), 2);
@@ -1240,7 +1610,7 @@ mod tests {
         let d = ink.get("A.md").unwrap();
         assert_ne!(d.brush(d.strokes[0].brush).color, [255, 0, 0]);
         assert!(ink.undo());
-        let d = load(&root, "A.md").unwrap();
+        let d = drawn(&root, "A.md");
         assert_eq!(d.strokes[0].samples(d.pressure_max())[0].pos, vec2(0.0, 0.0));
         // A checkpoint that changed nothing leaves no undo step.
         ink.checkpoint("A.md");
@@ -1291,6 +1661,99 @@ mod tests {
     }
 
     #[test]
+    fn layers_stack_around_the_text_and_frames_come_and_go() {
+        let mut d = Document::default();
+        let one = d.layer;
+        d.active_mut().drawing.add(&Brush::pen(), &[s(0.0, 0.0, 1.0), s(1.0, 0.0, 1.0)]);
+        // A second layer goes above the first, and is drawn on.
+        let two = d.add_layer();
+        assert_eq!(d.layers.iter().map(|l| l.id).collect::<Vec<_>>(), [one, two]);
+        d.active_mut().drawing.add(&Brush::pen(), &[s(0.0, 5.0, 1.0), s(1.0, 5.0, 1.0)]);
+        // Both over the text (text_z 0).
+        let (cels, text_at) = d.stack(0);
+        assert_eq!((cels.len(), text_at), (2, 0));
+        // Layer one down past the text: under it now.
+        d.move_layer(one, false);
+        assert_eq!(d.text_z, 1);
+        assert_eq!(d.stack(0).1, 1, "one cel under the text, one over");
+        // And back up over it, then the text itself up over everything.
+        d.move_layer(one, true);
+        assert_eq!(d.text_z, 0);
+        d.move_text(true);
+        d.move_text(true);
+        assert_eq!(d.text_z, 2);
+        d.move_text(true);
+        assert_eq!(d.text_z, 2, "no further than the top");
+        // Hidden layers and their opacity.
+        d.layers[0].visible = false;
+        d.layers[1].opacity = 0.5;
+        assert_eq!(d.stack(0).0.iter().map(|c| c.1).collect::<Vec<_>>(), [0.5]);
+        d.layers[0].visible = true;
+
+        // A duplicate frame copies every layer's drawing, with new ids.
+        d.add_frame(true);
+        assert_eq!((d.frames, d.frame), (2, 1));
+        assert!(d.has_ink(one, 1) && d.has_ink(two, 1));
+        let ids: std::collections::HashSet<u32> = d.cels.iter().map(|c| c.id).collect();
+        assert_eq!(ids.len(), 4);
+        // An empty frame between them shifts the copy along, keeping its ids.
+        d.frame = 0;
+        let copy_ids: Vec<u32> = d.cels.iter().filter(|c| c.frame == 1).map(|c| c.id).collect();
+        d.add_frame(false);
+        assert_eq!(d.frames, 3);
+        assert!(!d.has_ink(one, 1));
+        assert_eq!(d.cels.iter().filter(|c| c.frame == 2).map(|c| c.id).collect::<Vec<_>>(), copy_ids);
+        // Deleting the empty one brings it back; the last frame is only emptied.
+        d.delete_frame();
+        assert_eq!(d.frames, 2);
+        assert!(d.has_ink(one, 1));
+        d.delete_frame();
+        d.delete_frame();
+        assert_eq!(d.frames, 1);
+        assert!(d.cels.is_empty());
+        // The last layer can't go.
+        d.delete_layer(two);
+        d.delete_layer(one);
+        assert_eq!(d.layers.len(), 1);
+    }
+
+    #[test]
+    fn strokes_go_to_the_active_layer_and_frame_and_undo_covers_layers_too() {
+        let root = temp_root("layers");
+        let mut ink = Ink::default();
+        ink.set_root(Some(&root));
+        ink.begin("A.md", s(0.0, 0.0, 1.0), 1.0);
+        ink.extend(s(9.0, 0.0, 1.0));
+        ink.finish();
+        ink.doc_edit("A.md", |d| {
+            d.add_layer();
+        });
+        ink.begin("A.md", s(0.0, 9.0, 1.0), 1.0);
+        ink.extend(s(9.0, 9.0, 1.0));
+        ink.finish();
+        let doc = load(&root, "A.md").unwrap();
+        assert_eq!(doc.layers.len(), 2);
+        assert!(doc.has_ink(doc.layers[0].id, 0) && doc.has_ink(doc.layers[1].id, 0));
+        // Showing another frame isn't an undo step, and draws there.
+        ink.doc_edit("A.md", |d| d.add_frame(false));
+        ink.begin("A.md", s(0.0, 20.0, 1.0), 1.0);
+        ink.extend(s(9.0, 20.0, 1.0));
+        ink.finish();
+        let doc = ink.doc_get("A.md").unwrap();
+        assert_eq!((doc.frames, doc.frame), (2, 1));
+        assert!(doc.has_ink(doc.layer, 1));
+        // Undo: the stroke, the frame, the second layer's stroke, the layer.
+        assert!(ink.undo());
+        assert!(!ink.doc_get("A.md").unwrap().has_ink(ink.doc_get("A.md").unwrap().layer, 1));
+        assert!(ink.undo());
+        assert_eq!(ink.doc_get("A.md").unwrap().frames, 1);
+        assert!(ink.undo());
+        assert!(ink.undo());
+        assert_eq!(drawn(&root, "A.md").strokes.len(), 1);
+        assert_eq!(load(&root, "A.md").unwrap().layers.len(), 1);
+    }
+
+    #[test]
     fn the_store_draws_saves_and_undoes() {
         let root = temp_root("store");
         let mut ink = Ink::default();
@@ -1300,9 +1763,9 @@ mod tests {
         ink.extend(s(10.0, 0.0, 1.0));
         ink.finish();
         assert_eq!(ink.layer("A.md").unwrap().strokes.len(), 1);
-        assert_eq!(load(&root, "A.md").unwrap().strokes.len(), 1);
+        assert_eq!(drawn(&root, "A.md").strokes.len(), 1);
         assert!(ink.undo());
-        assert!(load(&root, "A.md").unwrap().strokes.is_empty());
+        assert!(drawn(&root, "A.md").strokes.is_empty());
         assert!(!ink.undo());
     }
 

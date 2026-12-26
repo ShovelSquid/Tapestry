@@ -2250,7 +2250,7 @@ impl Space {
             // Every visible card's ink, loaded once (then kept).
             for d in &self.items {
                 if let Item::Card { rel } = &d.item {
-                    self.ink.layer(rel);
+                    self.ink.doc(rel);
                 }
             }
             for d in &self.items {
@@ -2285,13 +2285,13 @@ impl Space {
                     self.bodies.insert(rel.clone(), body);
                 }
                 if d.lod != pick::Lod::Block
-                    && let Some(layer) = self.ink.get(rel)
+                    && let Some(doc) = self.ink.doc_get(rel)
                 {
+                    // Every visible layer at the frame the note shows.
                     let place = full::page_place(d.rect, d.rect.width() as f64 / d.px_per_local as f64);
-                    let generation = self.ink.generation(rel);
-                    let root = self.ink.root();
+                    let cels = doc.stack(doc.frame).0;
                     let ctx = painter.ctx().clone();
-                    self.tiles.paint(&ctx, &painter, rel, layer, generation, root, place, d.rect, ink::Look::FULL, self.now);
+                    full::paint_cels(&mut self.tiles, &self.ink, &ctx, &painter, rel, &cels, place, d.rect, self.now);
                 }
                 // Selected: a blue line just outside the black border.
                 if picked {
@@ -4963,6 +4963,66 @@ mod tests {
         assert_eq!(d.erased_by(1), [0]);
         space.undo();
         assert_eq!(strokes(&space), 1, "one undo for the mask too");
+    }
+
+    #[test]
+    fn frames_step_and_play_at_their_speed_and_the_layers_panel_isnt_drawn_through() {
+        let (_root, _host, view) = research_host("page-frames");
+        let mut space = Space::default();
+        let mut h = Headless::new();
+        h.frame(&mut space, &view, canvas(), 0.0, Vec::new());
+        space.full = Some(full::Full {
+            rel: OWN.into(),
+            tool: full::Tool::Brush,
+            view: full::PageView::default(),
+            drag: None,
+            fresh: false,
+        });
+        let btn = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let key = |k: egui::Key| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        space.ink.doc_edit(OWN, |d| {
+            d.add_frame(false);
+            d.add_frame(false);
+            d.frame = 0;
+            d.fps = 10.0;
+        });
+        let frame = |space: &Space| space.ink.doc_get(OWN).unwrap().frame;
+        // . steps on, and wraps round.
+        h.frame(&mut space, &view, canvas(), 0.1, vec![key(egui::Key::Period)]);
+        assert_eq!(frame(&space), 1);
+        h.frame(&mut space, &view, canvas(), 0.2, vec![key(egui::Key::Period)]);
+        h.frame(&mut space, &view, canvas(), 0.3, vec![key(egui::Key::Period)]);
+        assert_eq!(frame(&space), 0);
+        // Playing from frame 0 at 10 fps: a quarter second on, frame 2.
+        space.page_tools.playing = Some((1.0, 0));
+        h.frame(&mut space, &view, canvas(), 1.25, Vec::new());
+        assert_eq!(frame(&space), 2);
+        // A stroke stops it, on the frame it's on, and is drawn there.
+        let (a, b) = (egui::pos2(300.0, 300.0), egui::pos2(360.0, 300.0));
+        h.frame(&mut space, &view, canvas(), 1.26, vec![egui::Event::PointerMoved(a), btn(a, true)]);
+        h.frame(&mut space, &view, canvas(), 1.4, vec![egui::Event::PointerMoved(b), btn(b, false)]);
+        assert!(space.page_tools.playing.is_none());
+        let d = space.ink.doc_get(OWN).unwrap();
+        assert_eq!(d.frame, 2);
+        assert!(d.has_ink(d.layer, 2) && !d.has_ink(d.layer, 0));
+        // A press on the layers panel draws nothing under it.
+        let content = Space::page_content(canvas());
+        let panel = egui::pos2(content.max.x - 100.0, content.max.y - 30.0);
+        let before = space.ink.get(OWN).unwrap().strokes.len();
+        h.frame(&mut space, &view, canvas(), 1.5, vec![egui::Event::PointerMoved(panel), btn(panel, true)]);
+        h.frame(&mut space, &view, canvas(), 1.6, vec![egui::Event::PointerMoved(panel - egui::vec2(30.0, 0.0)), btn(panel, false)]);
+        assert_eq!(space.ink.get(OWN).unwrap().strokes.len(), before);
     }
 
     #[test]
