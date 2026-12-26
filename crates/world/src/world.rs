@@ -379,6 +379,11 @@ impl World {
         out
     }
 
+    /// Every note's mirror file.
+    pub fn rels(&self) -> Vec<String> {
+        self.placement().into_keys().collect()
+    }
+
     fn id_of(&self, rel: &str) -> Option<String> {
         let want = rel.to_lowercase();
         self.placement().into_iter().find(|(r, _)| r.to_lowercase() == want).map(|(_, id)| id)

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*"]
+# The phone app is an Xcode project; its engine is crates/world-ffi.
+exclude = ["apps/ios"]
 
 [workspace.package]
 edition = "2024"

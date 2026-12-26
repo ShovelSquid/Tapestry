@@ -3,8 +3,10 @@
 
 pub mod body;
 pub mod markup;
+pub mod notes;
 pub mod world;
 
+pub use notes::NoteInfo;
 pub use world::{Manifest, World, default_cache_base, is_world};
 
 #[cfg(test)]
