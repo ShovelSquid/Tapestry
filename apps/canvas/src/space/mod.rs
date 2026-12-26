@@ -1900,6 +1900,7 @@ impl Space {
         let response = ui.interact(canvas, ui.id().with("space"), egui::Sense::click_and_drag());
         self.canvas = canvas;
         self.ink.set_root(view.snapshot.as_ref().map(|s| s.root.as_path()));
+        self.ink.reload_changed();
         self.drop_empty_notes();
         // A note open to the whole window is all there is.
         self.now = now;

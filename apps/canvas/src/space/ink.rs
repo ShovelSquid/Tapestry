@@ -1223,6 +1223,14 @@ pub struct Ink {
     pub error: Option<String>,
     /// The pen's last reported force, when it reports one.
     pub force: Option<f32>,
+    /// Each loaded file's modified time as last read or written, to see a
+    /// drawing another device synced in.
+    stamps: HashMap<String, Option<std::time::SystemTime>>,
+    checked: Option<std::time::Instant>,
+}
+
+fn modified(root: &Path, rel: &str) -> Option<std::time::SystemTime> {
+    std::fs::metadata(ink_path(root, rel)).ok()?.modified().ok()
 }
 
 impl Ink {
@@ -1231,6 +1239,7 @@ impl Ink {
         if self.root.as_deref() != root {
             self.root = root.map(Path::to_path_buf);
             self.docs.clear();
+            self.stamps.clear();
             self.live = None;
             self.history.clear();
             self.dirty.clear();
@@ -1251,7 +1260,46 @@ impl Ink {
     /// `rel`'s document, loaded from its file the first time.
     pub fn doc(&mut self, rel: &str) -> Option<&Document> {
         let root = self.root.clone()?;
+        if !self.docs.contains_key(rel) {
+            self.stamps.insert(rel.to_owned(), modified(&root, rel));
+        }
         self.docs.entry(rel.to_owned()).or_insert_with(|| load(&root, rel)).as_ref()
+    }
+
+    /// Reads again, at most once a second, every loaded drawing whose file
+    /// changed under it (synced in from another device), unless it is being
+    /// drawn on. Its undo steps go: they belong to the old drawing.
+    pub fn reload_changed(&mut self) {
+        if self.checked.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
+            return;
+        }
+        self.checked = Some(std::time::Instant::now());
+        let Some(root) = self.root.clone() else { return };
+        let busy = self.live.as_ref().map(|l| l.rel.clone());
+        let changed: Vec<String> = self
+            .docs
+            .keys()
+            .filter(|rel| Some(*rel) != busy.as_ref() && !self.dirty.contains(*rel))
+            .filter(|rel| self.stamps.get(*rel).is_some_and(|s| *s != modified(&root, rel)))
+            .cloned()
+            .collect();
+        // Loaded for drawing without a look at the file's time: from now.
+        let unstamped: Vec<String> = self.docs.keys().filter(|r| !self.stamps.contains_key(*r)).cloned().collect();
+        for rel in unstamped {
+            self.stamps.insert(rel.clone(), modified(&root, &rel));
+        }
+        for rel in changed {
+            let fresh = load(&root, &rel);
+            let old = self.docs.remove(&rel).flatten();
+            for cel in old.iter().chain(fresh.iter()).flat_map(|d| d.cels.iter()) {
+                *self.gens.entry((rel.clone(), cel.id)).or_insert(0) += 1;
+            }
+            self.history.retain(|step| match step {
+                Step::Cel { rel: r, .. } | Step::Doc { rel: r, .. } => *r != rel,
+            });
+            self.stamps.insert(rel.clone(), modified(&root, &rel));
+            self.docs.insert(rel, fresh);
+        }
     }
 
     /// A document already loaded by [`Ink::doc`].
@@ -1417,6 +1465,7 @@ impl Ink {
             return;
         };
         self.error = save(&root, rel, doc).err().map(|e| format!("Couldn’t save the drawing: {e}"));
+        self.stamps.insert(rel.to_owned(), modified(&root, rel));
     }
 
     /// Starts a stroke on a page drawn at `px_per_local`.

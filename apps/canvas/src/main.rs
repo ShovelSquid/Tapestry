@@ -52,6 +52,27 @@ const RULE_LINE: Color32 = Color32::from_rgb(0xe4, 0xe1, 0xd9);
 const DOT: Color32 = Color32::from_rgb(0xe8, 0x49, 0x2a);
 
 fn main() -> eframe::Result {
+    // `--make-world <vault folder> <new .tp package>`: the vault's notes and
+    // drawings copied into a world, which then opens.
+    let args: Vec<String> = std::env::args().collect();
+    // `--open <vault folder or world.tp>`: opened now and from now on (a
+    // world already made on another device, in a shared folder).
+    if let Some(path) = args.iter().position(|a| a == "--open").and_then(|i| args.get(i + 1)) {
+        vault_host::open_from_now_on(std::path::Path::new(path));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--make-world") {
+        let (Some(vault), Some(dest)) = (args.get(i + 1), args.get(i + 2)) else {
+            eprintln!("usage: tapestry-canvas --make-world <vault folder> <new world.tp>");
+            std::process::exit(2);
+        };
+        match vault_host::make_world(std::path::Path::new(vault), std::path::Path::new(dest)) {
+            Ok(()) => eprintln!("Made the world {dest} from {vault}."),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
     let saved = (!fresh_start()).then(Window::load).flatten();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Tapestry canvas")

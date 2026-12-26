@@ -1,7 +1,7 @@
 //! Serialized owner of the selected vault, its Store, watcher, and read model.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -11,11 +11,48 @@ use eframe::egui;
 use tapestry_vault::index::VaultIndex;
 use tapestry_vault::scan;
 use tapestry_vault::{Change, Outcome, Store, VaultCmd, Watch, WatchMsg, WriteError};
+use tapestry_world::World;
 #[cfg(test)]
 use tapestry_vault::FileChange;
 
 const COMMAND_CAPACITY: usize = 8;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How often an open world looks for what other devices saved.
+const WORLD_POLL: Duration = Duration::from_millis(1000);
+
+/// A world is open: a save typed over an older version merges rather than
+/// conflicts, so the editor keeps typing instead of asking.
+static WORLD_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn world_open() -> bool {
+    WORLD_OPEN.load(Ordering::Relaxed)
+}
+
+/// Where worlds keep their mirrors; tests keep theirs out of the user's.
+fn world_cache() -> PathBuf {
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("tapestry-test-worlds-{}", std::process::id()));
+    #[cfg(not(test))]
+    tapestry_world::default_cache_base()
+}
+
+/// This device's name in a world's files, made once and kept in the state
+/// folder.
+pub fn device_id() -> String {
+    let path = crate::ide::state_dir().map(|d| d.join("device.json"));
+    if let Some(id) = path
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("id")?.as_str().map(str::to_owned))
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+    {
+        return id;
+    }
+    let id = tapestry_world::world::new_id()[..12].to_owned();
+    crate::ide::save_state("device.json", &serde_json::json!({ "id": id }).to_string());
+    id
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultStatus {
@@ -406,27 +443,90 @@ fn read_remembered(path: &Path) -> Remembered {
         )
 }
 
+/// `--make-world <vault> <dest.tp>`: a world made from a vault folder (which
+/// is only read), remembered so the app opens it.
+pub fn make_world(vault: &Path, dest: &Path) -> Result<(), String> {
+    let name = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    World::import_vault(vault, dest, &name, &device_id(), &world_cache())
+        .map_err(|error| format!("Could not make a world at {}: {error}", dest.display()))?;
+    remember_root(dest);
+    Ok(())
+}
+
+/// `--open <folder or .tp>`: the app opens it from now on.
+pub fn open_from_now_on(path: &Path) {
+    remember_root(path);
+}
+
+/// The folder to remember for `active`: a world's package, not its mirror.
+fn remembered_path(active: &ActiveVault) -> &Path {
+    active.world.as_ref().map_or(&active.root, |w| w.root())
+}
+
 fn remember_root(root: &Path) {
     let text = serde_json::json!({ "root": root.to_string_lossy() }).to_string();
     crate::ide::save_state("vault.json", &text);
 }
 
 struct ActiveVault {
+    /// The folder the Store works in: a world's mirror, when a world is open.
     root: PathBuf,
     store: Store,
     _watch: Watch,
+    world: Option<World>,
+    last_poll: Instant,
+}
+
+impl ActiveVault {
+    /// Changes the app made take their way into the world.
+    fn ingest(&mut self, outcome: &Outcome) {
+        if let Some(world) = self.world.as_mut() {
+            for file in &outcome.files {
+                world.ingest(&file.rel, file.before.as_deref(), file.after.as_deref());
+            }
+        }
+    }
+
+    /// Notes changed outside the app (another program, or the world's own
+    /// writes from other devices) go into the world.
+    fn ingest_paths(&mut self, rels: &[String]) {
+        let Some(world) = self.world.as_mut() else { return };
+        for rel in rels.iter().filter(|r| scan::is_note_name(r)) {
+            let text = std::fs::read_to_string(self.root.join(rel)).ok();
+            world.ingest(rel, None, text.as_deref());
+        }
+    }
+
+    fn save_world(&mut self) {
+        if let Some(world) = self.world.as_mut()
+            && let Err(error) = world.save()
+        {
+            eprintln!("tapestry: couldn't save the world: {error}");
+        }
+    }
+
+    /// A body save the Store refused because the note changed since the
+    /// editor read it: merged into the world, then written over what is
+    /// there now.
+    fn merge_body(&mut self, rel: &str, body: &str, base_hash: u64) -> Option<Result<Outcome, WriteError>> {
+        let merged = self.world.as_mut()?.merge_body(rel, base_hash, body)?;
+        let current = std::fs::read_to_string(self.root.join(rel)).ok()?;
+        let start = tapestry_vault::frontmatter::body_start(&merged);
+        Some(self.store.apply(VaultCmd::WriteBody {
+            rel: rel.to_owned(),
+            body: merged[start..].to_owned(),
+            base_hash: tapestry_vault::layout::fnv1a64(current.as_bytes()),
+        }))
+    }
 }
 
 fn change_requires_refresh(change: Change) -> bool {
     matches!(change, Change::External | Change::Removed)
 }
 
-fn classify_changed_paths(store: &mut Store, paths: &[String]) -> bool {
-    let mut external = false;
-    for path in paths {
-        external |= change_requires_refresh(store.classify(path));
-    }
-    external
+/// The paths that changed outside the Store.
+fn classify_changed_paths(store: &mut Store, paths: &[String]) -> Vec<String> {
+    paths.iter().filter(|path| change_requires_refresh(store.classify(path))).cloned().collect()
 }
 
 /// Which dismissed-ledger rule a command follows, read before the Store
@@ -534,8 +634,21 @@ fn apply_queued_writes(
             Some(active) => {
                 for (index, cmd) in job.cmds.into_iter().enumerate() {
                     let ledger = LedgerCmd::of(&cmd);
-                    match active.store.apply(cmd) {
+                    let body = match &cmd {
+                        VaultCmd::WriteBody { rel, body, base_hash } if active.world.is_some() => {
+                            Some((rel.clone(), body.clone(), *base_hash))
+                        }
+                        _ => None,
+                    };
+                    let mut result = active.store.apply(cmd);
+                    if let (Err(WriteError::Conflict { .. }), Some((rel, body, base))) = (&result, &body)
+                        && let Some(merged) = active.merge_body(rel, body, *base)
+                    {
+                        result = merged;
+                    }
+                    match result {
                         Ok(outcome) => {
+                            active.ingest(&outcome);
                             if let Some(error) = &outcome.journal_error {
                                 eprintln!("tapestry: the change was made but not journaled: {error}");
                             }
@@ -559,6 +672,9 @@ fn apply_queued_writes(
     }
     if reports.is_empty() {
         return;
+    }
+    if let Some(active) = active.as_mut() {
+        active.save_world();
     }
     if wrote && let Some(active) = active.as_ref() {
         match build_snapshot(&active.root, generation) {
@@ -612,7 +728,7 @@ fn run_worker(
                         if startup.persist
                             && let Some(active) = active.as_ref()
                         {
-                            remember_root(&active.root);
+                            remember_root(remembered_path(active));
                         }
                         publish(&published, VaultStatus::Ready, Some(snapshot));
                         ctx.request_repaint();
@@ -646,8 +762,21 @@ fn run_worker(
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
+        if let Some(active) = active.as_mut()
+            && active.world.is_some()
+            && active.last_poll.elapsed() >= WORLD_POLL
+        {
+            active.last_poll = Instant::now();
+            if let Some(world) = active.world.as_mut() {
+                changed_paths.extend(world.poll());
+            }
+            active.save_world();
+        }
         if let Some(active) = active.as_mut() {
-            let external = classify_changed_paths(&mut active.store, &changed_paths);
+            let external_paths = classify_changed_paths(&mut active.store, &changed_paths);
+            active.ingest_paths(&external_paths);
+            active.save_world();
+            let external = !external_paths.is_empty();
             if external {
                 // Classification already updated Store's known hash; rescan
                 // now only advances its stat baseline, while this known
@@ -678,7 +807,7 @@ fn open_initial(
     let error = match open_vault(&startup.root, startup.create_if_missing, watch_tx, generation) {
         Ok((active, snapshot)) => {
             if startup.remember_initial {
-                remember_root(&active.root);
+                remember_root(remembered_path(&active));
             }
             publish(published, VaultStatus::Ready, Some(snapshot));
             return Some(active);
@@ -702,14 +831,29 @@ fn open_vault(
     watch_tx: &mpsc::Sender<WatchMsg>,
     generation: &mut u64,
 ) -> Result<(ActiveVault, VaultSnapshot), String> {
-    if create_if_missing {
+    let mut world = None;
+    if tapestry_world::is_world(path) {
+        if create_if_missing && !path.exists() {
+            let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            World::create(path, &name)
+                .map_err(|error| format!("Could not create world {}: {error}", path.display()))?;
+        }
+        let opened = World::open(path, &device_id(), &world_cache())
+            .map_err(|error| format!("Could not open world {}: {error}", path.display()))?;
+        world = Some(opened);
+    } else if create_if_missing {
         std::fs::create_dir_all(path).map_err(|error| {
             format!("Could not create vault folder {}: {error}", path.display())
         })?;
     }
-    let root = path
+    // Tests share one process: a world opened by one would change how
+    // another's editor treats a save.
+    #[cfg(not(test))]
+    WORLD_OPEN.store(world.is_some(), Ordering::Relaxed);
+    let folder = world.as_ref().map_or(path, |w| w.mirror());
+    let root = folder
         .canonicalize()
-        .map_err(|error| format!("Could not open vault folder {}: {error}", path.display()))?;
+        .map_err(|error| format!("Could not open vault folder {}: {error}", folder.display()))?;
     let store = Store::open(&root)
         .map_err(|error| format!("Could not open vault folder {}: {error}", root.display()))?;
     let watch = Watch::start(&root, watch_tx.clone())
@@ -718,6 +862,8 @@ fn open_vault(
         root,
         store,
         _watch: watch,
+        world,
+        last_poll: Instant::now(),
     };
     let scan = scan::scan(&active.root).map_err(|error| {
         format!(
@@ -753,9 +899,16 @@ fn refresh_if_changed(
     generation: &mut u64,
 ) {
     let changed = match active.store.rescan() {
-        Ok(changes) => changes
-            .iter()
-            .any(|(_, change)| matches!(change, Change::External | Change::Removed)),
+        Ok(changes) => {
+            let outside: Vec<String> = changes
+                .into_iter()
+                .filter(|(_, change)| matches!(change, Change::External | Change::Removed))
+                .map(|(rel, _)| rel)
+                .collect();
+            active.ingest_paths(&outside);
+            active.save_world();
+            !outside.is_empty()
+        }
         Err(error) => {
             publish_error_keep_snapshot(
                 published,
@@ -928,6 +1081,71 @@ mod tests {
         drop(host);
         thread::sleep(POLL_INTERVAL + Duration::from_millis(20));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_world_opens_as_its_mirror_and_trades_notes_with_another_device() {
+        let base = temp_root("world");
+        let package = base.join("Shared.tp");
+        tapestry_world::World::create(&package, "Shared").unwrap();
+        let host = VaultHost::start_with(package.clone(), false, Duration::from_secs(60), egui::Context::default());
+        let view = wait_for(&host, |view| matches!(view.status, VaultStatus::Ready));
+        let mirror = view.snapshot.unwrap().root;
+        assert!(mirror.starts_with(world_cache().canonicalize().unwrap()), "{}", mirror.display());
+
+        // A note made in the app reaches the package...
+        host.write_to(&mirror, vec![VaultCmd::CreateNote { rel: "Plan.md".into(), body: "one\ntwo\n".into() }])
+            .unwrap();
+        assert!(wait_for_reports(&host, 1)[0].failure.is_none());
+        let mut other = tapestry_world::World::open(&package, "other", &base.join("other-cache")).unwrap();
+        let plan = std::fs::read_to_string(other.mirror().join("Plan.md")).unwrap();
+        assert!(plan.ends_with("one\ntwo\n"), "{plan:?}");
+        let read_by_editor = view_note(&host, "Plan.md");
+
+        // ...another device adds a line, and it shows up here...
+        let edited = plan.replace("one\n", "zero\none\n");
+        std::fs::write(other.mirror().join("Plan.md"), &edited).unwrap();
+        other.ingest("Plan.md", Some(&plan), Some(&edited));
+        other.save().unwrap();
+        wait_for(&host, |v| v.snapshot.as_ref().is_some_and(|s| s.index.notes["Plan.md"].text.contains("zero")));
+
+        // ...and a save typed over the older text merges with it.
+        host.write_to(
+            &mirror,
+            vec![VaultCmd::WriteBody {
+                rel: "Plan.md".into(),
+                body: "one\ntwo\nthree\n".into(),
+                base_hash: tapestry_vault::layout::fnv1a64(read_by_editor.as_bytes()),
+            }],
+        )
+        .unwrap();
+        let report = wait_for_reports(&host, 1).remove(0);
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        let after = report.outcomes[0].files[0].after.clone().unwrap();
+        assert!(after.ends_with("zero\none\ntwo\nthree\n"), "{after:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            other.poll();
+            let text = std::fs::read_to_string(other.mirror().join("Plan.md")).unwrap();
+            if text.ends_with("zero\none\ntwo\nthree\n") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{text:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
+        drop(host);
+        thread::sleep(POLL_INTERVAL + Duration::from_millis(20));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    fn view_note(host: &VaultHost, rel: &str) -> String {
+        wait_for(host, |v| v.snapshot.as_ref().is_some_and(|s| s.index.notes.contains_key(rel)))
+            .snapshot
+            .unwrap()
+            .index
+            .notes[rel]
+            .text
+            .to_string()
     }
 
     #[test]
@@ -1311,7 +1529,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(store.classify("own.md"), Change::OwnEcho);
-        assert!(!classify_changed_paths(&mut store, &["own.md".into()]));
+        assert!(classify_changed_paths(&mut store, &["own.md".into()]).is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 

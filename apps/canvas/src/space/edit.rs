@@ -170,7 +170,33 @@ impl CardEditor {
         self.saved = sent.to_owned();
         if let Some(after) = after {
             self.base_hash = fnv1a64(after.as_bytes());
+            // A world merged what another device wrote into this save: the
+            // buffer takes the merged text, unless typing went on since.
+            let body = &after[tapestry_vault::frontmatter::body_start(after)..];
+            if body != sent && self.text == sent {
+                self.take(body.to_owned());
+            }
         }
+    }
+
+    /// The buffer becomes `text` (from the disk), the caret kept on the
+    /// same words: shifted by what changed before it.
+    fn take(&mut self, text: String) {
+        let old = &self.text;
+        let prefix = old.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
+        let suffix = old.bytes().rev().zip(text.bytes().rev()).take_while(|(a, b)| a == b).count();
+        let suffix = suffix.min(old.len() - prefix).min(text.len() - prefix);
+        let caret = if self.caret <= prefix {
+            self.caret
+        } else if self.caret >= old.len() - suffix {
+            self.caret + text.len() - old.len()
+        } else {
+            text.len() - suffix
+        };
+        self.caret = floor_boundary(&text, caret.min(text.len()));
+        self.cursor = Some(text[..self.caret].chars().count());
+        self.saved = text.clone();
+        self.text = text;
     }
 
     /// The save was refused or failed: the buffer stays as typed.
@@ -203,14 +229,21 @@ impl CardEditor {
         }
         let disk = note.text.get(note.body_start..).unwrap_or_default();
         if !self.is_dirty() {
-            self.text = disk.to_owned();
-            self.saved = disk.to_owned();
+            if crate::vault_host::world_open() {
+                self.take(disk.to_owned());
+            } else {
+                self.text = disk.to_owned();
+                self.saved = disk.to_owned();
+                let end = self.text.chars().count();
+                if let Some(c) = &mut self.cursor {
+                    *c = (*c).min(end);
+                }
+            }
             self.base_hash = note.hash;
             self.conflict = None;
-            let end = self.text.chars().count();
-            if let Some(c) = &mut self.cursor {
-                *c = (*c).min(end);
-            }
+        } else if crate::vault_host::world_open() {
+            // The next save merges with what changed, keyed by the version
+            // the buffer came from: nothing to ask.
         } else if self.conflict.as_ref().is_none_or(|c| c.disk_hash != note.hash) {
             self.conflict = Some(Conflict {
                 disk_text: disk.to_owned(),
